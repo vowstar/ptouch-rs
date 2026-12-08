@@ -1165,22 +1165,16 @@ fn show_object_properties(
                 .selected_text(match style.kind {
                     ptouch_render::shape::ShapeKind::Rectangle => "Rectangle",
                     ptouch_render::shape::ShapeKind::Ellipse => "Ellipse",
+                    ptouch_render::shape::ShapeKind::Triangle => "Triangle",
                 })
                 .show_ui(ui, |ui| {
-                    changed |= ui
-                        .selectable_value(
-                            &mut style.kind,
-                            ptouch_render::shape::ShapeKind::Rectangle,
-                            "Rectangle",
-                        )
-                        .changed();
-                    changed |= ui
-                        .selectable_value(
-                            &mut style.kind,
-                            ptouch_render::shape::ShapeKind::Ellipse,
-                            "Ellipse",
-                        )
-                        .changed();
+                    for (kind, label) in [
+                        (ptouch_render::shape::ShapeKind::Rectangle, "Rectangle"),
+                        (ptouch_render::shape::ShapeKind::Ellipse, "Ellipse"),
+                        (ptouch_render::shape::ShapeKind::Triangle, "Triangle"),
+                    ] {
+                        changed |= ui.selectable_value(&mut style.kind, kind, label).changed();
+                    }
                 });
             if style.kind == ptouch_render::shape::ShapeKind::Ellipse
                 && ui.button("Make circle").clicked()

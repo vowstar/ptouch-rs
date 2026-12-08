@@ -25,6 +25,7 @@ pub enum ShapeKind {
     #[default]
     Rectangle,
     Ellipse,
+    Triangle,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +201,12 @@ fn outer_bitmap(kind: ShapeKind, width: u32, height: u32) -> LabelBitmap {
                     let dy = (2.0 * f64::from(y) + 1.0 - f64::from(height)) / f64::from(height);
                     dx * dx + dy * dy <= 1.0
                 }
+                ShapeKind::Triangle => {
+                    // Isosceles triangle: apex at top center, base at bottom.
+                    let fx = (2.0 * f64::from(x) + 1.0) / (2.0 * f64::from(width));
+                    let fy = (2.0 * f64::from(y) + 1.0) / (2.0 * f64::from(height));
+                    fx >= 0.5 * (1.0 - fy) && fx <= 1.0 - 0.5 * (1.0 - fy)
+                }
             };
             if inside {
                 bitmap.set_pixel(x, y, true);
@@ -248,6 +255,16 @@ fn shape_path(kind: ShapeKind, width: f32, height: f32, inset: f32) -> Result<Pa
             builder
                 .finish()
                 .ok_or_else(|| RenderError::Layout("cannot construct ellipse path".into()))
+        }
+        ShapeKind::Triangle => {
+            let mut builder = PathBuilder::new();
+            builder.move_to(rect.x() + rect.width() / 2.0, rect.y());
+            builder.line_to(rect.right(), rect.bottom());
+            builder.line_to(rect.x(), rect.bottom());
+            builder.close();
+            builder
+                .finish()
+                .ok_or_else(|| RenderError::Layout("cannot construct triangle path".into()))
         }
     }
 }
@@ -360,8 +377,29 @@ mod tests {
     }
 
     #[test]
+    fn paper_triangle_top_corners_stay_transparent() {
+        let shape = ShapeStyle {
+            kind: ShapeKind::Triangle,
+            fill: ShapeFill::Paper,
+            stroke_width_mm: 0.0,
+            ..Default::default()
+        };
+        let raster = shape.raster(20, 20, 180).unwrap();
+        let coverage = raster.coverage.unwrap();
+        assert!(!coverage.get_pixel(0, 0));
+        assert!(!coverage.get_pixel(19, 0));
+        assert!(coverage.get_pixel(10, 19));
+        assert!(coverage.get_pixel(0, 19));
+        assert!(coverage.get_pixel(19, 19));
+    }
+
+    #[test]
     fn outline_and_ink_fill_do_not_have_an_opaque_background() {
-        for kind in [ShapeKind::Rectangle, ShapeKind::Ellipse] {
+        for kind in [
+            ShapeKind::Rectangle,
+            ShapeKind::Ellipse,
+            ShapeKind::Triangle,
+        ] {
             let shape = ShapeStyle {
                 kind,
                 stroke_width_mm: 25.4 / 180.0 * 2.0,
@@ -461,7 +499,11 @@ mod tests {
 
     #[test]
     fn tiny_shapes_and_thick_strokes_remain_visible_without_panicking() {
-        for kind in [ShapeKind::Rectangle, ShapeKind::Ellipse] {
+        for kind in [
+            ShapeKind::Rectangle,
+            ShapeKind::Ellipse,
+            ShapeKind::Triangle,
+        ] {
             for pattern in [PatternKind::Solid, PatternKind::Dashed, PatternKind::Dotted] {
                 let shape = ShapeStyle {
                     kind,

@@ -797,6 +797,7 @@ impl LabelElement {
             }) => match style.kind {
                 crate::shape::ShapeKind::Rectangle => "Rectangle".into(),
                 crate::shape::ShapeKind::Ellipse => "Ellipse".into(),
+                crate::shape::ShapeKind::Triangle => "Triangle".into(),
             },
             LabelElement::CutMark
             | LabelElement::Object(LabelObject {

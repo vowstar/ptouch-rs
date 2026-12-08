@@ -24,6 +24,7 @@ pub enum ToolbarAction {
     AddRectangle,
     AddEllipse,
     AddCircle,
+    AddTriangle,
     CutMark,
     Padding,
     Print,
@@ -144,6 +145,7 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
                     ("Rectangle", ToolbarAction::AddRectangle),
                     ("Ellipse", ToolbarAction::AddEllipse),
                     ("Circle", ToolbarAction::AddCircle),
+                    ("Triangle", ToolbarAction::AddTriangle),
                 ] {
                     if ui.button(label).clicked() {
                         action = Some(command);
@@ -210,6 +212,9 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
         }
         ToolbarAction::AddCircle => {
             state.add_shape(ptouch_render::shape::ShapeKind::Ellipse, true);
+        }
+        ToolbarAction::AddTriangle => {
+            state.add_shape(ptouch_render::shape::ShapeKind::Triangle, false);
         }
         ToolbarAction::AddImage => {
             if let Some(path) = crate::widgets::image_file_dialog().pick_file() {

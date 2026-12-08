@@ -430,6 +430,10 @@ pub fn show_attachment(ui: &mut egui::Ui, state: &mut AppState) -> bool {
                             "Circle",
                             AttachmentAction::AddShape(ShapeKind::Ellipse, true),
                         ),
+                        (
+                            "Triangle",
+                            AttachmentAction::AddShape(ShapeKind::Triangle, false),
+                        ),
                     ] {
                         if ui.button(label).clicked() {
                             action = Some(next);
