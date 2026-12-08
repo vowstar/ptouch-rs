@@ -1479,6 +1479,56 @@ impl AppState {
         self.add_element(element);
     }
 
+    pub fn add_symbol(&mut self, symbol: &str) {
+        if let Some(index) = self.selected_element {
+            let inserted = match &mut self.elements[index] {
+                LabelElement::Text { content, .. } => {
+                    content.push_str(symbol);
+                    true
+                }
+                LabelElement::Object(LabelObject {
+                    content: ObjectContent::Text { content, .. },
+                    ..
+                }) => {
+                    content.push_str(symbol);
+                    true
+                }
+                _ => false,
+            };
+            if inserted {
+                self.mark_dirty();
+                return;
+            }
+        }
+        let element = if self.is_free_layout() {
+            let height = self.printable_height_mm() * 0.8;
+            let mut object = LabelObject::text(
+                symbol.to_string(),
+                self.default_object_frame(height, self.printable_height_mm()),
+            );
+            object.content_box = Some(content_box_for_frame(&object.frame));
+            object.content_box.as_mut().unwrap().height_mm = height;
+            object.layout = Some(Default::default());
+            object.frame.y_mm = (self.printable_height_mm()
+                - object.content_box.as_ref().unwrap().height_mm
+                - object.layout.as_ref().unwrap().padding_mm * 2.0)
+                .max(0.0)
+                / 2.0;
+            LabelElement::Object(object)
+        } else {
+            LabelElement::Text {
+                content: symbol.to_string(),
+                font_size: None,
+                align: TextAlign::Left,
+                rotation: 0.0,
+                flip_h: false,
+                flip_v: false,
+                text_box: None,
+            }
+        };
+        self.add_element(element);
+    }
+
     pub fn add_image_bytes(&mut self, path: Option<std::path::PathBuf>, bytes: Vec<u8>) -> bool {
         let element = if self.is_free_layout() {
             let layer = match ptouch_render::image_loader::load_layer_from_reader(

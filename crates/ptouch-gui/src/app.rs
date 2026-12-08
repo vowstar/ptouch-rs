@@ -374,7 +374,7 @@ impl PtouchApp {
             .show(ui, |ui| panels::toolbar::show_toolbar(ui, &self.state))
             .inner;
         let toolbar_action = file_action.or(toolbar_action);
-        if toolbar_action.is_some_and(|action| {
+        if toolbar_action.as_ref().is_some_and(|action| {
             matches!(
                 action,
                 panels::toolbar::ToolbarAction::Save

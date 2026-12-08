@@ -12,8 +12,21 @@ use ptouch_render::raster;
 
 use crate::state::{AppState, LabelElement, PrinterCommand};
 
+const SYMBOL_GROUPS: &[(&str, &[&str])] = &[
+    ("Hearts & Stars", &["♥", "♡", "★", "☆", "♦"]),
+    (
+        "Nature & Weather",
+        &["☀", "☁", "☂", "❄", "✿", "❀", "☘", "♣"],
+    ),
+    (
+        "Celebration",
+        &["♪", "♫", "☮", "☯", "✌", "☺", "✈", "⚓", "⚙"],
+    ),
+    ("Marks", &["•", "·", "†", "‡", "§", "¶", "©", "®", "™"]),
+];
+
 /// Toolbar actions run after properties commit pending keyboard edits.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum ToolbarAction {
     Undo,
     Redo,
@@ -25,6 +38,7 @@ pub enum ToolbarAction {
     AddEllipse,
     AddCircle,
     AddTriangle,
+    AddSymbol(String),
     CutMark,
     Padding,
     Print,
@@ -154,6 +168,26 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
                 }
             });
         });
+        ui.menu_button("Insert Symbol", |ui| {
+            ui.set_max_width(220.0);
+            for (group, symbols) in SYMBOL_GROUPS {
+                ui.label(*group);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+                    for symbol in *symbols {
+                        if ui
+                            .add_sized([28.0, 28.0], egui::Button::new(*symbol))
+                            .on_hover_text(*symbol)
+                            .clicked()
+                        {
+                            action = Some(ToolbarAction::AddSymbol((*symbol).into()));
+                            ui.close();
+                        }
+                    }
+                });
+                ui.add_space(2.0);
+            }
+        });
         if !state.is_free_layout() && ui.button("Padding").clicked() {
             action = Some(ToolbarAction::Padding);
         }
@@ -215,6 +249,9 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
         }
         ToolbarAction::AddTriangle => {
             state.add_shape(ptouch_render::shape::ShapeKind::Triangle, false);
+        }
+        ToolbarAction::AddSymbol(symbol) => {
+            state.add_symbol(&symbol);
         }
         ToolbarAction::AddImage => {
             if let Some(path) = crate::widgets::image_file_dialog().pick_file() {
