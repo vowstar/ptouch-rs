@@ -1028,6 +1028,7 @@ fn show_object_properties(
                 ObjectContent::Line { .. }
                     | ObjectContent::Shape { .. }
                     | ObjectContent::Frame { .. }
+                    | ObjectContent::Table { .. }
             ) {
                 changed |= show_vertical_alignment(ui, &mut object.frame.vertical_align);
             }
@@ -1044,6 +1045,7 @@ fn show_object_properties(
         return changed;
     }
     ui.separator();
+    let mut sync_table_box: Option<(f64, f64)> = None;
     match &mut object.content {
         ObjectContent::Text {
             content,
@@ -1284,6 +1286,11 @@ fn show_object_properties(
             });
             ui.small("Tape fill covers lower layers inside the frame silhouette.");
         }
+        ObjectContent::Table { table } => {
+            let (table_changed, new_box) = show_table_properties(ui, table, state);
+            changed |= table_changed;
+            sync_table_box = new_box;
+        }
         ObjectContent::CutMark => {
             ui.label("Cut mark");
             ui.small("A printed guide only; it does not trigger the cutter.");
@@ -1292,6 +1299,12 @@ fn show_object_properties(
             ui.label("Blank allocation (converted padding)");
             ui.small("Keeps its extent and can anchor relative objects. Use positions or gaps for new spacing.");
         }
+    }
+    if let Some((width_mm, height_mm)) = sync_table_box
+        && let Some(content_box) = &mut object.content_box
+    {
+        content_box.width_mm = width_mm;
+        content_box.height_mm = height_mm;
     }
     if matches!(
         object.content,
@@ -1408,6 +1421,285 @@ fn show_stroke_pattern(
         }
     }
     *pattern != before
+}
+
+/// Inspector UI for a native table object.
+///
+/// Returns `(changed, new_box_mm)` where `new_box_mm` asks the caller to sync
+/// `content_box` width and height when tracks were added, removed, or resized.
+fn show_table_properties(
+    ui: &mut egui::Ui,
+    table: &mut ptouch_render::table::TableData,
+    state: &mut AppState,
+) -> (bool, Option<(f64, f64)>) {
+    let mut changed = false;
+    let mut sync_box = false;
+
+    ui.label("Table");
+    ui.horizontal(|ui| {
+        ui.label(format!("Rows: {}", table.rows_mm.len()));
+        if ui
+            .add_enabled(table.rows_mm.len() > 1, egui::Button::new("-"))
+            .clicked()
+            && table.remove_row()
+        {
+            changed = true;
+            sync_box = true;
+        }
+        if ui
+            .add_enabled(table.rows_mm.len() < 64, egui::Button::new("+"))
+            .clicked()
+            && table.add_row()
+        {
+            changed = true;
+            sync_box = true;
+        }
+        if ui.button("Equalize").clicked() {
+            table.equalize_rows();
+            changed = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(format!("Cols: {}", table.columns_mm.len()));
+        if ui
+            .add_enabled(table.columns_mm.len() > 1, egui::Button::new("-"))
+            .clicked()
+            && table.remove_column()
+        {
+            changed = true;
+            sync_box = true;
+        }
+        if ui
+            .add_enabled(table.columns_mm.len() < 64, egui::Button::new("+"))
+            .clicked()
+            && table.add_column()
+        {
+            changed = true;
+            sync_box = true;
+        }
+        if ui.button("Equalize").clicked() {
+            table.equalize_columns();
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.label("Fill:");
+        for (fill, label) in [
+            (ptouch_render::frame::FrameFill::None, "Transparent"),
+            (ptouch_render::frame::FrameFill::Paper, "Tape"),
+        ] {
+            changed |= ui.selectable_value(&mut table.fill, fill, label).changed();
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Outer border:");
+        changed |= ui
+            .add(
+                crate::widgets::decimal_drag(&mut table.outer_border_mm)
+                    .range(0.0..=20.0)
+                    .speed(0.05)
+                    .min_decimals(2)
+                    .suffix(" mm"),
+            )
+            .changed();
+    });
+    changed |= ui
+        .push_id("table_outer_pattern", |ui| {
+            show_stroke_pattern(ui, &mut table.outer_pattern)
+        })
+        .inner;
+    ui.horizontal(|ui| {
+        ui.label("Inner grid:");
+        changed |= ui
+            .add(
+                crate::widgets::decimal_drag(&mut table.inner_grid_mm)
+                    .range(0.0..=20.0)
+                    .speed(0.05)
+                    .min_decimals(2)
+                    .suffix(" mm"),
+            )
+            .changed();
+    });
+    changed |= ui
+        .push_id("table_inner_pattern", |ui| {
+            show_stroke_pattern(ui, &mut table.inner_pattern)
+        })
+        .inner;
+    ui.horizontal(|ui| {
+        ui.label("Cell padding:");
+        changed |= ui
+            .add(
+                crate::widgets::decimal_drag(&mut table.cell_padding_mm)
+                    .range(0.0..=50.0)
+                    .speed(0.05)
+                    .min_decimals(2)
+                    .suffix(" mm"),
+            )
+            .changed();
+    });
+
+    ui.separator();
+    let rows = table.rows_mm.len();
+    let cols = table.columns_mm.len();
+    let clamped = (
+        state.selected_table_cell.0.min(rows.saturating_sub(1)),
+        state.selected_table_cell.1.min(cols.saturating_sub(1)),
+    );
+    let active = table.owner_of(clamped.0, clamped.1).unwrap_or(clamped);
+    state.selected_table_cell = active;
+
+    ui.label("Cells:");
+    egui::ScrollArea::horizontal()
+        .id_salt(("table_cell_picker", state.selected_element))
+        .show(ui, |ui| {
+            egui::Grid::new(("table_cell_grid", state.selected_element))
+                .spacing(egui::vec2(2.0, 2.0))
+                .show(ui, |ui| {
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            let owner = table.owner_of(r, c).unwrap_or((r, c));
+                            let is_selected = owner == active;
+                            let caption = if owner != (r, c) {
+                                format!("=R{}C{}", owner.0 + 1, owner.1 + 1)
+                            } else {
+                                let preview = table
+                                    .cells
+                                    .iter()
+                                    .find(|cell| cell.row == r && cell.col == c)
+                                    .map(|cell| cell.content.trim())
+                                    .unwrap_or("");
+                                if preview.is_empty() {
+                                    format!("R{}C{}", r + 1, c + 1)
+                                } else {
+                                    let short: String = preview.chars().take(6).collect();
+                                    short
+                                }
+                            };
+                            if ui
+                                .add_sized(
+                                    [46.0, 22.0],
+                                    egui::Button::selectable(is_selected, caption).truncate(),
+                                )
+                                .on_hover_text(format!("Row {}, Column {}", r + 1, c + 1))
+                                .clicked()
+                            {
+                                state.selected_table_cell = owner;
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+
+    let active = state.selected_table_cell;
+    let (row_span, col_span) = table
+        .cells
+        .iter()
+        .find(|cell| cell.row == active.0 && cell.col == active.1)
+        .map_or((1, 1), |cell| (cell.row_span, cell.col_span));
+
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(active.1 + col_span < cols, egui::Button::new("Merge right"))
+            .clicked()
+            && table.merge_right(active.0, active.1)
+        {
+            changed = true;
+        }
+        if ui
+            .add_enabled(active.0 + row_span < rows, egui::Button::new("Merge down"))
+            .clicked()
+            && table.merge_down(active.0, active.1)
+        {
+            changed = true;
+        }
+        if ui
+            .add_enabled(row_span > 1 || col_span > 1, egui::Button::new("Unmerge"))
+            .clicked()
+            && table.unmerge(active.0, active.1)
+        {
+            changed = true;
+        }
+    });
+
+    ui.horizontal(|ui| {
+        ui.label(format!("Col {} width:", active.1 + 1));
+        if ui
+            .add(
+                crate::widgets::decimal_drag(&mut table.columns_mm[active.1])
+                    .range(0.5..=1000.0)
+                    .speed(0.2)
+                    .min_decimals(2)
+                    .suffix(" mm"),
+            )
+            .changed()
+        {
+            changed = true;
+            sync_box = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(format!("Row {} height:", active.0 + 1));
+        if ui
+            .add(
+                crate::widgets::decimal_drag(&mut table.rows_mm[active.0])
+                    .range(0.5..=1000.0)
+                    .speed(0.2)
+                    .min_decimals(2)
+                    .suffix(" mm"),
+            )
+            .changed()
+        {
+            changed = true;
+            sync_box = true;
+        }
+    });
+
+    ui.separator();
+    ui.label(format!(
+        "Cell R{}C{} ({}x{}):",
+        active.0 + 1,
+        active.1 + 1,
+        row_span,
+        col_span
+    ));
+    let cell = table.cell_mut(active.0, active.1);
+    let editor_id = egui::Id::new((
+        "table_cell_editor",
+        state.editor_generation,
+        state.selected_element,
+        active,
+    ));
+    changed |= crate::rich_text_editor::show(
+        ui,
+        &mut cell.content,
+        &mut cell.styles,
+        editor_id,
+        &state.font_name,
+        cell.font_size.unwrap_or(10.0),
+        &state.available_fonts,
+    );
+    changed |= show_font_properties(ui, &mut cell.font_size, &mut cell.align, true, state);
+    changed |= show_vertical_alignment(ui, &mut cell.vertical_align);
+    changed |= ui
+        .checkbox(&mut cell.vertical, "Vertical text (top-to-bottom)")
+        .changed();
+    ui.horizontal(|ui| {
+        ui.label("Effect:");
+        egui::ComboBox::from_id_salt(("table_cell_effect", active))
+            .selected_text(cell.effect.label())
+            .show_ui(ui, |ui| {
+                for &option in ptouch_render::text::TextEffect::ALL {
+                    changed |= ui
+                        .selectable_value(&mut cell.effect, option, option.label())
+                        .changed();
+                }
+            });
+    });
+
+    let new_box = sync_box.then(|| (table.total_width_mm(), table.total_height_mm()));
+    (changed, new_box)
 }
 
 /// Read and decode an image file, updating the embedded bytes and render cache.

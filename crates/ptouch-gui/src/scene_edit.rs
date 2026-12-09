@@ -336,6 +336,7 @@ impl AppState {
         }
         let added_label = match &self.elements[index].as_object().unwrap().content {
             ObjectContent::Frame { .. } => "Frame added with free positioning",
+            ObjectContent::Table { .. } => "Table added with free positioning",
             _ => "Shape added with free positioning",
         };
         self.canvas_edit_target = CanvasEditTarget::Content;
@@ -391,6 +392,34 @@ impl AppState {
         let mut frame = self.default_object_frame(width, height);
         frame.y_mm = ((self.printable_height_mm() - height) / 2.0).max(0.0);
         let object = self.frame_object(kind, frame);
+        self.append_scene_object(object, None)
+    }
+
+    fn table_object(&self, table: ptouch_render::table::TableData, frame: TextBox) -> LabelObject {
+        let mut object = LabelObject::text("", frame);
+        object.layout = Some(free_layout());
+        object.content_box = Some(content_box(&object.frame));
+        object.content = ObjectContent::Table {
+            table: Box::new(table),
+        };
+        object
+    }
+
+    pub fn add_table(&mut self) -> bool {
+        let height = (self.printable_height_mm() * 0.88).max(4.0);
+        let row_h = (height / 2.0).max(1.0);
+        let col_w = (row_h * 2.0).max(8.0);
+        let table = ptouch_render::table::TableData {
+            columns_mm: vec![col_w, col_w],
+            rows_mm: vec![row_h, row_h],
+            ..Default::default()
+        };
+        let width = table.total_width_mm();
+        let total_height = table.total_height_mm();
+        let mut frame = self.default_object_frame(width, total_height);
+        frame.y_mm = ((self.printable_height_mm() - total_height) / 2.0).max(0.0);
+        self.selected_table_cell = (0, 0);
+        let object = self.table_object(table, frame);
         self.append_scene_object(object, None)
     }
 
@@ -490,6 +519,26 @@ impl AppState {
             return false;
         };
         let object = self.frame_object(kind, frame);
+        self.append_scene_object(object, Some(host))
+    }
+
+    pub fn add_overlay_table(&mut self, host: usize) -> bool {
+        let Some((_, _, width, height)) = self.element_rect_mm(host) else {
+            return false;
+        };
+        let col_w = (width / 2.0).max(1.0);
+        let row_h = (height / 2.0).max(1.0);
+        let table = ptouch_render::table::TableData {
+            columns_mm: vec![col_w, col_w],
+            rows_mm: vec![row_h, row_h],
+            ..Default::default()
+        };
+        let Some(frame) = self.overlay_frame(host, table.total_width_mm(), table.total_height_mm())
+        else {
+            return false;
+        };
+        self.selected_table_cell = (0, 0);
+        let object = self.table_object(table, frame);
         self.append_scene_object(object, Some(host))
     }
 
@@ -1727,6 +1776,23 @@ mod tests {
             &second.content,
             ObjectContent::Frame { style } if style.kind == FrameKind::Double
         ));
+        assert!(second.scene.as_ref().unwrap().anchor.is_some());
+        state.validate_scene_geometry().unwrap();
+    }
+
+    #[test]
+    fn tables_add_as_free_scene_objects_and_attach_as_overlays() {
+        let mut state = AppState::default();
+        assert!(state.add_table());
+        assert!(state.add_overlay_table(0));
+        assert_eq!(state.elements.len(), 2);
+        let first = state.elements[0].as_object().unwrap();
+        assert!(matches!(
+            &first.content,
+            ObjectContent::Table { table } if table.rows_mm.len() == 2 && table.columns_mm.len() == 2
+        ));
+        let second = state.elements[1].as_object().unwrap();
+        assert!(matches!(&second.content, ObjectContent::Table { .. }));
         assert!(second.scene.as_ref().unwrap().anchor.is_some());
         state.validate_scene_geometry().unwrap();
     }

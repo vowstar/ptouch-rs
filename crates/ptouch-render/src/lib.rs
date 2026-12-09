@@ -24,6 +24,7 @@ pub mod shape;
 pub mod stroke;
 pub mod styled_text;
 pub mod surface;
+pub mod table;
 pub mod text;
 
 #[cfg(test)]

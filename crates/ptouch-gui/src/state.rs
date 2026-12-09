@@ -241,6 +241,8 @@ pub struct AppState {
     pub rotation_input: String,
     /// Buffer for font search/filter in properties panel.
     pub font_search: String,
+    /// Selected `(row, col)` cell when editing a native table object.
+    pub selected_table_cell: (usize, usize),
     /// Calibration is opt-in for each session and never part of a layout.
     pub calibration_enabled: bool,
     pub calibration: ptouch_render::calibration::PrintCalibration,
@@ -339,6 +341,7 @@ impl Default for AppState {
             status_message: "Ready".to_string(),
             rotation_input: String::new(),
             font_search: String::new(),
+            selected_table_cell: (0, 0),
             calibration_enabled: false,
             calibration: ptouch_render::calibration::PrintCalibration {
                 name: "Custom printer".into(),
@@ -379,6 +382,7 @@ impl AppState {
                         object.content,
                         ObjectContent::Shape { .. }
                             | ObjectContent::Frame { .. }
+                            | ObjectContent::Table { .. }
                             | ObjectContent::Text {
                                 effect: ptouch_render::text::TextEffect::Invert,
                                 ..
@@ -433,6 +437,7 @@ impl AppState {
                 object.content,
                 ObjectContent::Shape { .. }
                     | ObjectContent::Frame { .. }
+                    | ObjectContent::Table { .. }
                     | ObjectContent::Text {
                         effect: ptouch_render::text::TextEffect::Invert,
                         ..

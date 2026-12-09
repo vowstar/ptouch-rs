@@ -39,6 +39,7 @@ pub enum ToolbarAction {
     AddCircle,
     AddTriangle,
     AddFrame(ptouch_render::frame::FrameKind),
+    AddTable,
     AddSymbol(String),
     CutMark,
     Padding,
@@ -185,6 +186,15 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
                     }
                 }
             });
+            if ui
+                .button("Add Table")
+                .on_hover_text(
+                    "Add a native grid table. Convert legacy layouts to free layout first.",
+                )
+                .clicked()
+            {
+                action = Some(ToolbarAction::AddTable);
+            }
         });
         ui.menu_button("Insert Symbol", |ui| {
             ui.set_max_width(220.0);
@@ -270,6 +280,9 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
         }
         ToolbarAction::AddFrame(kind) => {
             state.add_frame(kind);
+        }
+        ToolbarAction::AddTable => {
+            state.add_table();
         }
         ToolbarAction::AddSymbol(symbol) => {
             state.add_symbol(&symbol);

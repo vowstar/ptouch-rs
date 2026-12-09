@@ -185,6 +185,7 @@ enum AttachmentAction {
     AddImage,
     AddShape(ShapeKind, bool),
     AddFrame(FrameKind),
+    AddTable,
     Attach(usize),
     Detach,
     Align(f64, f64),
@@ -437,6 +438,7 @@ pub fn show_attachment(ui: &mut egui::Ui, state: &mut AppState) -> bool {
                             AttachmentAction::AddShape(ShapeKind::Triangle, false),
                         ),
                         ("Frame", AttachmentAction::AddFrame(FrameKind::Double)),
+                        ("Table", AttachmentAction::AddTable),
                     ] {
                         if ui.button(label).clicked() {
                             action = Some(next);
@@ -488,6 +490,7 @@ pub fn show_attachment(ui: &mut egui::Ui, state: &mut AppState) -> bool {
             state.add_overlay_shape(index, kind, circle)
         }
         Some(AttachmentAction::AddFrame(kind)) => state.add_overlay_frame(index, kind),
+        Some(AttachmentAction::AddTable) => state.add_overlay_table(index),
         Some(AttachmentAction::Attach(host)) => state.attach_overlay(index, host),
         Some(AttachmentAction::Detach) => state.detach_overlay(index),
         Some(AttachmentAction::Align(horizontal, vertical)) => {

@@ -223,7 +223,8 @@ impl LabelDocument {
         Ok(())
     }
 
-    /// Collect the unique `{{name}}` placeholder names used in text elements.
+    /// Collect the unique `{{name}}` placeholder names used in text elements
+    /// and table cells.
     ///
     /// The result is sorted for stable display and de-duplication.
     pub fn placeholders(&self) -> Vec<String> {
@@ -232,11 +233,21 @@ impl LabelDocument {
             if let Some(content) = element.text_content() {
                 collect_placeholder_names(content, &mut names);
             }
+            if let Some(LabelObject {
+                content: ObjectContent::Table { table },
+                ..
+            }) = element.as_object()
+            {
+                for cell in &table.cells {
+                    collect_placeholder_names(&cell.content, &mut names);
+                }
+            }
         }
         names.into_iter().collect()
     }
 
-    /// Replace `{{name}}` placeholders in all text elements using `values`.
+    /// Replace `{{name}}` placeholders in all text elements and table cells
+    /// using `values`.
     ///
     /// A placeholder with no matching value is replaced with an empty string;
     /// callers that want to reject missing values should check
@@ -252,34 +263,23 @@ impl LabelDocument {
             }) = element.as_object_mut()
                 && !styles.is_empty()
             {
-                let mut rich = crate::styled_text::StyledText {
-                    text: content.clone(),
-                    spans: styles.clone(),
-                };
-                let mut replacements = Vec::new();
-                let mut rest = content.as_str();
-                let mut base = 0;
-                while let Some(start) = rest.find("{{") {
-                    let after = &rest[start + 2..];
-                    let Some(end) = after.find("}}") else {
-                        break;
-                    };
-                    let name = after[..end].trim();
-                    if is_valid_placeholder(name) {
-                        let from = content[..base + start].chars().count();
-                        let to = content[..base + start + 2 + end + 2].chars().count();
-                        replacements
-                            .push((from..to, values.get(name).cloned().unwrap_or_default()));
+                apply_values_to_styled(content, styles, values);
+                continue;
+            }
+            if let Some(LabelObject {
+                content: ObjectContent::Table { table },
+                ..
+            }) = element.as_object_mut()
+            {
+                for cell in &mut table.cells {
+                    if !cell.styles.is_empty() {
+                        apply_values_to_styled(&mut cell.content, &mut cell.styles, values);
+                    } else {
+                        cell.content = substitute_placeholders(&cell.content, |name| {
+                            values.get(name).cloned()
+                        });
                     }
-                    base += start + 2 + end + 2;
-                    rest = &content[base..];
                 }
-                for (range, value) in replacements.into_iter().rev() {
-                    let style = rich.style_at(range.start);
-                    rich.replace(range, &value, &style);
-                }
-                *content = rich.text;
-                *styles = rich.spans;
                 continue;
             }
             if let Some(content) = element.text_content_mut() {
@@ -307,6 +307,42 @@ impl LabelDocument {
         *self = crate::layout::convert_to_objects(self, tape_width_px, target_dpi, renderer)?;
         Ok(())
     }
+}
+
+/// Substitute `{{name}}` placeholders in a rich-styled string while preserving
+/// span boundaries.
+fn apply_values_to_styled(
+    content: &mut String,
+    styles: &mut Vec<crate::styled_text::StyleSpan>,
+    values: &BTreeMap<String, String>,
+) {
+    let mut rich = crate::styled_text::StyledText {
+        text: content.clone(),
+        spans: styles.clone(),
+    };
+    let mut replacements = Vec::new();
+    let mut rest = content.as_str();
+    let mut base = 0;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let name = after[..end].trim();
+        if is_valid_placeholder(name) {
+            let from = content[..base + start].chars().count();
+            let to = content[..base + start + 2 + end + 2].chars().count();
+            replacements.push((from..to, values.get(name).cloned().unwrap_or_default()));
+        }
+        base += start + 2 + end + 2;
+        rest = &content[base..];
+    }
+    for (range, value) in replacements.into_iter().rev() {
+        let style = rich.style_at(range.start);
+        rich.replace(range, &value, &style);
+    }
+    *content = rich.text;
+    *styles = rich.spans;
 }
 
 /// True if `name` is a valid placeholder identifier: non-empty and made of
@@ -505,6 +541,9 @@ pub enum ObjectContent {
     Frame {
         style: crate::frame::FrameStyle,
     },
+    Table {
+        table: Box<crate::table::TableData>,
+    },
     CutMark,
     /// An empty physical frame which still occupies its full width.
     Padding,
@@ -571,6 +610,19 @@ impl LabelObject {
                 ));
             }
             style.validate()?;
+        }
+        if let ObjectContent::Table { table } = &self.content {
+            if version < 15 {
+                return Err(RenderError::Layout(
+                    "tables require layout version 15".into(),
+                ));
+            }
+            if self.content_box.is_none() {
+                return Err(RenderError::Layout(
+                    "tables require independent content geometry".into(),
+                ));
+            }
+            table.validate()?;
         }
         if let Some(border) = &self.border {
             if version < 10 {
@@ -683,7 +735,10 @@ impl LabelElement {
                 {
                     required = 14;
                 }
-                if matches!(object.content, ObjectContent::Frame { .. }) {
+                if matches!(
+                    object.content,
+                    ObjectContent::Frame { .. } | ObjectContent::Table { .. }
+                ) {
                     required = required.max(15);
                 }
                 if object.border.is_some() {
@@ -845,6 +900,10 @@ impl LabelElement {
                 content: ObjectContent::Frame { style },
                 ..
             }) => format!("Frame: {}", style.kind.label()),
+            LabelElement::Object(LabelObject {
+                content: ObjectContent::Table { table },
+                ..
+            }) => format!("Table ({}x{})", table.rows_mm.len(), table.columns_mm.len()),
             LabelElement::CutMark
             | LabelElement::Object(LabelObject {
                 content: ObjectContent::CutMark,

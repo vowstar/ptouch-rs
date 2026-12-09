@@ -616,3 +616,88 @@ fn vertical_text_and_text_effects_require_v15_and_round_trip() {
         assert!(bmp.data().iter().any(|b| *b != 0), "{effect:?}");
     }
 }
+
+#[test]
+fn native_tables_require_v15_round_trip_substitute_placeholders_and_mask_layers() {
+    use std::collections::BTreeMap;
+
+    use ptouch_render::styled_text::{StyleSpan, TextStyle};
+    use ptouch_render::table::{TableCell, TableData};
+    use ptouch_render::text::TextEffect;
+
+    let table = TableData {
+        columns_mm: vec![12.0, 12.0],
+        rows_mm: vec![5.0, 5.0],
+        fill: FrameFill::Paper,
+        cells: vec![
+            TableCell {
+                row: 0,
+                col: 0,
+                col_span: 2,
+                content: "Rack {{rack}}".into(),
+                effect: TextEffect::Invert,
+                ..Default::default()
+            },
+            TableCell {
+                row: 1,
+                col: 0,
+                content: "Port {{port}}".into(),
+                styles: vec![StyleSpan {
+                    start: 5,
+                    end: 13,
+                    style: TextStyle {
+                        bold: true,
+                        ..Default::default()
+                    },
+                }],
+                ..Default::default()
+            },
+            TableCell::new(1, 1, "OK"),
+        ],
+        ..Default::default()
+    };
+    table.validate().unwrap();
+
+    let mut element = shape(10.0, 4.0, 170.0, 64.0, ShapeFill::None);
+    element.as_object_mut().unwrap().content = ObjectContent::Table {
+        table: Box::new(table),
+    };
+
+    let bg = shape(0.0, 0.0, 200.0, 72.0, ShapeFill::Ink);
+    let doc = document(vec![bg, element]);
+    assert_eq!(
+        doc.placeholders(),
+        vec!["port".to_string(), "rack".to_string()]
+    );
+
+    let toml_text = doc.to_toml_string().unwrap();
+    let mut parsed = LabelDocument::from_toml_str(&toml_text).unwrap();
+    assert_eq!(parsed.version, 15);
+    assert_eq!(parsed.elements[1].minimum_version(), 15);
+    assert_eq!(parsed.elements[1].display_name(), "Table (2x2)");
+
+    let downgraded = toml_text.replacen("version = 15", "version = 14", 1);
+    assert!(LabelDocument::from_toml_str(&downgraded).is_err());
+
+    parsed.apply_values(&BTreeMap::from([
+        ("rack".into(), "A1".into()),
+        ("port".into(), "07".into()),
+    ]));
+    assert!(parsed.placeholders().is_empty());
+
+    let ObjectContent::Table { table } = &parsed.elements[1].as_object().unwrap().content else {
+        panic!("expected table");
+    };
+    assert_eq!(table.cells[0].content, "Rack A1");
+    assert_eq!(table.cells[1].content, "Port 07");
+    assert_eq!(table.cells[1].styles.len(), 1);
+    assert_eq!(table.cells[1].styles[0].start, 5);
+    assert_eq!(table.cells[1].styles[0].end, 7);
+
+    let bmp = render(&parsed, 180);
+    assert!(bmp.data().iter().any(|b| *b != 0));
+    // Solid black background outside the table remains black, while the paper-filled
+    // table covers the interior background behind cell whitespace.
+    assert!(bmp.get_pixel(2, 2));
+    assert!(!bmp.get_pixel(14, 48));
+}
