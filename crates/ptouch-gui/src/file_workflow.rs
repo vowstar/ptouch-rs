@@ -13,6 +13,7 @@ use ptouch_render::document::{DEFAULT_DOCUMENT_VERSION, LabelDocument};
 pub enum FileAction {
     New,
     Open,
+    ImportLbx,
     OpenPath(PathBuf),
     Close,
 }
@@ -84,6 +85,13 @@ fn file_name(path: &Path) -> String {
 }
 
 pub fn open_path(state: &mut AppState, path: &Path) -> Result<(), String> {
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lbx"))
+    {
+        return import_lbx_path(state, path);
+    }
     let document = std::fs::read_to_string(path)
         .map_err(|error| error.to_string())
         .and_then(|text| LabelDocument::from_toml_str(&text).map_err(|error| error.to_string()))?;
@@ -95,6 +103,41 @@ pub fn open_path(state: &mut AppState, path: &Path) -> Result<(), String> {
     state.history = Default::default();
     state.recent_files.remember(path);
     set_file_status(state, "Opened", path);
+    Ok(())
+}
+
+/// Import a Brother `.lbx` file as a new unsaved layout so saving never
+/// overwrites the original `.lbx` archive.
+pub fn import_lbx_path(state: &mut AppState, path: &Path) -> Result<(), String> {
+    let mut result =
+        ptouch_render::lbx::import_lbx_path(path).map_err(|error| error.to_string())?;
+    let imported_font = result.document.font_name.clone();
+    if !imported_font.is_empty()
+        && !state.available_fonts.is_empty()
+        && !state
+            .available_fonts
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&imported_font))
+    {
+        result.warnings.push(format!(
+            "Font '{imported_font}' is not installed on this system; rendering will fall back to an available font"
+        ));
+    }
+    crate::panels::toolbar::apply_layout(state, result.document)?;
+    state.document_session.reset(&state.document());
+    state.file_baseline_pending = false;
+    state.history = Default::default();
+    let name = file_name(path);
+    if result.warnings.is_empty() {
+        state.lbx_import_warnings = None;
+        set_file_status(state, "Imported", path);
+    } else {
+        let count = result.warnings.len();
+        let message = format!("Imported {name} ({count} notice(s))");
+        state.status_tooltip = Some((message.clone(), path.display().to_string()));
+        state.status_message = message;
+        state.lbx_import_warnings = Some((name, result.warnings));
+    }
     Ok(())
 }
 
@@ -177,6 +220,29 @@ pub fn show_pending(ctx: &egui::Context, state: &mut AppState) {
         }
         return;
     }
+    if let Some((name, warnings)) = state.lbx_import_warnings.clone() {
+        let response = egui::Modal::new(egui::Id::new("lbx_import_warnings")).show(ctx, |ui| {
+            ui.set_max_width(ui.available_width().min(520.0));
+            ui.heading(format!("Imported {name}"));
+            ui.small("Opened as a new unsaved layout. Use Save to store it as a .ptl file.");
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .max_height(200.0)
+                .show(ui, |ui| {
+                    for warning in &warnings {
+                        ui.label(format!("• {warning}"));
+                    }
+                });
+            ui.add_space(6.0);
+            if ui.button("OK").clicked() {
+                state.lbx_import_warnings = None;
+            }
+        });
+        if response.should_close() {
+            state.lbx_import_warnings = None;
+        }
+        return;
+    }
     let Some(action) = state.pending_file_action.clone() else {
         return;
     };
@@ -188,7 +254,7 @@ pub fn show_pending(ctx: &egui::Context, state: &mut AppState) {
             ui.heading("Unsaved changes");
             ui.label(match action {
                 FileAction::New => "Save changes before you make a new label?",
-                FileAction::Open | FileAction::OpenPath(_) => {
+                FileAction::Open | FileAction::ImportLbx | FileAction::OpenPath(_) => {
                     "Save changes before you open another file?"
                 }
                 FileAction::Close => "Save changes before you close the program?",
@@ -223,7 +289,16 @@ pub fn show_pending(ctx: &egui::Context, state: &mut AppState) {
     match action {
         Some(FileAction::New) => new_document(state),
         Some(FileAction::Open) => {
-            let mut dialog = crate::widgets::layout_file_dialog();
+            let mut dialog = crate::widgets::open_layout_file_dialog();
+            if let Some(parent) = state.document_session.current_path().and_then(Path::parent) {
+                dialog = dialog.set_directory(parent);
+            }
+            if let Some(path) = dialog.pick_file() {
+                open_or_report(state, &path);
+            }
+        }
+        Some(FileAction::ImportLbx) => {
+            let mut dialog = crate::widgets::lbx_file_dialog();
             if let Some(parent) = state.document_session.current_path().and_then(Path::parent) {
                 dialog = dialog.set_directory(parent);
             }
@@ -312,5 +387,105 @@ mod output_range_tests {
         assert!(state.elements.is_empty());
         assert!(!state.history.can_undo());
         assert!(!state.document_session.is_modified(&state.document()));
+    }
+
+    #[test]
+    fn import_lbx_opens_as_unsaved_layout_and_never_sets_save_path_to_lbx() {
+        // Minimal uncompressed ZIP containing a valid label.xml with one text object.
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<pt:document xmlns:pt="http://schemas.brother.info/ptouch/2007/lbx/main"
+             xmlns:style="http://schemas.brother.info/ptouch/2007/lbx/style"
+             xmlns:text="http://schemas.brother.info/ptouch/2007/lbx/text"
+             version="1.1">
+  <pt:body currentSheet="Sheet 1">
+    <style:sheet name="Sheet 1">
+      <style:paper width="68.0pt" height="100.0pt" orientation="landscape" autoLength="true"/>
+      <style:backGround x="0pt" y="0pt" width="100pt" height="51.2pt"/>
+      <pt:objects>
+        <text:text>
+          <pt:objectStyle x="4pt" y="4pt" width="60pt" height="30pt"/>
+          <text:ptFontInfo>
+            <text:logFont name="NonExistentFontXYZ"/>
+          </text:ptFontInfo>
+          <pt:data>Hello LBX</pt:data>
+        </text:text>
+      </pt:objects>
+    </style:sheet>
+  </pt:body>
+</pt:document>"#;
+
+        let name = b"label.xml";
+        let crc = {
+            // Standard IEEE CRC-32 for the uncompressed payload.
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in xml {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        };
+        let mut zip = Vec::new();
+        zip.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(xml.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(xml.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(xml);
+        let cd_offset = zip.len() as u32;
+        let mut cd = Vec::new();
+        cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&(xml.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(xml.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(name);
+        let cd_size = cd.len() as u32;
+        zip.extend_from_slice(&cd);
+        zip.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let path = std::env::temp_dir().join(format!("ptouch-gui-test-{}.lbx", std::process::id()));
+        std::fs::write(&path, &zip).unwrap();
+
+        let mut state = AppState {
+            available_fonts: vec!["DejaVuSans".into()],
+            ..Default::default()
+        };
+        open_path(&mut state, &path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(state.document_session.current_path().is_none());
+        assert_eq!(state.tape_width_mm, 24);
+        assert_eq!(state.elements.len(), 1);
+        let (_, warnings) = state.lbx_import_warnings.as_ref().unwrap();
+        assert!(warnings.iter().any(|w| w.contains("NonExistentFontXYZ")));
     }
 }

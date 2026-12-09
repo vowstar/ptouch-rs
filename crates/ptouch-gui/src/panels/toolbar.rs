@@ -51,6 +51,7 @@ pub enum ToolbarAction {
     SaveAs,
     New,
     Open,
+    ImportLbx,
     OpenRecent(usize),
     ClearRecent,
     Info,
@@ -73,7 +74,11 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
     }
     ui.horizontal_wrapped(|ui| {
         ui.menu_button("File", |ui| {
-            for (label, command) in [("New", ToolbarAction::New), ("Open", ToolbarAction::Open)] {
+            for (label, command) in [
+                ("New", ToolbarAction::New),
+                ("Open", ToolbarAction::Open),
+                ("Import .lbx...", ToolbarAction::ImportLbx),
+            ] {
                 if ui.button(label).clicked() {
                     action = Some(command);
                     ui.close();
@@ -368,6 +373,9 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
         }
         ToolbarAction::Open => {
             crate::file_workflow::request(state, crate::file_workflow::FileAction::Open)
+        }
+        ToolbarAction::ImportLbx => {
+            crate::file_workflow::request(state, crate::file_workflow::FileAction::ImportLbx)
         }
         ToolbarAction::OpenRecent(index) => {
             if let Some(path) = state.recent_files.paths().get(index).cloned() {

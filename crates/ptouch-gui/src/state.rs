@@ -168,6 +168,7 @@ pub struct AppState {
     pub pending_file_action: Option<crate::file_workflow::FileAction>,
     pub recent_files: crate::recent_files::RecentFiles,
     pub file_open_error: Option<(std::path::PathBuf, String)>,
+    pub lbx_import_warnings: Option<(String, Vec<String>)>,
     pub file_baseline_pending: bool,
     /// New/Open reset view positions, while Save and Undo keep them.
     pub file_view_generation: u64,
@@ -299,6 +300,7 @@ impl Default for AppState {
             pending_file_action: None,
             recent_files: Default::default(),
             file_open_error: None,
+            lbx_import_warnings: None,
             file_baseline_pending: false,
             file_view_generation: 0,
             close_approved: false,

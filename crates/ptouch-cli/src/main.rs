@@ -52,6 +52,8 @@ struct Cli {
 enum Commands {
     /// Print labels with text, images, or both
     Print(PrintArgs),
+    /// Import a Brother P-touch Editor (.lbx) file into a native .ptl layout
+    Import(ImportArgs),
     /// Show printer and tape information
     Info(InfoArgs),
     /// List supported printer models
@@ -89,9 +91,9 @@ struct PrintArgs {
     #[arg(value_name = "TEXT")]
     text: Vec<String>,
 
-    /// Print a saved layout file (.ptl). The layout is authoritative; ad-hoc
-    /// content flags (text, --image, --font, --size, --align, --margin, --cut,
-    /// --pad) are ignored with a warning.
+    /// Print a saved layout file (.ptl) or Brother P-touch (.lbx) file.
+    /// The layout is authoritative; ad-hoc content flags (text, --image,
+    /// --font, --size, --align, --margin, --cut, --pad) are ignored with a warning.
     #[arg(short = 'l', long, value_name = "FILE")]
     layout: Option<String>,
 
@@ -203,6 +205,21 @@ struct PrintArgs {
     /// Enable debug output
     #[arg(long)]
     debug: bool,
+}
+
+#[derive(clap::Args, Clone)]
+struct ImportArgs {
+    /// Input Brother P-touch Editor .lbx file
+    #[arg(value_name = "INPUT")]
+    input: String,
+
+    /// Output .ptl path (defaults to <input-stem>.ptl; use '-' for stdout)
+    #[arg(short = 'o', long, value_name = "FILE")]
+    output: Option<String>,
+
+    /// Sheet name to import when the .lbx contains multiple sheets
+    #[arg(long, value_name = "NAME")]
+    sheet: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -551,6 +568,12 @@ fn main() {
             }
         }
         Commands::Gui => execute_gui(),
+        Commands::Import(args) => {
+            if let Err(e) = execute_import(&args) {
+                eprintln!("Error: {}", e);
+                process::exit(1);
+            }
+        }
         Commands::Info(args) => {
             init_logging(args.debug);
             if let Err(e) = execute_info(&args) {
@@ -981,10 +1004,56 @@ fn validate_bluetooth_print_options(args: &PrintArgs) -> Result<(), PtouchError>
     Ok(())
 }
 
-/// Load a `.ptl` layout, render it, and either print it or save as an image.
+/// Import a `.lbx` file and write a native `.ptl` layout.
+fn execute_import(args: &ImportArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let input_path = Path::new(&args.input);
+    let options = ptouch_render::lbx::LbxImportOptions {
+        sheet: args.sheet.clone(),
+        ..Default::default()
+    };
+    let result = ptouch_render::lbx::import_lbx_path_with_options(input_path, &options)?;
+    for warning in &result.warnings {
+        eprintln!("WARN: {}", warning);
+    }
+    let toml_text = result.document.to_toml_string()?;
+    if args.output.as_deref() == Some("-") {
+        print!("{}", toml_text);
+        return Ok(());
+    }
+    let output_path = args
+        .output
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| input_path.with_extension("ptl"));
+    std::fs::write(&output_path, toml_text)?;
+    eprintln!(
+        "Imported '{}' (sheet '{}', {} mm tape, {} element(s)) -> '{}'",
+        input_path.display(),
+        result.sheet_name,
+        result.document.tape_width_mm,
+        result.document.elements.len(),
+        output_path.display()
+    );
+    Ok(())
+}
+
+/// Load a `.ptl` or `.lbx` layout, render it, and either print it or save as an image.
 fn print_layout(args: &PrintArgs, layout_path: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let text = std::fs::read_to_string(layout_path)?;
-    let mut doc = LabelDocument::from_toml_str(&text)?;
+    let path = Path::new(layout_path);
+    let is_lbx = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lbx"));
+    let mut doc = if is_lbx {
+        let imported = ptouch_render::lbx::import_lbx_path(path)?;
+        for warning in &imported.warnings {
+            eprintln!("WARN: {}", warning);
+        }
+        imported.document
+    } else {
+        let text = std::fs::read_to_string(path)?;
+        LabelDocument::from_toml_str(&text)?
+    };
 
     if args.list_vars {
         for name in doc.placeholders() {
@@ -2639,5 +2708,25 @@ mod tests {
             2
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn import_command_parses_input_output_and_sheet() {
+        let cli = Cli::try_parse_from([
+            "ptouch",
+            "import",
+            "sample.lbx",
+            "-o",
+            "out.ptl",
+            "--sheet",
+            "Sheet 2",
+        ])
+        .unwrap();
+        let Commands::Import(args) = cli.command else {
+            panic!("expected import command");
+        };
+        assert_eq!(args.input, "sample.lbx");
+        assert_eq!(args.output.as_deref(), Some("out.ptl"));
+        assert_eq!(args.sheet.as_deref(), Some("Sheet 2"));
     }
 }

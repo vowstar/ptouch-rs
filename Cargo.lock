@@ -3183,11 +3183,13 @@ version = "0.15.10"
 dependencies = [
  "base64",
  "cosmic-text",
+ "crc32fast",
  "flate2",
  "image",
  "log",
  "ptouch-core",
  "resvg",
+ "roxmltree 0.21.1",
  "serde",
  "thiserror 2.0.20",
  "toml",

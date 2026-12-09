@@ -58,6 +58,19 @@ pub fn layout_file_dialog() -> rfd::FileDialog {
     rfd::FileDialog::new().add_filter("Layout", &["ptl"])
 }
 
+/// Build an open dialog supporting native `.ptl` layouts and Brother `.lbx` files.
+pub fn open_layout_file_dialog() -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .add_filter("Layouts & Brother LBX", &["ptl", "lbx"])
+        .add_filter("Layout", &["ptl"])
+        .add_filter("Brother LBX", &["lbx"])
+}
+
+/// Build a file dialog filtered to Brother P-touch `.lbx` files.
+pub fn lbx_file_dialog() -> rfd::FileDialog {
+    rfd::FileDialog::new().add_filter("Brother LBX", &["lbx"])
+}
+
 /// iOS-style toggle switch widget.
 ///
 /// Based on the egui demo toggle_switch example.
