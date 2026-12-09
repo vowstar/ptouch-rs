@@ -38,6 +38,7 @@ pub enum ToolbarAction {
     AddEllipse,
     AddCircle,
     AddTriangle,
+    AddFrame(ptouch_render::frame::FrameKind),
     AddSymbol(String),
     CutMark,
     Padding,
@@ -167,6 +168,23 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
                     }
                 }
             });
+            ui.menu_button("Add Frame", |ui| {
+                ui.label("Geometric");
+                for &kind in ptouch_render::frame::FrameKind::GEOMETRIC {
+                    if ui.button(kind.label()).clicked() {
+                        action = Some(ToolbarAction::AddFrame(kind));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.label("Decorative");
+                for &kind in ptouch_render::frame::FrameKind::DECORATIVE {
+                    if ui.button(kind.label()).clicked() {
+                        action = Some(ToolbarAction::AddFrame(kind));
+                        ui.close();
+                    }
+                }
+            });
         });
         ui.menu_button("Insert Symbol", |ui| {
             ui.set_max_width(220.0);
@@ -249,6 +267,9 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
         }
         ToolbarAction::AddTriangle => {
             state.add_shape(ptouch_render::shape::ShapeKind::Triangle, false);
+        }
+        ToolbarAction::AddFrame(kind) => {
+            state.add_frame(kind);
         }
         ToolbarAction::AddSymbol(symbol) => {
             state.add_symbol(&symbol);

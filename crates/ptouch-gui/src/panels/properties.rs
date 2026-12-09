@@ -1025,7 +1025,9 @@ fn show_object_properties(
             let mut changed = show_content_box(ui, object, &resolved, state, alignment);
             if !matches!(
                 object.content,
-                ObjectContent::Line { .. } | ObjectContent::Shape { .. }
+                ObjectContent::Line { .. }
+                    | ObjectContent::Shape { .. }
+                    | ObjectContent::Frame { .. }
             ) {
                 changed |= show_vertical_alignment(ui, &mut object.frame.vertical_align);
             }
@@ -1209,6 +1211,60 @@ fn show_object_properties(
             });
             changed |= show_stroke_pattern(ui, &mut style.pattern);
             ui.small("Tape fill covers lower layers. None keeps the inside transparent.");
+        }
+        ObjectContent::Frame { style } => {
+            ui.label("Frame");
+            egui::ComboBox::from_id_salt("frame_kind")
+                .selected_text(style.kind.label())
+                .show_ui(ui, |ui| {
+                    ui.weak("Geometric");
+                    for &kind in ptouch_render::frame::FrameKind::GEOMETRIC {
+                        changed |= ui
+                            .selectable_value(&mut style.kind, kind, kind.label())
+                            .changed();
+                    }
+                    ui.separator();
+                    ui.weak("Decorative");
+                    for &kind in ptouch_render::frame::FrameKind::DECORATIVE {
+                        changed |= ui
+                            .selectable_value(&mut style.kind, kind, kind.label())
+                            .changed();
+                    }
+                });
+            ui.horizontal(|ui| {
+                ui.label("Fill:");
+                for (fill, label) in [
+                    (ptouch_render::frame::FrameFill::None, "Transparent"),
+                    (ptouch_render::frame::FrameFill::Paper, "Tape"),
+                ] {
+                    changed |= ui.selectable_value(&mut style.fill, fill, label).changed();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Stroke:");
+                changed |= ui
+                    .add(
+                        crate::widgets::decimal_drag(&mut style.stroke_width_mm)
+                            .range(0.05..=20.0)
+                            .speed(0.05)
+                            .min_decimals(2)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Corner:");
+                changed |= ui
+                    .add(
+                        crate::widgets::decimal_drag(&mut style.corner_size_mm)
+                            .range(0.5..=50.0)
+                            .speed(0.1)
+                            .min_decimals(2)
+                            .suffix(" mm"),
+                    )
+                    .changed();
+            });
+            ui.small("Tape fill covers lower layers inside the frame silhouette.");
         }
         ObjectContent::CutMark => {
             ui.label("Cut mark");

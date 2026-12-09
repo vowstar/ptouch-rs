@@ -3,6 +3,7 @@
 
 //! Drawing order and explicit attachments, sharing the normal object selection.
 
+use ptouch_render::frame::FrameKind;
 use ptouch_render::scene::Anchor;
 use ptouch_render::shape::ShapeKind;
 
@@ -183,6 +184,7 @@ enum AttachmentAction {
     AddText,
     AddImage,
     AddShape(ShapeKind, bool),
+    AddFrame(FrameKind),
     Attach(usize),
     Detach,
     Align(f64, f64),
@@ -434,6 +436,7 @@ pub fn show_attachment(ui: &mut egui::Ui, state: &mut AppState) -> bool {
                             "Triangle",
                             AttachmentAction::AddShape(ShapeKind::Triangle, false),
                         ),
+                        ("Frame", AttachmentAction::AddFrame(FrameKind::Double)),
                     ] {
                         if ui.button(label).clicked() {
                             action = Some(next);
@@ -484,6 +487,7 @@ pub fn show_attachment(ui: &mut egui::Ui, state: &mut AppState) -> bool {
         Some(AttachmentAction::AddShape(kind, circle)) => {
             state.add_overlay_shape(index, kind, circle)
         }
+        Some(AttachmentAction::AddFrame(kind)) => state.add_overlay_frame(index, kind),
         Some(AttachmentAction::Attach(host)) => state.attach_overlay(index, host),
         Some(AttachmentAction::Detach) => state.detach_overlay(index),
         Some(AttachmentAction::Align(horizontal, vertical)) => {

@@ -378,6 +378,7 @@ impl AppState {
                     || matches!(
                         object.content,
                         ObjectContent::Shape { .. }
+                            | ObjectContent::Frame { .. }
                             | ObjectContent::Image {
                                 preserve_alpha: true,
                                 ..
@@ -427,6 +428,7 @@ impl AppState {
             || matches!(
                 object.content,
                 ObjectContent::Shape { .. }
+                    | ObjectContent::Frame { .. }
                     | ObjectContent::Image {
                         preserve_alpha: true,
                         ..

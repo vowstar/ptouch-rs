@@ -12,6 +12,7 @@ use ptouch_render::{
         ContentBox, LabelDocument, LabelElement, LabelObject, ObjectContent, PositionMode, TextBox,
         render_document,
     },
+    frame::{FrameFill, FrameKind, FrameStyle},
     object_layout::{LayoutOptions, Placement, WidthSizing},
     scene::{self, Anchor},
     shape::{ShapeFill, ShapeKind, ShapeStyle},
@@ -531,4 +532,46 @@ fn a_rotated_single_dot_paper_fill_covers_at_least_one_background_pixel() {
             }
         }
     }
+}
+
+#[test]
+fn decorative_frames_require_v15_round_trip_and_respect_transparency_masks() {
+    let make_frame = |kind: FrameKind, fill: FrameFill| {
+        let mut element = shape(10.0, 8.0, 140.0, 56.0, ShapeFill::None);
+        let object = element.as_object_mut().unwrap();
+        object.content = ObjectContent::Frame {
+            style: FrameStyle {
+                kind,
+                fill,
+                stroke_width_mm: 0.35,
+                corner_size_mm: 2.5,
+            },
+        };
+        element
+    };
+
+    let bg = shape(0.0, 0.0, 160.0, 72.0, ShapeFill::Ink);
+    let transparent_doc = document(vec![
+        bg.clone(),
+        make_frame(FrameKind::CornerStars, FrameFill::None),
+    ]);
+    let toml_text = transparent_doc.to_toml_string().unwrap();
+    let parsed = LabelDocument::from_toml_str(&toml_text).unwrap();
+    assert_eq!(parsed.version, 15);
+    assert_eq!(parsed.elements[1].minimum_version(), 15);
+    assert_eq!(parsed.elements[1].display_name(), "Frame: Corner Stars");
+
+    let downgraded = toml_text.replacen("version = 15", "version = 14", 1);
+    assert!(LabelDocument::from_toml_str(&downgraded).is_err());
+
+    // Transparent frame preserves ink underneath its interior.
+    let transparent_bitmap = render(&parsed, 180);
+    assert!(transparent_bitmap.get_pixel(80, 36));
+
+    // Paper-filled badge covers interior ink while leaving cut-out corners intact.
+    let mut paper_doc = document(vec![bg, make_frame(FrameKind::Badge, FrameFill::Paper)]);
+    paper_doc.version = 15;
+    let paper_bitmap = render(&paper_doc, 180);
+    assert!(!paper_bitmap.get_pixel(80, 36));
+    assert!(paper_bitmap.get_pixel(10, 8));
 }

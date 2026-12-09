@@ -12,6 +12,7 @@ pub mod calibration;
 pub mod compose;
 pub mod document;
 pub mod font;
+pub mod frame;
 pub mod image_loader;
 pub mod layout;
 pub mod object_layout;

@@ -835,7 +835,7 @@ fn render_independent(
     let ppm = f64::from(dpi) / 25.4;
     let minimum = u32::from(matches!(
         object.content,
-        ObjectContent::Line { .. } | ObjectContent::Shape { .. }
+        ObjectContent::Line { .. } | ObjectContent::Shape { .. } | ObjectContent::Frame { .. }
     ));
     let width = boundary(content_box.width_mm, dpi)?.max(minimum);
     let height = boundary(content_box.height_mm, dpi)?.max(minimum);
@@ -866,7 +866,10 @@ fn render_independent(
     {
         if matches!(
             object.content,
-            ObjectContent::CutMark | ObjectContent::Line { .. } | ObjectContent::Shape { .. }
+            ObjectContent::CutMark
+                | ObjectContent::Line { .. }
+                | ObjectContent::Shape { .. }
+                | ObjectContent::Frame { .. }
         ) {
             let (x, y) = (bitmap.width() / 2, bitmap.height() / 2);
             bitmap.ink.set_pixel(x, y, true);
@@ -1046,6 +1049,19 @@ fn render_object_content(
             Ok((RasterLayer::from_ink(bitmap), false, geometry))
         }
         ObjectContent::Shape { style } => {
+            let source = style.raster(width, height, dpi)?;
+            let (layer, geometry) = render_layer_contained(
+                &source.ink,
+                source.coverage.as_ref(),
+                rotation,
+                object.frame.vertical_align,
+                width,
+                height,
+                true,
+            )?;
+            Ok((layer, false, geometry))
+        }
+        ObjectContent::Frame { style } => {
             let source = style.raster(width, height, dpi)?;
             let (layer, geometry) = render_layer_contained(
                 &source.ink,

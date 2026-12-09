@@ -28,7 +28,7 @@ pub use crate::layout::{
 };
 
 /// Newest supported on-disk layout format version.
-pub const DOCUMENT_VERSION: u32 = 14;
+pub const DOCUMENT_VERSION: u32 = 15;
 /// Empty layouts start at v4; content features raise the version when needed.
 pub const DEFAULT_DOCUMENT_VERSION: u32 = 4;
 
@@ -496,6 +496,9 @@ pub enum ObjectContent {
     Shape {
         style: crate::shape::ShapeStyle,
     },
+    Frame {
+        style: crate::frame::FrameStyle,
+    },
     CutMark,
     /// An empty physical frame which still occupies its full width.
     Padding,
@@ -536,6 +539,19 @@ impl LabelObject {
             if self.content_box.is_none() {
                 return Err(RenderError::Layout(
                     "shapes require independent content geometry".into(),
+                ));
+            }
+            style.validate()?;
+        }
+        if let ObjectContent::Frame { style } = &self.content {
+            if version < 15 {
+                return Err(RenderError::Layout(
+                    "decorative frames require layout version 15".into(),
+                ));
+            }
+            if self.content_box.is_none() {
+                return Err(RenderError::Layout(
+                    "frames require independent content geometry".into(),
                 ));
             }
             style.validate()?;
@@ -648,6 +664,9 @@ impl LabelElement {
                     .is_some_and(|anchor| anchor.gap_center.is_some())
                 {
                     required = 14;
+                }
+                if matches!(object.content, ObjectContent::Frame { .. }) {
+                    required = required.max(15);
                 }
                 if object.border.is_some() {
                     required = required.max(10);
@@ -799,6 +818,10 @@ impl LabelElement {
                 crate::shape::ShapeKind::Ellipse => "Ellipse".into(),
                 crate::shape::ShapeKind::Triangle => "Triangle".into(),
             },
+            LabelElement::Object(LabelObject {
+                content: ObjectContent::Frame { style },
+                ..
+            }) => format!("Frame: {}", style.kind.label()),
             LabelElement::CutMark
             | LabelElement::Object(LabelObject {
                 content: ObjectContent::CutMark,
