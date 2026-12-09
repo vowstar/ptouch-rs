@@ -1051,6 +1051,8 @@ fn show_object_properties(
             align,
             line_spacing,
             styles,
+            vertical,
+            effect,
         } => {
             ui.label("Text Content:");
             let editor_id = egui::Id::new((
@@ -1098,6 +1100,22 @@ fn show_object_properties(
                     .speed(0.05).min_decimals(2).max_decimals(2).suffix(" ×"))
                     .on_hover_text("Baseline distance as a multiple of font size. 1.20 keeps the original spacing.")
                     .changed();
+            });
+            changed |= ui
+                .checkbox(vertical, "Vertical text (top-to-bottom)")
+                .on_hover_text("Stack glyphs vertically in right-to-left columns.")
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label("Effect:");
+                egui::ComboBox::from_id_salt("text_effect")
+                    .selected_text(effect.label())
+                    .show_ui(ui, |ui| {
+                        for &option in ptouch_render::text::TextEffect::ALL {
+                            changed |= ui
+                                .selectable_value(effect, option, option.label())
+                                .changed();
+                        }
+                    });
             });
         }
         ObjectContent::Image {

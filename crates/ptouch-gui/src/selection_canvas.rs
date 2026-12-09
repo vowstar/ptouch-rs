@@ -701,6 +701,8 @@ mod tests {
             align: ptouch_render::text::TextAlign::Center,
             line_spacing: ptouch_render::text::DEFAULT_LINE_SPACING,
             styles: Vec::new(),
+            vertical: false,
+            effect: ptouch_render::text::TextEffect::None,
         };
         state.restore_document(replacement.document());
         let loaded = state.document();

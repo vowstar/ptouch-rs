@@ -575,3 +575,44 @@ fn decorative_frames_require_v15_round_trip_and_respect_transparency_masks() {
     assert!(!paper_bitmap.get_pixel(80, 36));
     assert!(paper_bitmap.get_pixel(10, 8));
 }
+
+#[test]
+fn vertical_text_and_text_effects_require_v15_and_round_trip() {
+    use ptouch_render::text::{TextAlign, TextEffect};
+
+    let make_text = |text: &str, vertical: bool, effect: TextEffect| {
+        let mut element = shape(4.0, 4.0, 120.0, 64.0, ShapeFill::None);
+        let object = element.as_object_mut().unwrap();
+        object.content = ObjectContent::Text {
+            content: text.into(),
+            font_size: Some(10.0),
+            align: TextAlign::Center,
+            line_spacing: ptouch_render::text::DEFAULT_LINE_SPACING,
+            styles: Vec::new(),
+            vertical,
+            effect,
+        };
+        element
+    };
+
+    let doc = document(vec![make_text("AB", true, TextEffect::OutlineShadow)]);
+    let toml_text = doc.to_toml_string().unwrap();
+    let parsed = LabelDocument::from_toml_str(&toml_text).unwrap();
+    assert_eq!(parsed.version, 15);
+    assert_eq!(parsed.elements[0].minimum_version(), 15);
+
+    let downgraded = toml_text.replacen("version = 15", "version = 14", 1);
+    assert!(LabelDocument::from_toml_str(&downgraded).is_err());
+
+    for effect in [
+        TextEffect::Outline,
+        TextEffect::Shadow,
+        TextEffect::OutlineShadow,
+        TextEffect::Invert,
+    ] {
+        let mut d = document(vec![make_text("OK", false, effect)]);
+        d.version = 15;
+        let bmp = render(&d, 180);
+        assert!(bmp.data().iter().any(|b| *b != 0), "{effect:?}");
+    }
+}

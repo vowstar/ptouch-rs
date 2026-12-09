@@ -10,10 +10,12 @@ use cosmic_text::{
     Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Wrap,
 };
 use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::RenderError;
 use crate::Result;
 use crate::bitmap::LabelBitmap;
+use crate::surface::RasterLayer;
 
 /// Historical baseline distance, as a multiple of the font size.
 pub const DEFAULT_LINE_SPACING: f32 = 1.2;
@@ -53,6 +55,50 @@ impl TextAlign {
             TextAlign::Left => Align::Left,
             TextAlign::Center => Align::Center,
             TextAlign::Right => Align::Right,
+        }
+    }
+}
+
+/// Monochrome text decoration effects for 1-bit thermal printing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextEffect {
+    /// Plain solid ink glyphs.
+    #[default]
+    None,
+    /// Hollow outlined glyphs.
+    Outline,
+    /// Solid glyphs with a separated drop shadow.
+    Shadow,
+    /// Outlined glyphs with a separated drop shadow.
+    OutlineShadow,
+    /// White knockout text inside a solid ink plaque.
+    Invert,
+}
+
+impl TextEffect {
+    /// All supported text effect variants in display order.
+    pub const ALL: &'static [Self] = &[
+        Self::None,
+        Self::Outline,
+        Self::Shadow,
+        Self::OutlineShadow,
+        Self::Invert,
+    ];
+
+    /// True when no decoration effect is active (default serialized state).
+    pub fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+
+    /// Human-readable label shown in the GUI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Outline => "Outline",
+            Self::Shadow => "Shadow",
+            Self::OutlineShadow => "Outline + Shadow",
+            Self::Invert => "Invert",
         }
     }
 }
@@ -246,6 +292,192 @@ impl TextRenderer {
         Ok(bitmap)
     }
 
+    /// Render styled text with optional upright vertical column layout and
+    /// monochrome text decoration effects.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_unbounded_styled_with_options(
+        &mut self,
+        text: &str,
+        font_name: &str,
+        font_size_px: f32,
+        align: TextAlign,
+        line_spacing: f32,
+        styles: &[crate::styled_text::StyleSpan],
+        base_size_pt: f32,
+        vertical: bool,
+        effect: TextEffect,
+    ) -> Result<RasterLayer> {
+        let base = if vertical {
+            self.render_unbounded_vertical(
+                text,
+                font_name,
+                font_size_px,
+                align,
+                line_spacing,
+                styles,
+                base_size_pt,
+            )?
+        } else if styles.is_empty() {
+            self.render_unbounded(text, font_name, font_size_px, align, line_spacing)?
+        } else {
+            self.render_unbounded_styled(
+                text,
+                font_name,
+                font_size_px,
+                align,
+                line_spacing,
+                styles,
+                base_size_pt,
+            )?
+        };
+        apply_text_effect(base, font_size_px, effect)
+    }
+
+    /// Render upright vertical text: characters flow top-to-bottom within each
+    /// column, and newline-separated columns flow right-to-left (`vertical-rl`).
+    #[allow(clippy::too_many_arguments)]
+    fn render_unbounded_vertical(
+        &mut self,
+        text: &str,
+        font_name: &str,
+        font_size_px: f32,
+        align: TextAlign,
+        line_spacing: f32,
+        styles: &[crate::styled_text::StyleSpan],
+        base_size_pt: f32,
+    ) -> Result<LabelBitmap> {
+        validate_line_spacing(line_spacing)?;
+        crate::styled_text::validate_spans(text, styles)?;
+        if !font_size_px.is_finite() || font_size_px <= 0.0 || font_size_px > 4096.0 {
+            return Err(RenderError::Text(
+                "font size must be in (0, 4096] pixels".into(),
+            ));
+        }
+        if text.trim().is_empty() {
+            return Ok(LabelBitmap::new(1, 1));
+        }
+
+        let regions = crate::styled_text::style_regions(text, styles);
+        let style_at = |char_idx: usize| -> crate::styled_text::TextStyle {
+            regions
+                .iter()
+                .find(|(range, _)| range.contains(&char_idx))
+                .map(|(_, style)| style.clone())
+                .unwrap_or_default()
+        };
+
+        let glyph_gap = (font_size_px * 0.12).round().max(1.0) as u32;
+        let col_gap = (font_size_px * (line_spacing - 1.0).max(0.15))
+            .round()
+            .max(2.0) as u32;
+
+        // Build each column from newline-separated lines while tracking char indices.
+        struct VerticalColumn {
+            glyphs: Vec<Option<LabelBitmap>>,
+            advances: Vec<u32>,
+            width: u32,
+            height: u32,
+        }
+
+        let mut columns = Vec::new();
+        let mut char_offset = 0usize;
+        for line in text.split('\n') {
+            let mut glyphs = Vec::new();
+            let mut advances = Vec::new();
+            let mut col_w = 1u32;
+            let mut col_h = 0u32;
+            let mut line_char_pos = char_offset;
+            for grapheme in line.graphemes(true) {
+                let g_chars = grapheme.chars().count();
+                let style = style_at(line_char_pos);
+                line_char_pos += g_chars;
+                let g_size = font_size_px * style.font_size.unwrap_or(base_size_pt) / base_size_pt;
+                if !g_size.is_finite() || g_size <= 0.0 || g_size > 4096.0 {
+                    return Err(RenderError::DimensionMismatch(
+                        "inline font raster is too large".into(),
+                    ));
+                }
+                if grapheme.trim().is_empty() {
+                    let space = (g_size * 0.45).round().max(2.0) as u32;
+                    glyphs.push(None);
+                    advances.push(space);
+                    col_h = col_h.saturating_add(space);
+                    continue;
+                }
+                let single_style = if style.is_default() {
+                    Vec::new()
+                } else {
+                    vec![crate::styled_text::StyleSpan {
+                        start: 0,
+                        end: g_chars,
+                        style,
+                    }]
+                };
+                let mut bmp = self.render_unbounded_styled(
+                    grapheme,
+                    font_name,
+                    font_size_px,
+                    TextAlign::Center,
+                    1.0,
+                    &single_style,
+                    base_size_pt,
+                )?;
+                if should_rotate_vertical_punctuation(grapheme) {
+                    bmp = bmp.rotate(90.0);
+                }
+                col_w = col_w.max(bmp.width());
+                let adv = bmp.height().saturating_add(glyph_gap);
+                col_h = col_h.saturating_add(adv);
+                glyphs.push(Some(bmp));
+                advances.push(adv);
+            }
+            if col_h >= glyph_gap && glyphs.last().is_some_and(Option::is_some) {
+                col_h -= glyph_gap;
+            }
+            columns.push(VerticalColumn {
+                glyphs,
+                advances,
+                width: col_w.max((font_size_px * 0.5).round().max(1.0) as u32),
+                height: col_h.max(1),
+            });
+            char_offset += line.chars().count() + 1;
+        }
+
+        let total_w = columns
+            .iter()
+            .map(|c| c.width)
+            .fold(0u32, |acc, w| acc.saturating_add(w))
+            .saturating_add(col_gap.saturating_mul(columns.len().saturating_sub(1) as u32))
+            .max(1);
+        let total_h = columns.iter().map(|c| c.height).max().unwrap_or(1).max(1);
+        if total_w > 1_000_000 || u64::from(total_w) * u64::from(total_h) > 16_777_216 {
+            return Err(RenderError::DimensionMismatch(
+                "vertical text raster is too large".into(),
+            ));
+        }
+
+        let mut out = LabelBitmap::new(total_w, total_h);
+        // Right-to-left column progression (standard vertical-rl layout).
+        let mut col_x = total_w;
+        for col in &columns {
+            col_x = col_x.saturating_sub(col.width);
+            let mut y = match align {
+                TextAlign::Left => 0,
+                TextAlign::Center => (total_h.saturating_sub(col.height)) / 2,
+                TextAlign::Right => total_h.saturating_sub(col.height),
+            };
+            for (glyph, adv) in col.glyphs.iter().zip(&col.advances) {
+                if let Some(bmp) = glyph {
+                    let gx = col_x + (col.width.saturating_sub(bmp.width())) / 2;
+                    blit_or(&mut out, bmp, gx, y);
+                }
+                y = y.saturating_add(*adv);
+            }
+            col_x = col_x.saturating_sub(col_gap);
+        }
+        Ok(out)
+    }
+
     #[cfg(test)]
     pub(crate) fn with_test_font() -> Self {
         let mut db = cosmic_text::fontdb::Database::new();
@@ -390,6 +622,218 @@ impl TextRenderer {
     }
 }
 
+fn should_rotate_vertical_punctuation(grapheme: &str) -> bool {
+    matches!(
+        grapheme,
+        "-" | "\u{2013}"
+            | "\u{2014}"
+            | "\u{30FC}"
+            | "("
+            | ")"
+            | "\u{FF08}"
+            | "\u{FF09}"
+            | "["
+            | "]"
+            | "\u{3010}"
+            | "\u{3011}"
+            | "\u{300C}"
+            | "\u{300D}"
+            | "\u{300E}"
+            | "\u{300F}"
+            | "\u{3008}"
+            | "\u{3009}"
+            | "\u{300A}"
+            | "\u{300B}"
+            | "{"
+            | "}"
+            | "~"
+            | "\u{301C}"
+    )
+}
+
+fn blit_or(dst: &mut LabelBitmap, src: &LabelBitmap, ox: u32, oy: u32) {
+    for y in 0..src.height() {
+        let dy = oy + y;
+        if dy >= dst.height() {
+            break;
+        }
+        for x in 0..src.width() {
+            let dx = ox + x;
+            if dx >= dst.width() {
+                break;
+            }
+            if src.get_pixel(x, y) {
+                dst.set_pixel(dx, dy, true);
+            }
+        }
+    }
+}
+
+fn dilate_bitmap(src: &LabelBitmap, radius: u32) -> Result<LabelBitmap> {
+    let w = src.width().saturating_add(radius.saturating_mul(2));
+    let h = src.height().saturating_add(radius.saturating_mul(2));
+    if w > 1_000_000 || u64::from(w) * u64::from(h) > 16_777_216 {
+        return Err(RenderError::DimensionMismatch(
+            "text effect raster is too large".into(),
+        ));
+    }
+    let mut dst = LabelBitmap::new(w, h);
+    let r = radius as i32;
+    let r_sq = r * r;
+    let mut offsets = Vec::new();
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dy * dy <= r_sq {
+                offsets.push((dx, dy));
+            }
+        }
+    }
+    for y in 0..src.height() {
+        for x in 0..src.width() {
+            if src.get_pixel(x, y) {
+                let cx = x as i32 + r;
+                let cy = y as i32 + r;
+                for &(dx, dy) in &offsets {
+                    dst.set_pixel((cx + dx) as u32, (cy + dy) as u32, true);
+                }
+            }
+        }
+    }
+    Ok(dst)
+}
+
+fn apply_text_effect(
+    base: LabelBitmap,
+    font_size_px: f32,
+    effect: TextEffect,
+) -> Result<RasterLayer> {
+    if !base.data().iter().any(|b| *b != 0) {
+        return Ok(RasterLayer::from_ink(base));
+    }
+    match effect {
+        TextEffect::None => Ok(RasterLayer::from_ink(base)),
+        TextEffect::Outline => {
+            let r = (font_size_px * 0.045).round().clamp(1.0, 3.0) as u32;
+            let mut out = dilate_bitmap(&base, r)?;
+            for y in 0..base.height() {
+                for x in 0..base.width() {
+                    if base.get_pixel(x, y) {
+                        out.set_pixel(x + r, y + r, false);
+                    }
+                }
+            }
+            Ok(RasterLayer::from_ink(out))
+        }
+        TextEffect::Shadow => {
+            let offset = (font_size_px * 0.09).round().clamp(2.0, 6.0) as u32;
+            let gap = (offset / 2).clamp(1, 2);
+            let w = base.width().saturating_add(offset);
+            let h = base.height().saturating_add(offset);
+            if w > 1_000_000 || u64::from(w) * u64::from(h) > 16_777_216 {
+                return Err(RenderError::DimensionMismatch(
+                    "shadow text raster is too large".into(),
+                ));
+            }
+            let halo = dilate_bitmap(&base, gap)?;
+            let mut out = LabelBitmap::new(w, h);
+            // Draw shifted shadow except where the separation halo around the main glyph sits.
+            for y in 0..base.height() {
+                for x in 0..base.width() {
+                    if base.get_pixel(x, y) {
+                        let sx = x + offset;
+                        let sy = y + offset;
+                        let hx = sx + gap;
+                        let hy = sy + gap;
+                        let in_halo =
+                            hx < halo.width() && hy < halo.height() && halo.get_pixel(hx, hy);
+                        if !in_halo {
+                            out.set_pixel(sx, sy, true);
+                        }
+                    }
+                }
+            }
+            blit_or(&mut out, &base, 0, 0);
+            Ok(RasterLayer::from_ink(out))
+        }
+        TextEffect::OutlineShadow => {
+            let r = (font_size_px * 0.045).round().clamp(1.0, 3.0) as u32;
+            let offset = (font_size_px * 0.09).round().clamp(2.0, 6.0) as u32;
+            let outline = dilate_bitmap(&base, r)?;
+            let halo_r = r + 1;
+            let halo = dilate_bitmap(&base, halo_r)?;
+            let w = outline.width().saturating_add(offset);
+            let h = outline.height().saturating_add(offset);
+            if w > 1_000_000 || u64::from(w) * u64::from(h) > 16_777_216 {
+                return Err(RenderError::DimensionMismatch(
+                    "outline shadow text raster is too large".into(),
+                ));
+            }
+            let mut out = LabelBitmap::new(w, h);
+            // Draw shifted shadow outside the outer halo.
+            for y in 0..base.height() {
+                for x in 0..base.width() {
+                    if base.get_pixel(x, y) {
+                        let sx = x + r + offset;
+                        let sy = y + r + offset;
+                        let hx = sx + 1;
+                        let hy = sy + 1;
+                        let in_halo =
+                            hx < halo.width() && hy < halo.height() && halo.get_pixel(hx, hy);
+                        if !in_halo {
+                            out.set_pixel(sx, sy, true);
+                        }
+                    }
+                }
+            }
+            // Draw hollow outline on top.
+            for y in 0..outline.height() {
+                for x in 0..outline.width() {
+                    if outline.get_pixel(x, y) {
+                        let inside = x >= r
+                            && y >= r
+                            && x - r < base.width()
+                            && y - r < base.height()
+                            && base.get_pixel(x - r, y - r);
+                        if !inside {
+                            out.set_pixel(x, y, true);
+                        }
+                    }
+                }
+            }
+            Ok(RasterLayer::from_ink(out))
+        }
+        TextEffect::Invert => {
+            let pad = (font_size_px * 0.14).round().clamp(2.0, 12.0) as u32;
+            let w = base.width().saturating_add(pad.saturating_mul(2));
+            let h = base.height().saturating_add(pad.saturating_mul(2));
+            if w > 1_000_000 || u64::from(w) * u64::from(h) > 16_777_216 {
+                return Err(RenderError::DimensionMismatch(
+                    "inverted text raster is too large".into(),
+                ));
+            }
+            let mut ink = LabelBitmap::new(w, h);
+            let mut coverage = LabelBitmap::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    coverage.set_pixel(x, y, true);
+                    let glyph_pixel = x >= pad
+                        && y >= pad
+                        && x - pad < base.width()
+                        && y - pad < base.height()
+                        && base.get_pixel(x - pad, y - pad);
+                    if !glyph_pixel {
+                        ink.set_pixel(x, y, true);
+                    }
+                }
+            }
+            Ok(RasterLayer {
+                ink,
+                coverage: Some(coverage),
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,5 +928,160 @@ mod tests {
                 .unwrap();
             assert_eq!(plain, cleared);
         }
+    }
+
+    #[test]
+    fn vertical_text_stacks_glyphs_and_orders_columns_right_to_left() {
+        let mut renderer = TextRenderer::with_test_font();
+        let horiz = renderer
+            .render_unbounded_styled_with_options(
+                "ABCD",
+                "",
+                20.0,
+                TextAlign::Center,
+                1.2,
+                &[],
+                12.0,
+                false,
+                TextEffect::None,
+            )
+            .unwrap();
+        let vert = renderer
+            .render_unbounded_styled_with_options(
+                "ABCD",
+                "",
+                20.0,
+                TextAlign::Center,
+                1.2,
+                &[],
+                12.0,
+                true,
+                TextEffect::None,
+            )
+            .unwrap();
+        assert!(
+            vert.ink.height() > horiz.ink.height() * 2,
+            "vertical single line must be much taller than horizontal"
+        );
+        assert!(
+            vert.ink.width() < horiz.ink.width(),
+            "vertical single line must be narrower than horizontal"
+        );
+
+        // Two-column vertical text places first line on the right and second on the left.
+        // Use CJK glyphs present in DroidSansFallback so both columns render real shapes.
+        let two_cols = renderer
+            .render_unbounded_styled_with_options(
+                "口口口\n一",
+                "",
+                24.0,
+                TextAlign::Left,
+                1.2,
+                &[],
+                12.0,
+                true,
+                TextEffect::None,
+            )
+            .unwrap();
+        let ink = &two_cols.ink;
+        let half_x = ink.width() / 2;
+        let left_ink: u32 = (0..ink.height())
+            .flat_map(|y| (0..half_x).map(move |x| u32::from(ink.get_pixel(x, y))))
+            .sum();
+        let right_ink: u32 = (0..ink.height())
+            .flat_map(|y| (half_x..ink.width()).map(move |x| u32::from(ink.get_pixel(x, y))))
+            .sum();
+        assert!(
+            right_ink > left_ink * 2,
+            "first column ('W') should render on the right side (vertical-rl): left={left_ink}, right={right_ink}"
+        );
+    }
+
+    #[test]
+    fn text_effects_produce_distinct_ink_and_invert_provides_coverage() {
+        let mut renderer = TextRenderer::with_test_font();
+        let plain = renderer
+            .render_unbounded_styled_with_options(
+                "HI",
+                "",
+                28.0,
+                TextAlign::Left,
+                1.2,
+                &[],
+                12.0,
+                false,
+                TextEffect::None,
+            )
+            .unwrap();
+        let outline = renderer
+            .render_unbounded_styled_with_options(
+                "HI",
+                "",
+                28.0,
+                TextAlign::Left,
+                1.2,
+                &[],
+                12.0,
+                false,
+                TextEffect::Outline,
+            )
+            .unwrap();
+        let shadow = renderer
+            .render_unbounded_styled_with_options(
+                "HI",
+                "",
+                28.0,
+                TextAlign::Left,
+                1.2,
+                &[],
+                12.0,
+                false,
+                TextEffect::Shadow,
+            )
+            .unwrap();
+        let outline_shadow = renderer
+            .render_unbounded_styled_with_options(
+                "HI",
+                "",
+                28.0,
+                TextAlign::Left,
+                1.2,
+                &[],
+                12.0,
+                false,
+                TextEffect::OutlineShadow,
+            )
+            .unwrap();
+        let invert = renderer
+            .render_unbounded_styled_with_options(
+                "HI",
+                "",
+                28.0,
+                TextAlign::Left,
+                1.2,
+                &[],
+                12.0,
+                false,
+                TextEffect::Invert,
+            )
+            .unwrap();
+
+        assert!(outline.coverage.is_none());
+        assert!(outline.ink.width() > plain.ink.width());
+        assert!(shadow.ink.width() > plain.ink.width());
+        assert!(outline_shadow.ink.width() > outline.ink.width());
+        assert_ne!(outline.ink, plain.ink);
+        assert_ne!(shadow.ink, plain.ink);
+        assert_ne!(outline_shadow.ink, outline.ink);
+
+        let cov = invert.coverage.expect("invert must supply coverage mask");
+        assert_eq!(cov.width(), invert.ink.width());
+        assert_eq!(cov.height(), invert.ink.height());
+        // Corner of inverted plaque is solid ink while interior glyph pixels are knocked out.
+        assert!(invert.ink.get_pixel(0, 0));
+        assert!(
+            (0..invert.ink.height())
+                .any(|y| (0..invert.ink.width()).any(|x| !invert.ink.get_pixel(x, y)))
+        );
     }
 }

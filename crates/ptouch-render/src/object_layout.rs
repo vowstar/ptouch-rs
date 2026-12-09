@@ -155,6 +155,8 @@ pub fn resolve_object(
         align,
         line_spacing,
         styles,
+        vertical,
+        effect,
     } = &object.content
         && !text.trim().is_empty()
     {
@@ -198,15 +200,19 @@ pub fn resolve_object(
             &normalized
         };
         let mut render = |size| {
-            renderer.render_unbounded_styled(
-                text,
-                font_name,
-                size,
-                *align,
-                *line_spacing,
-                render_styles,
-                base_size,
-            )
+            renderer
+                .render_unbounded_styled_with_options(
+                    text,
+                    font_name,
+                    size,
+                    *align,
+                    *line_spacing,
+                    render_styles,
+                    base_size,
+                    *vertical,
+                    *effect,
+                )
+                .map(|layer| layer.ink)
         };
         let ink = if let Some(size) = font_size {
             render(*size * f32::from(design_dpi) / 72.0)?

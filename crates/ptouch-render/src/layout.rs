@@ -352,6 +352,8 @@ pub fn render_document(
                             *align,
                             crate::text::DEFAULT_LINE_SPACING,
                             &[],
+                            false,
+                            crate::text::TextEffect::None,
                             rotation,
                             frame.vertical_align,
                             width,
@@ -359,10 +361,7 @@ pub fn render_document(
                             &doc.font_name,
                             doc.font_margin,
                             target_dpi,
-                        )
-                        .map(|(ink, clipped, local)| {
-                            (RasterLayer::from_ink(ink), clipped, local)
-                        })?,
+                        )?,
                         LabelElement::Object(object) => render_object(
                             object,
                             doc,
@@ -672,6 +671,8 @@ pub fn convert_to_objects(
                         line_spacing: crate::text::DEFAULT_LINE_SPACING,
                         styles: Vec::new(),
                         align: *align,
+                        vertical: false,
+                        effect: crate::text::TextEffect::None,
                     },
                 }
             }
@@ -964,6 +965,8 @@ fn render_object_content(
             align,
             line_spacing,
             styles,
+            vertical,
+            effect,
         } => render_box(
             renderer,
             content,
@@ -971,6 +974,8 @@ fn render_object_content(
             *align,
             *line_spacing,
             styles,
+            *vertical,
+            *effect,
             rotation,
             object.frame.vertical_align,
             width,
@@ -978,8 +983,7 @@ fn render_object_content(
             &doc.font_name,
             doc.font_margin,
             dpi,
-        )
-        .map(|(ink, clipped, local)| (RasterLayer::from_ink(ink), clipped, local)),
+        ),
         ObjectContent::Image {
             image_data,
             bitmap,
@@ -1237,6 +1241,8 @@ fn render_box(
     align: TextAlign,
     line_spacing: f32,
     styles: &[crate::styled_text::StyleSpan],
+    vertical: bool,
+    effect: crate::text::TextEffect,
     rotation: f32,
     vertical_align: VerticalAlign,
     width: u32,
@@ -1244,11 +1250,11 @@ fn render_box(
     font_name: &str,
     margin: u32,
     dpi: u16,
-) -> Result<(LabelBitmap, bool, LocalContent)> {
+) -> Result<(RasterLayer, bool, LocalContent)> {
     let mut frame = LabelBitmap::new(width, height);
     if content.trim().is_empty() {
         return Ok((
-            frame,
+            RasterLayer::from_ink(frame),
             false,
             LocalContent::rectangle(width, height, rotation),
         ));
@@ -1288,27 +1294,29 @@ fn render_box(
     } else {
         &normalized
     };
-    let mut render = |size: f32| -> Result<(LabelBitmap, u32, u32)> {
-        let source = if styles.is_empty() {
-            renderer.render_unbounded(content, font_name, size, align, line_spacing)?
-        } else {
-            renderer.render_unbounded_styled(
-                content,
-                font_name,
-                size,
-                align,
-                line_spacing,
-                render_styles,
-                base_size_pt,
-            )?
+    let mut render = |size: f32| -> Result<(RasterLayer, u32, u32)> {
+        let source = renderer.render_unbounded_styled_with_options(
+            content,
+            font_name,
+            size,
+            align,
+            line_spacing,
+            render_styles,
+            base_size_pt,
+            vertical,
+            effect,
+        )?;
+        let rotated = RasterLayer {
+            ink: checked_rotate(&source.ink, rotation)?,
+            coverage: source
+                .coverage
+                .as_ref()
+                .map(|mask| checked_rotate(mask, rotation))
+                .transpose()?,
         };
-        Ok((
-            checked_rotate(&source, rotation)?,
-            source.width(),
-            source.height(),
-        ))
+        Ok((rotated, source.ink.width(), source.ink.height()))
     };
-    let (text, source_width, source_height) = if let Some(size) = font_size_pt {
+    let (layer, source_width, source_height) = if let Some(size) = font_size_pt {
         render(size * f32::from(dpi) / 72.0)?
     } else {
         // Search actual shaped and rotated glyph bounds, including fallback
@@ -1350,6 +1358,7 @@ fn render_box(
         }
         best
     };
+    let text = &layer.ink;
     if !text.data().iter().any(|byte| *byte != 0) {
         return Err(RenderError::Text(
             "nonempty text produces no visible pixels at this output DPI; enlarge the frame or font size"
@@ -1372,14 +1381,24 @@ fn render_box(
         };
     // Limit the blit to the inset area so clipping respects font_margin too.
     let mut inset = LabelBitmap::new(width, available_h);
-    blit(&mut inset, &text, left, top - i64::from(margin));
+    blit(&mut inset, text, left, top - i64::from(margin));
     blit(&mut frame, &inset, 0, i64::from(margin));
+    let coverage = layer.coverage.as_ref().map(|mask| {
+        let mut cov_inset = LabelBitmap::new(width, available_h);
+        blit(&mut cov_inset, mask, left, top - i64::from(margin));
+        let mut cov_frame = LabelBitmap::new(width, height);
+        blit(&mut cov_frame, &cov_inset, 0, i64::from(margin));
+        cov_frame
+    });
     let center = [
         left as f32 + text.width() as f32 / 2.0,
         top as f32 + text.height() as f32 / 2.0,
     ];
     Ok((
-        frame,
+        RasterLayer {
+            ink: frame,
+            coverage,
+        },
         clipped,
         LocalContent {
             corners: content_corners(
@@ -2002,6 +2021,8 @@ mod tests {
                 align: TextAlign::Left,
                 line_spacing: 1.2,
                 styles: vec![],
+                vertical: false,
+                effect: crate::text::TextEffect::None,
             },
             image_content(image),
         ];
@@ -2084,6 +2105,8 @@ mod tests {
                 line_spacing: crate::text::DEFAULT_LINE_SPACING,
                 styles: Vec::new(),
                 align: TextAlign::Center,
+                vertical: false,
+                effect: crate::text::TextEffect::None,
             },
             image_content(solid_bitmap(40, 20)),
             ObjectContent::CutMark,
@@ -2793,6 +2816,8 @@ mod tests {
                 line_spacing: crate::text::DEFAULT_LINE_SPACING,
                 styles: Vec::new(),
                 align: TextAlign::Left,
+                vertical: false,
+                effect: crate::text::TextEffect::None,
             },
         ] {
             doc.elements[0].as_object_mut().unwrap().content = content;
@@ -2847,6 +2872,8 @@ mod tests {
                         line_spacing: crate::text::DEFAULT_LINE_SPACING,
                         styles: Vec::new(),
                         align: TextAlign::Center,
+                        vertical: false,
+                        effect: crate::text::TextEffect::None,
                     },
                     TextBox {
                         x_mm: 5.0,

@@ -474,6 +474,12 @@ pub enum ObjectContent {
         line_spacing: f32,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         styles: Vec<crate::styled_text::StyleSpan>,
+        /// Stack glyphs top-to-bottom (upright vertical column layout).
+        #[serde(default, skip_serializing_if = "is_false")]
+        vertical: bool,
+        /// Monochrome decoration effect applied to rendered text.
+        #[serde(default, skip_serializing_if = "crate::text::TextEffect::is_none")]
+        effect: crate::text::TextEffect,
     },
     Image {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -543,6 +549,16 @@ impl LabelObject {
             }
             style.validate()?;
         }
+        if let ObjectContent::Text {
+            vertical, effect, ..
+        } = &self.content
+            && (*vertical || *effect != crate::text::TextEffect::None)
+            && version < 15
+        {
+            return Err(RenderError::Layout(
+                "vertical text and text effects require layout version 15".into(),
+            ));
+        }
         if let ObjectContent::Frame { style } = &self.content {
             if version < 15 {
                 return Err(RenderError::Layout(
@@ -608,6 +624,8 @@ impl LabelObject {
                 line_spacing: crate::text::DEFAULT_LINE_SPACING,
                 styles: Vec::new(),
                 align: TextAlign::Left,
+                vertical: false,
+                effect: crate::text::TextEffect::None,
             },
         }
     }
@@ -683,12 +701,17 @@ impl LabelElement {
                 if let ObjectContent::Text {
                     styles,
                     line_spacing,
+                    vertical,
+                    effect,
                     ..
                 } = &object.content
                 {
                     required = required.max(crate::styled_text::minimum_version(styles));
                     if *line_spacing != crate::text::DEFAULT_LINE_SPACING {
                         required = required.max(5);
+                    }
+                    if *vertical || *effect != crate::text::TextEffect::None {
+                        required = required.max(15);
                     }
                 }
                 required

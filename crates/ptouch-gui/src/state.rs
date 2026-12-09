@@ -379,6 +379,10 @@ impl AppState {
                         object.content,
                         ObjectContent::Shape { .. }
                             | ObjectContent::Frame { .. }
+                            | ObjectContent::Text {
+                                effect: ptouch_render::text::TextEffect::Invert,
+                                ..
+                            }
                             | ObjectContent::Image {
                                 preserve_alpha: true,
                                 ..
@@ -429,6 +433,10 @@ impl AppState {
                 object.content,
                 ObjectContent::Shape { .. }
                     | ObjectContent::Frame { .. }
+                    | ObjectContent::Text {
+                        effect: ptouch_render::text::TextEffect::Invert,
+                        ..
+                    }
                     | ObjectContent::Image {
                         preserve_alpha: true,
                         ..
@@ -2770,6 +2778,8 @@ mod tests {
                     },
                 }],
                 align: TextAlign::Right,
+                vertical: true,
+                effect: ptouch_render::text::TextEffect::Shadow,
             },
             image.content,
             ObjectContent::CutMark,

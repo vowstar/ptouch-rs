@@ -425,6 +425,8 @@ fn every_content_type_and_multiple_attachments_keep_size_content_and_pixels() {
             align: TextAlign::Center,
             line_spacing: ptouch_render::text::DEFAULT_LINE_SPACING,
             styles: Vec::new(),
+            vertical: false,
+            effect: ptouch_render::text::TextEffect::None,
         },
         ObjectContent::Image {
             path: None,
