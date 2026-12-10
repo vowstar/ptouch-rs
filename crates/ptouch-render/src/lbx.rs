@@ -46,6 +46,8 @@ const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TOTAL_DECOMPRESSED: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_IMAGE_PIXELS: u64 = 33_554_432;
+const MAX_GROUP_DEPTH: usize = 16;
+const MAX_IMPORTED_OBJECTS: usize = 512;
 
 const NS_MAIN: &str = "http://schemas.brother.info/ptouch/2007/lbx/main";
 const NS_STYLE: &str = "http://schemas.brother.info/ptouch/2007/lbx/style";
@@ -281,15 +283,7 @@ pub fn import_lbx_bytes_with_options(
     let mut max_right_mm: f64 = 0.0;
 
     if let Some(objects_node) = child_elem(sheet_node, NS_MAIN, "objects") {
-        for obj in objects_node.children().filter(|n| n.is_element()) {
-            if let Some(imported) = ctx.import_object(obj)? {
-                let right = imported.frame.x_mm + imported.frame.width_mm;
-                if right > max_right_mm {
-                    max_right_mm = right;
-                }
-                elements.push(LabelElement::Object(imported));
-            }
-        }
+        ctx.import_objects_into(objects_node, &mut elements, &mut max_right_mm, 0)?;
     }
 
     // Preserve fixed label length when autoLength="false" by appending an invisible
@@ -463,6 +457,57 @@ impl<'a> ImportContext<'a> {
             offset_y_mm: 0.0,
         };
         (frame, content_box)
+    }
+
+    fn import_objects_into(
+        &mut self,
+        container: Node<'_, '_>,
+        elements: &mut Vec<LabelElement>,
+        max_right_mm: &mut f64,
+        depth: usize,
+    ) -> Result<()> {
+        for obj in container.children().filter(|n| n.is_element()) {
+            if is_elem(obj, NS_MAIN, "objectStyle") {
+                continue;
+            }
+            if is_elem(obj, NS_MAIN, "group") {
+                if depth >= MAX_GROUP_DEPTH {
+                    return Err(RenderError::Layout(format!(
+                        "LBX object groups exceed maximum nesting depth ({MAX_GROUP_DEPTH})"
+                    )));
+                }
+                if let Some(style) = parse_object_style(obj)
+                    && (style.rotation.abs() >= 0.5 || style.flip_h || style.flip_v)
+                {
+                    let hint = style
+                        .object_name
+                        .map(|n| format!(" '{n}'"))
+                        .unwrap_or_default();
+                    self.warnings.push(format!(
+                        "Flattened rotated/flipped group{hint}; child positions kept in sheet coordinates"
+                    ));
+                }
+                if let Some(inner) = child_elem(obj, NS_MAIN, "objects") {
+                    self.import_objects_into(inner, elements, max_right_mm, depth + 1)?;
+                } else {
+                    self.import_objects_into(obj, elements, max_right_mm, depth + 1)?;
+                }
+                continue;
+            }
+            if let Some(imported) = self.import_object(obj)? {
+                if elements.len() >= MAX_IMPORTED_OBJECTS {
+                    return Err(RenderError::Layout(format!(
+                        "LBX sheet exceeds maximum object count ({MAX_IMPORTED_OBJECTS})"
+                    )));
+                }
+                let right = imported.frame.x_mm + imported.frame.width_mm;
+                if right > *max_right_mm {
+                    *max_right_mm = right;
+                }
+                elements.push(LabelElement::Object(imported));
+            }
+        }
+        Ok(())
     }
 
     fn import_object(&mut self, node: Node<'_, '_>) -> Result<Option<LabelObject>> {
@@ -941,44 +986,52 @@ impl<'a> ImportContext<'a> {
             return Ok(None);
         };
 
-        // Compute line angle and length when vertical or diagonal.
         let thickness_mm = if style.pen_visible {
             style.pen_width_mm.clamp(0.15, 20.0)
         } else {
             0.35
         };
 
-        let (frame, content_box, rotation) =
-            if style.height_mm > style.width_mm * 1.5 && style.rotation.abs() < 0.5 {
-                // Vertical line represented as a 90-degree rotated horizontal printed line.
-                let len = style.height_mm.max(0.2);
-                let cx = (style.x_mm - self.bg_x_mm) + style.width_mm / 2.0;
-                let cy = (style.y_mm - self.bg_y_mm) + style.height_mm / 2.0;
-                let box_w = thickness_mm.max(0.2);
-                let box_h = len.min(self.printable_h_mm);
-                let x_mm = (cx - box_w / 2.0).max(0.0);
-                let y_mm = (cy - box_h / 2.0).clamp(0.0, (self.printable_h_mm - box_h).max(0.0));
-                let frame = TextBox {
-                    width_mm: box_w,
-                    height_mm: box_h,
-                    position: PositionMode::Absolute,
-                    x_mm,
-                    y_mm,
-                    gap_mm: 0.0,
-                    vertical_align: VerticalAlign::Center,
-                };
-                let content_box = ContentBox {
-                    width_mm: box_h,
-                    height_mm: thickness_mm,
-                    offset_x_mm: 0.0,
-                    offset_y_mm: 0.0,
-                };
-                (frame, content_box, 90.0_f32)
-            } else {
-                style.height_mm = thickness_mm;
-                let (frame, content_box) = self.place_frame(&style, false);
-                (frame, content_box, style.rotation)
+        let (frame, content_box, rotation, flip_h, flip_v) = if let Some(((x1, y1), (x2, y2))) =
+            extract_line_endpoints_mm(node, &style, thickness_mm)
+        {
+            let dx = x2 - x1;
+            let dy = y2 - y1;
+            let len = dx.hypot(dy).max(0.2);
+            let angle_deg = dy.atan2(dx).to_degrees() as f32;
+            let cx = (x1 + x2) / 2.0 - self.bg_x_mm;
+            let cy = (y1 + y2) / 2.0 - self.bg_y_mm;
+            let box_w = dx.abs().max(thickness_mm).max(0.2);
+            let box_h = dy.abs().max(thickness_mm).max(0.2).min(self.printable_h_mm);
+            let x_mm = (cx - box_w / 2.0).max(0.0);
+            let y_mm = (cy - box_h / 2.0).clamp(0.0, (self.printable_h_mm - box_h).max(0.0));
+            let frame = TextBox {
+                width_mm: box_w,
+                height_mm: box_h,
+                position: PositionMode::Absolute,
+                x_mm,
+                y_mm,
+                gap_mm: 0.0,
+                vertical_align: VerticalAlign::Center,
             };
+            let content_box = ContentBox {
+                width_mm: len,
+                height_mm: thickness_mm,
+                offset_x_mm: 0.0,
+                offset_y_mm: 0.0,
+            };
+            (frame, content_box, angle_deg, false, false)
+        } else {
+            style.height_mm = thickness_mm;
+            let (frame, content_box) = self.place_frame(&style, false);
+            (
+                frame,
+                content_box,
+                style.rotation,
+                style.flip_h,
+                style.flip_v,
+            )
+        };
 
         Ok(Some(LabelObject {
             scene: Some(self.alloc_scene()),
@@ -988,8 +1041,8 @@ impl<'a> ImportContext<'a> {
             layout: Some(free_layout()),
             content_box: Some(content_box),
             rotation,
-            flip_h: style.flip_h,
-            flip_v: style.flip_v,
+            flip_h,
+            flip_v,
             content: ObjectContent::Line {
                 pattern: style.pen_pattern,
             },
@@ -1254,6 +1307,91 @@ fn child_elem<'a, 'input>(
 ) -> Option<Node<'a, 'input>> {
     node.children()
         .find(|n| is_elem(*n, expected_ns, expected_local))
+}
+
+fn parse_point_pair_mm(raw: &str) -> Option<(f64, f64)> {
+    let mut parts = raw.split(',');
+    let x = parse_length_mm(parts.next()?)?;
+    let y = parse_length_mm(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((x, y))
+}
+
+fn extract_line_endpoints_mm(
+    node: Node<'_, '_>,
+    style: &ObjectStyle,
+    thickness_mm: f64,
+) -> Option<((f64, f64), (f64, f64))> {
+    // 1. Explicit 2-point polyline coordinates (<draw:polyLinePoints points="x1,y1 x2,y2"/>).
+    if let Some(pts) = node
+        .descendants()
+        .find(|n| is_elem(*n, NS_DRAW, "polyLinePoints"))
+        .and_then(|n| n.attribute("points"))
+    {
+        let parsed: Vec<(f64, f64)> = pts
+            .split_whitespace()
+            .filter_map(parse_point_pair_mm)
+            .collect();
+        if parsed.len() == 2 {
+            return Some((parsed[0], parsed[1]));
+        }
+    }
+
+    // 2. Explicit <draw:lineStyle> start/end attributes when present.
+    let line_style = child_elem(node, NS_DRAW, "lineStyle");
+    if let Some(ls) = line_style {
+        if let (Some(p1), Some(p2)) = (
+            ls.attribute("startPoint").and_then(parse_point_pair_mm),
+            ls.attribute("endPoint").and_then(parse_point_pair_mm),
+        ) {
+            return Some((p1, p2));
+        }
+        if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+            ls.attribute("x1").and_then(parse_length_mm),
+            ls.attribute("y1").and_then(parse_length_mm),
+            ls.attribute("x2").and_then(parse_length_mm),
+            ls.attribute("y2").and_then(parse_length_mm),
+        ) {
+            return Some(((x1, y1), (x2, y2)));
+        }
+    }
+
+    // 3. Bounding-box vertical or diagonal inference when angle is not explicitly set.
+    if style.rotation.abs() >= 0.5 {
+        return None;
+    }
+    let threshold = (thickness_mm * 1.5).max(0.5);
+    let has_w = style.width_mm > threshold;
+    let has_h = style.height_mm > threshold;
+    if !has_h {
+        return None;
+    }
+    if !has_w {
+        // Pure vertical line through bounding box center.
+        let cx = style.x_mm + style.width_mm / 2.0;
+        return Some(((cx, style.y_mm), (cx, style.y_mm + style.height_mm)));
+    }
+    // Diagonal line across the bounding box; respect direction/flip hints.
+    let dir_up = line_style
+        .and_then(|ls| ls.attribute("direction"))
+        .is_some_and(|d| {
+            let u = d.to_ascii_uppercase();
+            u.contains("UP") || u.contains("BOTTOMLEFT") || u == "1"
+        });
+    let ascending = dir_up ^ style.flip_h ^ style.flip_v;
+    if ascending {
+        Some((
+            (style.x_mm, style.y_mm + style.height_mm),
+            (style.x_mm + style.width_mm, style.y_mm),
+        ))
+    } else {
+        Some((
+            (style.x_mm, style.y_mm),
+            (style.x_mm + style.width_mm, style.y_mm + style.height_mm),
+        ))
+    }
 }
 
 fn parse_length_mm(raw: &str) -> Option<f64> {
@@ -2129,5 +2267,119 @@ mod tests {
         let toml = result.document.to_toml_string().unwrap();
         let reparsed = LabelDocument::from_toml_str(&toml).unwrap();
         assert_eq!(reparsed.elements.len(), 5);
+    }
+
+    #[test]
+    fn recursively_unpacks_groups_and_computes_diagonal_line_angles() {
+        let xml = r##"<?xml version="1.0" encoding="UTF-8"?>
+<pt:document xmlns:pt="http://schemas.brother.info/ptouch/2007/lbx/main"
+             xmlns:style="http://schemas.brother.info/ptouch/2007/lbx/style"
+             xmlns:text="http://schemas.brother.info/ptouch/2007/lbx/text"
+             xmlns:draw="http://schemas.brother.info/ptouch/2007/lbx/draw"
+             version="1.1">
+  <pt:body currentSheet="Sheet 1">
+    <style:sheet name="Sheet 1">
+      <style:paper width="68.0pt" height="140.0pt" orientation="landscape" autoLength="true"/>
+      <style:backGround x="0pt" y="0pt" width="140pt" height="51.2pt"/>
+      <pt:objects>
+        <pt:group>
+          <pt:objectStyle x="5pt" y="5pt" width="100pt" height="40pt" angle="0" flip="NONE"/>
+          <pt:objects>
+            <text:text>
+              <pt:objectStyle x="10pt" y="10pt" width="30pt" height="14pt"/>
+              <pt:data>Grouped</pt:data>
+            </text:text>
+            <pt:group>
+              <pt:objectStyle x="45pt" y="5pt" width="50pt" height="40pt" angle="0" flip="NONE"/>
+              <pt:objects>
+                <draw:line>
+                  <pt:objectStyle x="50pt" y="10pt" width="20pt" height="20pt" angle="0" flip="NONE">
+                    <pt:pen style="INSIDEFRAME" widthX="1.0pt" color="#000000"/>
+                  </pt:objectStyle>
+                </draw:line>
+                <draw:line>
+                  <pt:objectStyle x="75pt" y="10pt" width="20pt" height="20pt" angle="0" flip="HORIZONTAL">
+                    <pt:pen style="INSIDEFRAME" widthX="1.0pt" color="#000000"/>
+                  </pt:objectStyle>
+                </draw:line>
+              </pt:objects>
+            </pt:group>
+          </pt:objects>
+        </pt:group>
+        <draw:poly>
+          <pt:objectStyle x="100pt" y="10pt" width="20pt" height="20pt" angle="0" flip="NONE">
+            <pt:pen style="INSIDEFRAME" widthX="1.0pt" color="#000000"/>
+          </pt:objectStyle>
+          <draw:polyStyle shape="POLYLINE">
+            <draw:polyLinePoints points="100pt,30pt 120pt,10pt"/>
+          </draw:polyStyle>
+        </draw:poly>
+      </pt:objects>
+    </style:sheet>
+  </pt:body>
+</pt:document>"##;
+
+        let zip = build_zip(&[("label.xml", xml.as_bytes(), true)]);
+        let result = import_lbx_bytes(&zip).unwrap();
+        assert_eq!(result.document.elements.len(), 4);
+        assert!(matches!(
+            &result.document.elements[0].as_object().unwrap().content,
+            ObjectContent::Text { content, .. } if content == "Grouped"
+        ));
+
+        // Downward 45-degree diagonal line (width == height == 20pt).
+        let diag_down = result.document.elements[1].as_object().unwrap();
+        assert!(matches!(diag_down.content, ObjectContent::Line { .. }));
+        assert!(
+            (diag_down.rotation - 45.0).abs() < 0.1,
+            "got {}",
+            diag_down.rotation
+        );
+        let expected_len = (20.0 * PT_TO_MM) * 2.0_f64.sqrt();
+        assert!((diag_down.content_box.as_ref().unwrap().width_mm - expected_len).abs() < 0.05);
+
+        // Horizontally flipped diagonal slopes upward (-45 degrees).
+        let diag_up = result.document.elements[2].as_object().unwrap();
+        assert!(
+            (diag_up.rotation - (-45.0)).abs() < 0.1,
+            "got {}",
+            diag_up.rotation
+        );
+
+        // 2-point polyline from (100pt,30pt) to (120pt,10pt) also slopes upward (-45 degrees).
+        let poly_line = result.document.elements[3].as_object().unwrap();
+        assert!(matches!(poly_line.content, ObjectContent::Line { .. }));
+        assert!(
+            (poly_line.rotation - (-45.0)).abs() < 0.1,
+            "got {}",
+            poly_line.rotation
+        );
+    }
+
+    #[test]
+    fn rejects_excessively_nested_groups() {
+        let mut inner = String::new();
+        for _ in 0..=MAX_GROUP_DEPTH {
+            inner.push_str("<pt:group><pt:objects>");
+        }
+        for _ in 0..=MAX_GROUP_DEPTH {
+            inner.push_str("</pt:objects></pt:group>");
+        }
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<pt:document xmlns:pt="http://schemas.brother.info/ptouch/2007/lbx/main"
+             xmlns:style="http://schemas.brother.info/ptouch/2007/lbx/style" version="1.1">
+  <pt:body currentSheet="Sheet 1">
+    <style:sheet name="Sheet 1">
+      <style:paper width="68.0pt" height="100.0pt" orientation="landscape" autoLength="true"/>
+      <style:backGround x="0pt" y="0pt" width="100pt" height="51.2pt"/>
+      <pt:objects>{inner}</pt:objects>
+    </style:sheet>
+  </pt:body>
+</pt:document>"#
+        );
+        let zip = build_zip(&[("label.xml", xml.as_bytes(), false)]);
+        let err = import_lbx_bytes(&zip).unwrap_err().to_string();
+        assert!(err.contains("maximum nesting depth"), "{err}");
     }
 }
