@@ -385,6 +385,7 @@ impl AppState {
                         ObjectContent::Shape { .. }
                             | ObjectContent::Frame { .. }
                             | ObjectContent::Table { .. }
+                            | ObjectContent::Barcode { .. }
                             | ObjectContent::Text {
                                 effect: ptouch_render::text::TextEffect::Invert,
                                 ..
@@ -440,6 +441,7 @@ impl AppState {
                 ObjectContent::Shape { .. }
                     | ObjectContent::Frame { .. }
                     | ObjectContent::Table { .. }
+                    | ObjectContent::Barcode { .. }
                     | ObjectContent::Text {
                         effect: ptouch_render::text::TextEffect::Invert,
                         ..

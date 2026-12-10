@@ -701,3 +701,51 @@ fn native_tables_require_v15_round_trip_substitute_placeholders_and_mask_layers(
     assert!(bmp.get_pixel(2, 2));
     assert!(!bmp.get_pixel(14, 48));
 }
+
+#[test]
+fn barcodes_require_v15_round_trip_substitute_placeholders_and_mask_layers() {
+    use std::collections::BTreeMap;
+
+    use ptouch_render::barcode::{BarcodeSpec, BarcodeSymbology, QrEccLevel};
+
+    let mut qr_elem = shape(10.0, 4.0, 64.0, 64.0, ShapeFill::None);
+    qr_elem.as_object_mut().unwrap().content = ObjectContent::Barcode {
+        spec: Box::new(BarcodeSpec {
+            symbology: BarcodeSymbology::QrCode,
+            data: "https://example.com/{{id}}".into(),
+            ecc_level: QrEccLevel::High,
+            ..BarcodeSpec::for_symbology(BarcodeSymbology::QrCode)
+        }),
+    };
+
+    let mut c128_elem = shape(84.0, 4.0, 180.0, 64.0, ShapeFill::None);
+    c128_elem.as_object_mut().unwrap().content = ObjectContent::Barcode {
+        spec: Box::new(BarcodeSpec {
+            symbology: BarcodeSymbology::Code128,
+            data: "SN-{{id}}".into(),
+            ..BarcodeSpec::for_symbology(BarcodeSymbology::Code128)
+        }),
+    };
+
+    let bg = shape(0.0, 0.0, 280.0, 72.0, ShapeFill::Ink);
+    let doc = document(vec![bg, qr_elem, c128_elem]);
+    assert_eq!(doc.placeholders(), vec!["id".to_string()]);
+
+    let toml_text = doc.to_toml_string().unwrap();
+    let mut parsed = LabelDocument::from_toml_str(&toml_text).unwrap();
+    assert_eq!(parsed.version, 15);
+    assert_eq!(parsed.elements[1].minimum_version(), 15);
+    assert!(parsed.elements[1].display_name().starts_with("QR Code:"));
+
+    let downgraded = toml_text.replacen("version = 15", "version = 14", 1);
+    assert!(LabelDocument::from_toml_str(&downgraded).is_err());
+
+    parsed.apply_values(&BTreeMap::from([("id".into(), "42".into())]));
+    assert!(parsed.placeholders().is_empty());
+
+    let bmp = render(&parsed, 180);
+    // Solid black background outside the barcode stays black, while Paper quiet-zone
+    // covers the black background at the top-left corner inside the QR box.
+    assert!(bmp.get_pixel(2, 2));
+    assert!(!bmp.get_pixel(11, 5));
+}

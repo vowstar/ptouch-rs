@@ -337,6 +337,7 @@ impl AppState {
         let added_label = match &self.elements[index].as_object().unwrap().content {
             ObjectContent::Frame { .. } => "Frame added with free positioning",
             ObjectContent::Table { .. } => "Table added with free positioning",
+            ObjectContent::Barcode { .. } => "Barcode added with free positioning",
             _ => "Shape added with free positioning",
         };
         self.canvas_edit_target = CanvasEditTarget::Content;
@@ -420,6 +421,35 @@ impl AppState {
         frame.y_mm = ((self.printable_height_mm() - total_height) / 2.0).max(0.0);
         self.selected_table_cell = (0, 0);
         let object = self.table_object(table, frame);
+        self.append_scene_object(object, None)
+    }
+
+    fn barcode_object(
+        &self,
+        symbology: ptouch_render::barcode::BarcodeSymbology,
+        frame: TextBox,
+    ) -> LabelObject {
+        let mut object = LabelObject::text("", frame);
+        object.layout = Some(free_layout());
+        object.content_box = Some(content_box(&object.frame));
+        object.content = ObjectContent::Barcode {
+            spec: Box::new(ptouch_render::barcode::BarcodeSpec::for_symbology(
+                symbology,
+            )),
+        };
+        object
+    }
+
+    pub fn add_barcode(&mut self, symbology: ptouch_render::barcode::BarcodeSymbology) -> bool {
+        let height = (self.printable_height_mm() * 0.9).max(5.0);
+        let width = if symbology.is_2d() {
+            height
+        } else {
+            (height * 2.4).max(24.0)
+        };
+        let mut frame = self.default_object_frame(width, height);
+        frame.y_mm = ((self.printable_height_mm() - height) / 2.0).max(0.0);
+        let object = self.barcode_object(symbology, frame);
         self.append_scene_object(object, None)
     }
 
@@ -539,6 +569,27 @@ impl AppState {
         };
         self.selected_table_cell = (0, 0);
         let object = self.table_object(table, frame);
+        self.append_scene_object(object, Some(host))
+    }
+
+    pub fn add_overlay_barcode(
+        &mut self,
+        host: usize,
+        symbology: ptouch_render::barcode::BarcodeSymbology,
+    ) -> bool {
+        let Some((_, _, width, height)) = self.element_rect_mm(host) else {
+            return false;
+        };
+        let h = (height * 0.85).clamp(0.5, height);
+        let w = if symbology.is_2d() {
+            h.min(width)
+        } else {
+            (width * 0.85).clamp(0.5, width)
+        };
+        let Some(frame) = self.overlay_frame(host, w, h) else {
+            return false;
+        };
+        let object = self.barcode_object(symbology, frame);
         self.append_scene_object(object, Some(host))
     }
 
@@ -1793,6 +1844,28 @@ mod tests {
         ));
         let second = state.elements[1].as_object().unwrap();
         assert!(matches!(&second.content, ObjectContent::Table { .. }));
+        assert!(second.scene.as_ref().unwrap().anchor.is_some());
+        state.validate_scene_geometry().unwrap();
+    }
+
+    #[test]
+    fn barcodes_add_as_free_scene_objects_and_attach_as_overlays() {
+        use ptouch_render::barcode::BarcodeSymbology;
+
+        let mut state = AppState::default();
+        assert!(state.add_barcode(BarcodeSymbology::QrCode));
+        assert!(state.add_overlay_barcode(0, BarcodeSymbology::Code128));
+        assert_eq!(state.elements.len(), 2);
+        let first = state.elements[0].as_object().unwrap();
+        assert!(matches!(
+            &first.content,
+            ObjectContent::Barcode { spec } if spec.symbology == BarcodeSymbology::QrCode
+        ));
+        let second = state.elements[1].as_object().unwrap();
+        assert!(matches!(
+            &second.content,
+            ObjectContent::Barcode { spec } if spec.symbology == BarcodeSymbology::Code128
+        ));
         assert!(second.scene.as_ref().unwrap().anchor.is_some());
         state.validate_scene_geometry().unwrap();
     }

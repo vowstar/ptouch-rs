@@ -1029,6 +1029,7 @@ fn show_object_properties(
                     | ObjectContent::Shape { .. }
                     | ObjectContent::Frame { .. }
                     | ObjectContent::Table { .. }
+                    | ObjectContent::Barcode { .. }
             ) {
                 changed |= show_vertical_alignment(ui, &mut object.frame.vertical_align);
             }
@@ -1290,6 +1291,9 @@ fn show_object_properties(
             let (table_changed, new_box) = show_table_properties(ui, table, state);
             changed |= table_changed;
             sync_table_box = new_box;
+        }
+        ObjectContent::Barcode { spec } => {
+            changed |= show_barcode_properties(ui, spec);
         }
         ObjectContent::CutMark => {
             ui.label("Cut mark");
@@ -1700,6 +1704,92 @@ fn show_table_properties(
 
     let new_box = sync_box.then(|| (table.total_width_mm(), table.total_height_mm()));
     (changed, new_box)
+}
+
+/// Inspector UI for a native 1D/2D barcode object.
+fn show_barcode_properties(
+    ui: &mut egui::Ui,
+    spec: &mut ptouch_render::barcode::BarcodeSpec,
+) -> bool {
+    use ptouch_render::barcode::{BarcodeSymbology, QrEccLevel};
+    let mut changed = false;
+
+    ui.label("Barcode");
+    let prev_sym = spec.symbology;
+    egui::ComboBox::from_id_salt("barcode_symbology")
+        .selected_text(spec.symbology.label())
+        .show_ui(ui, |ui| {
+            ui.weak("2D Matrix");
+            for &sym in BarcodeSymbology::TWO_D {
+                changed |= ui
+                    .selectable_value(&mut spec.symbology, sym, sym.label())
+                    .changed();
+            }
+            ui.separator();
+            ui.weak("1D Linear");
+            for &sym in BarcodeSymbology::ONE_D {
+                changed |= ui
+                    .selectable_value(&mut spec.symbology, sym, sym.label())
+                    .changed();
+            }
+        });
+    if spec.symbology != prev_sym {
+        spec.human_readable = !spec.symbology.is_2d();
+        if spec.validate().is_err() {
+            spec.data = spec.symbology.default_sample().into();
+        }
+    }
+
+    ui.label("Data:");
+    let data_edit = ui.add(
+        egui::TextEdit::singleline(&mut spec.data).desired_width(ui.available_width().max(80.0)),
+    );
+    changed |= data_edit.changed();
+    if let Err(err) = spec.validate() {
+        ui.colored_label(ui.visuals().warn_fg_color, err.to_string());
+    } else if spec.data.contains("{{") {
+        ui.small("Supports {{var}} template substitution with CLI --set / --csv.");
+    }
+
+    changed |= ui.checkbox(&mut spec.quiet_zone, "Quiet zone").changed();
+    if !spec.symbology.is_2d() {
+        changed |= ui
+            .checkbox(&mut spec.human_readable, "Human-readable text")
+            .changed();
+    }
+    if spec.symbology == BarcodeSymbology::Code39 {
+        changed |= ui
+            .checkbox(&mut spec.check_digit, "Include Mod-43 check digit")
+            .changed();
+    }
+    if spec.symbology == BarcodeSymbology::Itf {
+        changed |= ui.checkbox(&mut spec.bearer_bar, "Bearer bars").changed();
+    }
+    if spec.symbology == BarcodeSymbology::QrCode {
+        ui.horizontal(|ui| {
+            ui.label("Error correction:");
+            egui::ComboBox::from_id_salt("qr_ecc_level")
+                .selected_text(spec.ecc_level.label())
+                .show_ui(ui, |ui| {
+                    for &ecc in QrEccLevel::ALL {
+                        changed |= ui
+                            .selectable_value(&mut spec.ecc_level, ecc, ecc.label())
+                            .changed();
+                    }
+                });
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.label("Background:");
+        for (fill, label) in [
+            (ptouch_render::frame::FrameFill::Paper, "Tape"),
+            (ptouch_render::frame::FrameFill::None, "Transparent"),
+        ] {
+            changed |= ui.selectable_value(&mut spec.fill, fill, label).changed();
+        }
+    });
+    ui.small("Tape background covers lower layers to preserve scanner contrast.");
+    changed
 }
 
 /// Read and decode an image file, updating the embedded bytes and render cache.

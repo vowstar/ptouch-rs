@@ -40,6 +40,7 @@ pub enum ToolbarAction {
     AddTriangle,
     AddFrame(ptouch_render::frame::FrameKind),
     AddTable,
+    AddBarcode(ptouch_render::barcode::BarcodeSymbology),
     AddSymbol(String),
     CutMark,
     Padding,
@@ -200,6 +201,23 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
             {
                 action = Some(ToolbarAction::AddTable);
             }
+            ui.menu_button("Add Barcode", |ui| {
+                ui.label("2D Matrix");
+                for &sym in ptouch_render::barcode::BarcodeSymbology::TWO_D {
+                    if ui.button(sym.label()).clicked() {
+                        action = Some(ToolbarAction::AddBarcode(sym));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.label("1D Linear");
+                for &sym in ptouch_render::barcode::BarcodeSymbology::ONE_D {
+                    if ui.button(sym.label()).clicked() {
+                        action = Some(ToolbarAction::AddBarcode(sym));
+                        ui.close();
+                    }
+                }
+            });
         });
         ui.menu_button("Insert Symbol", |ui| {
             ui.set_max_width(220.0);
@@ -288,6 +306,9 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
         }
         ToolbarAction::AddTable => {
             state.add_table();
+        }
+        ToolbarAction::AddBarcode(symbology) => {
+            state.add_barcode(symbology);
         }
         ToolbarAction::AddSymbol(symbol) => {
             state.add_symbol(&symbol);

@@ -26,3 +26,6 @@ flate2 = "1.1"
 crc32fast = "1.5"
 roxmltree = "0.21"
 unicode-segmentation = "1.13"
+barcoders = { version = "2.0", default-features = false, features = ["std"] }
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+datamatrix = { version = "0.3", default-features = false }

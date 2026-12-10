@@ -242,6 +242,13 @@ impl LabelDocument {
                     collect_placeholder_names(&cell.content, &mut names);
                 }
             }
+            if let Some(LabelObject {
+                content: ObjectContent::Barcode { spec },
+                ..
+            }) = element.as_object()
+            {
+                collect_placeholder_names(&spec.data, &mut names);
+            }
         }
         names.into_iter().collect()
     }
@@ -280,6 +287,14 @@ impl LabelDocument {
                         });
                     }
                 }
+                continue;
+            }
+            if let Some(LabelObject {
+                content: ObjectContent::Barcode { spec },
+                ..
+            }) = element.as_object_mut()
+            {
+                spec.data = substitute_placeholders(&spec.data, |name| values.get(name).cloned());
                 continue;
             }
             if let Some(content) = element.text_content_mut() {
@@ -544,6 +559,9 @@ pub enum ObjectContent {
     Table {
         table: Box<crate::table::TableData>,
     },
+    Barcode {
+        spec: Box<crate::barcode::BarcodeSpec>,
+    },
     CutMark,
     /// An empty physical frame which still occupies its full width.
     Padding,
@@ -623,6 +641,19 @@ impl LabelObject {
                 ));
             }
             table.validate()?;
+        }
+        if let ObjectContent::Barcode { spec } = &self.content {
+            if version < 15 {
+                return Err(RenderError::Layout(
+                    "barcodes require layout version 15".into(),
+                ));
+            }
+            if self.content_box.is_none() {
+                return Err(RenderError::Layout(
+                    "barcodes require independent content geometry".into(),
+                ));
+            }
+            spec.validate()?;
         }
         if let Some(border) = &self.border {
             if version < 10 {
@@ -737,7 +768,9 @@ impl LabelElement {
                 }
                 if matches!(
                     object.content,
-                    ObjectContent::Frame { .. } | ObjectContent::Table { .. }
+                    ObjectContent::Frame { .. }
+                        | ObjectContent::Table { .. }
+                        | ObjectContent::Barcode { .. }
                 ) {
                     required = required.max(15);
                 }
@@ -904,6 +937,18 @@ impl LabelElement {
                 content: ObjectContent::Table { table },
                 ..
             }) => format!("Table ({}x{})", table.rows_mm.len(), table.columns_mm.len()),
+            LabelElement::Object(LabelObject {
+                content: ObjectContent::Barcode { spec },
+                ..
+            }) => {
+                let mut chars = spec.data.chars();
+                let preview: String = chars.by_ref().take(16).collect();
+                if chars.next().is_some() {
+                    format!("{}: {}...", spec.symbology.label(), preview)
+                } else {
+                    format!("{}: {}", spec.symbology.label(), preview)
+                }
+            }
             LabelElement::CutMark
             | LabelElement::Object(LabelObject {
                 content: ObjectContent::CutMark,

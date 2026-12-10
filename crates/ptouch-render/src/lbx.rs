@@ -18,6 +18,7 @@ use roxmltree::{Document as XmlDocument, Node};
 
 use crate::{
     RenderError, Result,
+    barcode::{BarcodeSpec, BarcodeSymbology, QrEccLevel},
     document::{DOCUMENT_VERSION, LabelDocument, LabelElement, LabelObject, ObjectContent},
     frame::{FrameFill, FrameKind, FrameStyle},
     layout::{ContentBox, PositionMode, TextBox, VerticalAlign},
@@ -541,25 +542,23 @@ impl<'a> ImportContext<'a> {
         if is_elem(node, NS_TABLE, "table") {
             return self.import_table(node);
         }
+        if is_elem(node, NS_BARCODE, "barcode") {
+            return self.import_barcode(node);
+        }
 
         let name_hint = parse_object_style(node)
             .and_then(|s| s.object_name)
             .map(|n| format!(" '{n}'"))
             .unwrap_or_default();
-        if is_elem(node, NS_BARCODE, "barcode") {
-            self.warnings
-                .push(format!("Skipped unsupported barcode object{name_hint}"));
-        } else {
-            let kind = match ns {
-                Some(uri) if uri.ends_with("/image") => format!("image:{local}"),
-                Some(uri) if uri.ends_with("/draw") => format!("draw:{local}"),
-                Some(uri) if uri.ends_with("/database") => format!("database:{local}"),
-                _ => local.to_string(),
-            };
-            self.warnings.push(format!(
-                "Skipped unsupported LBX object <{kind}>{name_hint}"
-            ));
-        }
+        let kind = match ns {
+            Some(uri) if uri.ends_with("/image") => format!("image:{local}"),
+            Some(uri) if uri.ends_with("/draw") => format!("draw:{local}"),
+            Some(uri) if uri.ends_with("/database") => format!("database:{local}"),
+            _ => local.to_string(),
+        };
+        self.warnings.push(format!(
+            "Skipped unsupported LBX object <{kind}>{name_hint}"
+        ));
         Ok(None)
     }
 
@@ -1278,6 +1277,125 @@ impl<'a> ImportContext<'a> {
                 table: Box::new(table),
             },
         }))
+    }
+
+    fn import_barcode(&mut self, node: Node<'_, '_>) -> Result<Option<LabelObject>> {
+        let Some(style) = parse_object_style(node) else {
+            self.warnings
+                .push("Skipped barcode object without <pt:objectStyle>".into());
+            return Ok(None);
+        };
+        let name_hint = style
+            .object_name
+            .as_deref()
+            .map(|n| format!(" '{n}'"))
+            .unwrap_or_default();
+
+        let barcode_style = child_elem(node, NS_BARCODE, "barcodeStyle");
+        let protocol = barcode_style
+            .and_then(|n| n.attribute("protocol"))
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let Some(symbology) = map_lbx_barcode_protocol(&protocol) else {
+            self.warnings.push(format!(
+                "Skipped unsupported barcode protocol '{protocol}'{name_hint}"
+            ));
+            return Ok(None);
+        };
+
+        let raw_data = child_elem(node, NS_MAIN, "data")
+            .and_then(|n| n.text())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if raw_data.is_empty() {
+            self.warnings
+                .push(format!("Skipped empty barcode object{name_hint}"));
+            return Ok(None);
+        }
+
+        let human_readable = barcode_style
+            .and_then(|n| n.attribute("humanReadable"))
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(!symbology.is_2d());
+        let quiet_zone = barcode_style
+            .and_then(|n| n.attribute("margin"))
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
+        let check_digit = barcode_style
+            .and_then(|n| n.attribute("checkDigit"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let bearer_bar = barcode_style
+            .and_then(|n| n.attribute("bearerBar"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+
+        let ecc_level = child_elem(node, NS_BARCODE, "qrcodeStyle")
+            .and_then(|n| n.attribute("eccLevel"))
+            .map(parse_lbx_qr_ecc)
+            .unwrap_or(QrEccLevel::Medium);
+
+        let spec = BarcodeSpec {
+            symbology,
+            data: raw_data,
+            human_readable: if symbology.is_2d() {
+                false
+            } else {
+                human_readable
+            },
+            quiet_zone,
+            check_digit,
+            bearer_bar,
+            ecc_level,
+            fill: FrameFill::Paper,
+        };
+        if let Err(err) = spec.validate() {
+            self.warnings.push(format!(
+                "Skipped invalid {protocol} barcode{name_hint}: {err}"
+            ));
+            return Ok(None);
+        }
+
+        let (frame, content_box) = self.place_frame(&style, false);
+        Ok(Some(LabelObject {
+            scene: Some(self.alloc_scene()),
+            sequence: None,
+            border: None,
+            frame,
+            layout: Some(free_layout()),
+            content_box: Some(content_box),
+            rotation: style.rotation,
+            flip_h: style.flip_h,
+            flip_v: style.flip_v,
+            content: ObjectContent::Barcode {
+                spec: Box::new(spec),
+            },
+        }))
+    }
+}
+
+fn map_lbx_barcode_protocol(protocol: &str) -> Option<BarcodeSymbology> {
+    match protocol {
+        "CODE128" | "EAN128" | "GS1_128" | "GS1-128" => Some(BarcodeSymbology::Code128),
+        "CODE39" => Some(BarcodeSymbology::Code39),
+        "CODE93" => Some(BarcodeSymbology::Code93),
+        "EAN13" | "EAN-13" | "ISBN" | "ISBN2" | "ISBN5" => Some(BarcodeSymbology::Ean13),
+        "EAN8" | "EAN-8" => Some(BarcodeSymbology::Ean8),
+        "UPCA" | "UPC-A" | "UPC_A" => Some(BarcodeSymbology::UpcA),
+        "ITF" | "ITF25" | "I2OF5" => Some(BarcodeSymbology::Itf),
+        "CODABAR" | "NW7" | "NW-7" => Some(BarcodeSymbology::Codabar),
+        "QRCODE" | "QR" => Some(BarcodeSymbology::QrCode),
+        "DATAMATRIX" | "DATA_MATRIX" => Some(BarcodeSymbology::DataMatrix),
+        _ => None,
+    }
+}
+
+fn parse_lbx_qr_ecc(raw: &str) -> QrEccLevel {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "7%" | "L" | "LOW" => QrEccLevel::Low,
+        "25%" | "Q" | "QUARTILE" => QrEccLevel::Quartile,
+        "30%" | "H" | "HIGH" => QrEccLevel::High,
+        _ => QrEccLevel::Medium,
     }
 }
 
@@ -2189,9 +2307,19 @@ mod tests {
           </table:cell>
         </table:table>
         <barcode:barcode>
-          <pt:objectStyle x="155.0pt" y="12.0pt" width="10.0pt" height="10.0pt">
-            <pt:expanded objectName="Barcode1"/>
+          <pt:objectStyle x="152.0pt" y="12.0pt" width="14.0pt" height="14.0pt">
+            <pt:expanded objectName="QR1"/>
           </pt:objectStyle>
+          <barcode:barcodeStyle protocol="QRCODE" margin="true"/>
+          <barcode:qrcodeStyle eccLevel="25%"/>
+          <pt:data>https://example.com</pt:data>
+        </barcode:barcode>
+        <barcode:barcode>
+          <pt:objectStyle x="155.0pt" y="28.0pt" width="10.0pt" height="10.0pt">
+            <pt:expanded objectName="UnsupportedBarcode"/>
+          </pt:objectStyle>
+          <barcode:barcodeStyle protocol="PDF417"/>
+          <pt:data>DATA</pt:data>
         </barcode:barcode>
       </pt:objects>
     </style:sheet>
@@ -2210,8 +2338,8 @@ mod tests {
         assert_eq!(result.document.tape_width_mm, 24);
         assert_eq!(result.document.font_name, "TestFont");
 
-        // Expect: Frame, Text, Image, Table, plus trailing fixed-length Padding.
-        assert_eq!(result.document.elements.len(), 5);
+        // Expect: Frame, Text, Image, Table, QR Barcode, plus trailing fixed-length Padding.
+        assert_eq!(result.document.elements.len(), 6);
         assert!(matches!(
             result.document.elements[0].as_object().unwrap().content,
             ObjectContent::Frame { .. }
@@ -2244,11 +2372,18 @@ mod tests {
                 && table.cells[0].effect == TextEffect::Invert
         ));
         assert!(matches!(
-            result.document.elements[4].as_object().unwrap().content,
+            &result.document.elements[4].as_object().unwrap().content,
+            ObjectContent::Barcode { spec }
+                if spec.symbology == BarcodeSymbology::QrCode
+                && spec.data == "https://example.com"
+                && spec.ecc_level == QrEccLevel::Quartile
+        ));
+        assert!(matches!(
+            result.document.elements[5].as_object().unwrap().content,
             ObjectContent::Padding
         ));
 
-        // Expect warnings for decorative frame substitution and skipped barcode.
+        // Expect warnings for decorative frame substitution and unsupported PDF417 barcode.
         assert!(
             result
                 .warnings
@@ -2258,7 +2393,10 @@ mod tests {
             result.warnings
         );
         assert!(
-            result.warnings.iter().any(|w| w.contains("Barcode1")),
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("PDF417") && w.contains("UnsupportedBarcode")),
             "{:?}",
             result.warnings
         );
@@ -2266,7 +2404,7 @@ mod tests {
         // Must serialize to TOML and round-trip cleanly!
         let toml = result.document.to_toml_string().unwrap();
         let reparsed = LabelDocument::from_toml_str(&toml).unwrap();
-        assert_eq!(reparsed.elements.len(), 5);
+        assert_eq!(reparsed.elements.len(), 6);
     }
 
     #[test]

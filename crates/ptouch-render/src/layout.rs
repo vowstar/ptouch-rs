@@ -840,6 +840,7 @@ fn render_independent(
             | ObjectContent::Shape { .. }
             | ObjectContent::Frame { .. }
             | ObjectContent::Table { .. }
+            | ObjectContent::Barcode { .. }
     ));
     let width = boundary(content_box.width_mm, dpi)?.max(minimum);
     let height = boundary(content_box.height_mm, dpi)?.max(minimum);
@@ -875,6 +876,7 @@ fn render_independent(
                 | ObjectContent::Shape { .. }
                 | ObjectContent::Frame { .. }
                 | ObjectContent::Table { .. }
+                | ObjectContent::Barcode { .. }
         ) {
             let (x, y) = (bitmap.width() / 2, bitmap.height() / 2);
             bitmap.ink.set_pixel(x, y, true);
@@ -1084,6 +1086,19 @@ fn render_object_content(
         }
         ObjectContent::Table { table } => {
             let source = table.raster(width, height, dpi, &doc.font_name, renderer)?;
+            let (layer, geometry) = render_layer_contained(
+                &source.ink,
+                source.coverage.as_ref(),
+                rotation,
+                object.frame.vertical_align,
+                width,
+                height,
+                true,
+            )?;
+            Ok((layer, false, geometry))
+        }
+        ObjectContent::Barcode { spec } => {
+            let source = spec.raster(width, height, dpi, &doc.font_name, renderer)?;
             let (layer, geometry) = render_layer_contained(
                 &source.ink,
                 source.coverage.as_ref(),

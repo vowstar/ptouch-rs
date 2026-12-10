@@ -186,6 +186,7 @@ enum AttachmentAction {
     AddShape(ShapeKind, bool),
     AddFrame(FrameKind),
     AddTable,
+    AddBarcode(ptouch_render::barcode::BarcodeSymbology),
     Attach(usize),
     Detach,
     Align(f64, f64),
@@ -439,6 +440,18 @@ pub fn show_attachment(ui: &mut egui::Ui, state: &mut AppState) -> bool {
                         ),
                         ("Frame", AttachmentAction::AddFrame(FrameKind::Double)),
                         ("Table", AttachmentAction::AddTable),
+                        (
+                            "QR Code",
+                            AttachmentAction::AddBarcode(
+                                ptouch_render::barcode::BarcodeSymbology::QrCode,
+                            ),
+                        ),
+                        (
+                            "Code 128 Barcode",
+                            AttachmentAction::AddBarcode(
+                                ptouch_render::barcode::BarcodeSymbology::Code128,
+                            ),
+                        ),
                     ] {
                         if ui.button(label).clicked() {
                             action = Some(next);
@@ -491,6 +504,7 @@ pub fn show_attachment(ui: &mut egui::Ui, state: &mut AppState) -> bool {
         }
         Some(AttachmentAction::AddFrame(kind)) => state.add_overlay_frame(index, kind),
         Some(AttachmentAction::AddTable) => state.add_overlay_table(index),
+        Some(AttachmentAction::AddBarcode(sym)) => state.add_overlay_barcode(index, sym),
         Some(AttachmentAction::Attach(host)) => state.attach_overlay(index, host),
         Some(AttachmentAction::Detach) => state.detach_overlay(index),
         Some(AttachmentAction::Align(horizontal, vertical)) => {
