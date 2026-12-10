@@ -23,12 +23,16 @@ For Mac setup, see [macOS installation](#macos-installation).
 
 - Print text labels with custom font, size, alignment and rotation
 - Print images (PNG, JPEG, GIF, BMP, TIFF, WebP, SVG, and more)
-- Compose text, images, printed lines and shapes with independent drawing layers
+- Compose text, images, printed lines, shapes, decorative frames, grid tables,
+  and 1D/2D barcodes with independent drawing layers
+- Vertical top-to-bottom text (`vertical-rl`) and monochrome text effects
+  (outline, shadow, outline + shadow, invert)
 - Position fixed text boxes in millimeters, with absolute coordinates or gaps
   after the previous box; preview with a millimeter ruler
 - Save and reload designs as self-contained `.ptl` layout files (images
-  embedded), then print them from the GUI or CLI
-- Template layouts with `{{name}}` placeholders and batch-print from a CSV
+  embedded), or import Brother P-touch Editor 5.x `.lbx` files from the CLI or GUI
+- Template layouts with `{{name}}` placeholders (in text, table cells, and
+  barcodes) and batch-print from a CSV
 - Chain print and multi-copy support
 - Print quality modes on 360 dpi models (high resolution 360x720, draft 360x180)
 - GUI with live preview, zoom, and drag-and-drop element reordering
@@ -251,11 +255,12 @@ USB startup and Refresh do not scan Bluetooth devices.
 **Info** shows the running version and a short editing guide.
 
 - Live label preview with zoom
-- Add/edit/reorder text, images, cut marks, padding
+- Add/edit/reorder text, images, lines, shapes, frames, tables, 1D/2D barcodes, cut marks, padding
+- Vertical text and monochrome text effects (outline, shadow, outline + shadow, invert)
 - Free-angle text rotation with auto font sizing
 - Mirror the whole label or a single element (horizontal/vertical)
 - Tape width selection
-- Save layouts (`.ptl`) with images embedded for portability
+- Save layouts (`.ptl`) with images embedded for portability, or import Brother `.lbx` files (`File > Import .lbx...`)
 - Print to connected printer or export to image file
 - Feed and cut tape without printing
 
@@ -289,6 +294,12 @@ ptouch print --layout label.ptl
 
 # Render a layout to an image without a printer (uses the saved tape width)
 ptouch print --layout label.ptl -o label.png
+
+# Convert a Brother P-touch Editor 5.x .lbx file to a native .ptl layout
+ptouch import label.lbx -o label.ptl
+
+# Print or export a .lbx file directly (auto-detected by extension)
+ptouch print --layout label.lbx -o label.png
 
 # Show printer info
 ptouch info
@@ -599,6 +610,45 @@ Strikethrough requires v8; bold/italic use the font family's available faces,
 while underline and strikethrough need no special font variants.
 Documents without these features retain the original rendering path.
 
+### Decorative frames, vertical text, tables and barcodes (format v15)
+
+Layout format v15 adds four native object features shared by `ptouch-gui`, `ptouch-render`, and the CLI:
+
+- **Decorative frames** (**Add Frame**): 14 procedural 9-slice frames (8 geometric styles including simple, double, thick-thin, rounded, chamfered, notched, brackets, stitched, plus 6 decorative styles including corner stars, diamonds, scrolls, pearl border, scalloped, and badge) with millimeter stroke/corner sizing and transparent or opaque tape fill.
+- **Vertical text and text effects**: enable **Vertical text (top-to-bottom)** for `vertical-rl` columns with grapheme clustering and rotated vertical punctuation, and choose an **Effect** (`Outline`, `Shadow`, `Outline + Shadow`, or `Invert` with opaque badge masking).
+- **Native grid tables** (**Add Table**): millimeter column widths and row heights, merged cells (`row_span`/`col_span`) with suppressed interior dividers, independent outer border and inner grid stroke patterns, opaque tape fill, and per-cell rich text, alignment, vertical layout, and text effects.
+- **Native 1D/2D barcodes** (**Add Barcode**): Code 128 (automatic A/B/C encoding), Code 39 (optional Mod-43 check digit), Code 93, EAN-13, EAN-8, UPC-A, ITF (Interleaved 2 of 5, optional bearer bars), Codabar, QR Code (L/M/Q/H error correction), and Data Matrix (ECC 200). Rendered directly onto the monochrome bitmap with exact integer dot widths per module at the target DPI, optional quiet zones, human-readable 1D captions, and opaque tape background fill for scanner contrast.
+
+### Importing Brother P-touch (`.lbx`) files
+
+Modern Brother P-touch Editor 5.x `.lbx` files (ZIP + XML archives) can be imported into native `.ptl` v15 layouts or rendered directly:
+
+```sh
+# Convert .lbx to a native .ptl layout (defaults to <input-stem>.ptl; use -o - for stdout)
+ptouch import label.lbx -o label.ptl
+
+# Select a specific sheet when the .lbx contains multiple sheets
+ptouch import multi.lbx --sheet "Sheet 2" -o sheet2.ptl
+
+# Render or print a .lbx file directly
+ptouch print --layout label.lbx -o preview.png
+ptouch print --layout label.lbx
+```
+
+In `ptouch-gui`, use **File > Import .lbx...** (or choose a `.lbx` file in **File > Open**). Imported files open as a new unsaved layout so **Save** writes a `.ptl` file and never overwrites the original `.lbx`. Any substitutions, missing fonts, or skipped items are listed in an import notice dialog (and printed as `WARN:` lines on stderr in the CLI).
+
+| Feature in `.lbx` | Import behavior |
+|---|---|
+| Text (`text:text`, `stringItem`, vertical, effects) | Native text object with bold/italic/underline/strikethrough spans, alignment, vertical layout, and outline/shadow/invert effects |
+| Embedded images (`image:image` TIFF/BMP/PNG/JPEG) | Decoded and losslessly re-encoded as PNG with alpha, trimming, color-key transparency, and reverse support |
+| Shapes, lines, polygons, nested `pt:group` | Mapped to native rectangles, ellipses, triangles, rounded frames, and rotated horizontal/vertical/diagonal lines; groups are unpacked recursively |
+| Frames (`draw:frame`) | `SIMPLE` mapped to geometric frames; `SPECIAL`/`SPECIAL2` substituted with clean-room decorative frames (with warning) |
+| Tables (`table:table`) | Mapped to native `ObjectContent::Table` with row/column dimensions, spans, and cell text |
+| Barcodes (`barcode:barcode`) | `CODE128`/`EAN128`, `CODE39`, `CODE93`, `EAN13`/`ISBN`, `EAN8`, `UPCA`, `ITF`, `CODABAR`, `QRCODE`, `DATAMATRIX` mapped to native barcodes; other protocols (e.g. `PDF417`, `MAXICODE`, `AZTECCODE`) skipped with warning |
+| Fixed length (`autoLength="false"`) | Preserved with a trailing blank padding allocation when content ends before the printable width |
+| Proprietary fonts (e.g. `AppleGaramondLight`) | Font name preserved; falls back to an installed system font with a notice in the GUI |
+| Built-in clipart/symbols, database merge fields, legacy OLE2 `.lbx` (3.x/4.x) | Clipart/symbols/database nodes skipped with warning; legacy binary OLE2 `.lbx` rejected with a clear message |
+
 ### Optional print-position calibration
 
 Open **Print Options → Position calibration** to apply a correction in millimeters.
@@ -624,7 +674,7 @@ exports, copies and CSV rows use the same correction at their output DPI.
 
 ### Layout templates and batch printing
 
-Text in a layout may contain `{{name}}` placeholders. Fill them through the CLI
+Text, table cells, and barcode data in a layout may contain `{{name}}` placeholders. Fill them through the CLI
 per print, or drive a batch from a CSV file. The GUI edits and saves placeholders
 but does not have a variable-value form; its preview shows the literal tokens.
 CLI substitution retains fixed allocations and content transforms.
@@ -662,7 +712,7 @@ cat people.csv | ptouch print --layout badge.ptl --csv - --set dept=Eng
 | Flag | Long | Description |
 |------|------|-------------|
 | | `TEXT...` | Text lines (max 4) |
-| `-l` | `--layout` | Print a saved layout file (.ptl); overrides content flags |
+| `-l` | `--layout` | Print a saved `.ptl` layout or Brother `.lbx` file; overrides content flags |
 | | `--set` | Set a layout placeholder, `KEY=VALUE` (repeatable) |
 | | `--csv` | Batch-print one label per CSV row (`-` for stdin) |
 | | `--list-vars` | List the placeholders a layout declares, then exit |
