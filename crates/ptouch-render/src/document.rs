@@ -923,9 +923,17 @@ impl LabelElement {
             }) => "Printed line".into(),
             LabelElement::Object(LabelObject {
                 content: ObjectContent::Shape { style },
+                content_box,
                 ..
             }) => match style.kind {
                 crate::shape::ShapeKind::Rectangle => "Rectangle".into(),
+                crate::shape::ShapeKind::Ellipse
+                    if content_box
+                        .as_ref()
+                        .is_some_and(|size| (size.width_mm - size.height_mm).abs() < 1e-9) =>
+                {
+                    "Circle".into()
+                }
                 crate::shape::ShapeKind::Ellipse => "Ellipse".into(),
                 crate::shape::ShapeKind::Triangle => "Triangle".into(),
             },
@@ -1203,6 +1211,33 @@ fn rotation_aware_font_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ellipse_name_follows_content_dimensions() {
+        let mut object = LabelObject::text("", TextBox::default());
+        object.content = ObjectContent::Shape {
+            style: crate::shape::ShapeStyle {
+                kind: crate::shape::ShapeKind::Ellipse,
+                ..Default::default()
+            },
+        };
+        let mut element = LabelElement::Object(object);
+        assert_eq!(element.display_name(), "Ellipse");
+        for (width_mm, expected) in [
+            (7.0, "Circle"),
+            (7.0 + 1e-12, "Circle"),
+            (7.001, "Ellipse"),
+            (6.999, "Ellipse"),
+        ] {
+            element.as_object_mut().unwrap().content_box = Some(ContentBox {
+                width_mm,
+                height_mm: 7.0,
+                offset_x_mm: 0.0,
+                offset_y_mm: 0.0,
+            });
+            assert_eq!(element.display_name(), expected);
+        }
+    }
 
     #[test]
     fn multiline_names_identify_objects_on_one_line() {
