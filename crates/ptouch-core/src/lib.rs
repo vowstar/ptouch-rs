@@ -7,7 +7,7 @@
 //! and raster data transmission over USB or Bluetooth.
 //!
 //! USB support is built in. The optional `bluetooth` feature exposes the
-//! Bluetooth API on Linux and macOS. The CLI enables it automatically.
+//! Bluetooth API on Linux and macOS. The CLI and GUI enable it automatically.
 
 mod model;
 mod p300bt;

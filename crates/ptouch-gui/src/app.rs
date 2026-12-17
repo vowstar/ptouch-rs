@@ -164,13 +164,21 @@ impl PtouchApp {
                 } => {
                     self.state.apply_usb_connection(info, status, error);
                 }
-                #[cfg(any(target_os = "macos", test))]
+                #[cfg(any(target_os = "linux", target_os = "macos", test))]
                 PrinterResponse::BluetoothDevices(devices) => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.state.status_message = if devices.is_empty() {
+                            "No supported Bluetooth printers found. Pair a printer in Bluetooth settings.".into()
+                        } else {
+                            "Select a paired printer under Connection.".into()
+                        };
+                    }
                     self.state.bluetooth_targets = devices;
                     self.state.bluetooth_discovering = false;
                     self.state.bluetooth_discovery_error = None;
                 }
-                #[cfg(any(target_os = "macos", test))]
+                #[cfg(any(target_os = "linux", target_os = "macos", test))]
                 PrinterResponse::BluetoothDiscoveryError(message) => {
                     self.state.bluetooth_discovering = false;
                     self.state.bluetooth_discovery_error = Some(message);
@@ -183,6 +191,7 @@ impl PtouchApp {
                     dpi,
                     quality_modes,
                     tape_width_px,
+                    bluetooth_status,
                 } => {
                     let initial_blank = self.state.elements.is_empty()
                         && self.state.document_session.current_path().is_none()
@@ -193,6 +202,7 @@ impl PtouchApp {
                     let old_dpi = self.state.target_dpi();
                     let old_width_mm = self.state.tape_width_mm;
                     self.state.printer_connected = true;
+                    self.state.bluetooth_status = bluetooth_status;
                     self.state.printer_device = None;
                     self.state.printer_manual_tape = false;
                     self.state.printer_media_error = None;
@@ -212,8 +222,7 @@ impl PtouchApp {
                     if media_width > 0 {
                         self.state.tape_width_mm = media_width;
                     }
-                    // Use the printer's status-derived printable width. This
-                    // differs from the transfer width on the PT-P300BT.
+                    // Narrow tape can use only part of a full raster line.
                     let old_px = self.state.tape_width_px;
                     self.state.tape_width_px = u32::from(tape_width_px);
                     if self.state.tape_width_px != old_px
@@ -227,6 +236,7 @@ impl PtouchApp {
                     }
                 }
                 PrinterResponse::ConnectionError(message) => {
+                    self.state.bluetooth_status = None;
                     self.state.printer_status = Some(message);
                     self.state.printer_model = None;
                     self.state.printer_connected = false;
@@ -250,6 +260,10 @@ impl PtouchApp {
                 PrinterResponse::Error(msg) => {
                     self.state.operation_in_progress = false;
                     self.state.cancellation = None;
+                    if self.state.bluetooth_status.take().is_some() {
+                        self.state.printer_connected = false;
+                        self.state.printer_status = Some("Refresh before printing again.".into());
+                    }
                     self.state.status_message = msg;
                 }
                 PrinterResponse::SubmissionUnconfirmed => {
@@ -843,6 +857,7 @@ mod tests {
                 dpi: 180,
                 quality_modes: false,
                 tape_width_px: 128,
+                bluetooth_status: None,
             },
         }
     }
@@ -1048,6 +1063,7 @@ mod tests {
                 dpi: 180,
                 quality_modes: false,
                 tape_width_px: 64,
+                bluetooth_status: None,
             },
         })
         .unwrap();
@@ -1336,3 +1352,7 @@ mod tests {
 #[cfg(test)]
 #[path = "editor_workflow_tests.rs"]
 mod editor_workflow_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "bluetooth_tests.rs"]
+mod bluetooth_tests;

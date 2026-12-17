@@ -203,6 +203,10 @@ ptouch info --bluetooth AA:BB:CC:DD:EE:FF
 ptouch print --bluetooth AA:BB:CC:DD:EE:FF "Hello"
 ```
 
+In the GUI, click `Find Bluetooth printers` and select your printer under
+`Connection`. Click `Refresh` after waking the printer or changing tape.
+Check the preview and click `Print`.
+
 Both models cut automatically after printing. In the CLI, use `--chain` to
 skip the final cut or `--precut` to cut before printing.
 
@@ -289,9 +293,10 @@ ptouch-gui
 
 Use `ptouch-gui --offline` to edit and export without opening or polling USB or
 Bluetooth devices. The preview uses the layout's saved design DPI.
-On macOS, use Find Bluetooth printers to list paired PT-P300BT printers.
-USB startup and Refresh do not scan Bluetooth devices.
 **Info** shows the running version and a short editing guide.
+
+Click `Find Bluetooth printers` to see which [supported printers](#bluetooth)
+you've paired.
 
 - Live label preview with zoom
 - Add/edit/reorder text, images, lines, shapes, frames, tables, 1D/2D barcodes, cut marks, padding

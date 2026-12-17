@@ -18,7 +18,11 @@ use ptouch_core::{PrintOutcome, PtouchError};
 
 use crate::state::{PrinterCommand, PrinterEvent, PrinterResponse, PrinterTarget};
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+#[cfg(target_os = "macos")]
 const HELPER_ARG: &str = "--ptouch-bluetooth-helper";
 
 pub fn printer_worker(
@@ -36,7 +40,7 @@ pub fn printer_worker(
 
     loop {
         match cmd_rx.recv_timeout(POLL_INTERVAL) {
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
             Ok(PrinterCommand::DiscoverBluetooth) => discover_bluetooth(&resp_tx, &ctx),
             Ok(PrinterCommand::Poll(target)) => {
                 if !target.is_bluetooth() {
@@ -48,11 +52,9 @@ pub fn printer_worker(
                 do_poll(&current_target, &resp_tx, &ctx);
             }
             Ok(PrinterCommand::Print {
-                media_width,
                 raster_lines,
-                chain_print,
-                auto_cut,
-                quality,
+                options,
+                bluetooth_status,
                 target,
                 cancellation,
             }) => {
@@ -65,12 +67,8 @@ pub fn printer_worker(
                     &current_target,
                     (&resp_tx, &ctx),
                     &raster_lines,
-                    JobOptions {
-                        media_width,
-                        chain_print,
-                        precut: auto_cut,
-                        quality,
-                    },
+                    options,
+                    bluetooth_status.as_ref(),
                     &cancellation,
                 );
             }
@@ -130,20 +128,21 @@ fn discover_usb(tx: &mpsc::Sender<PrinterEvent>, ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn discover_bluetooth(resp_tx: &mpsc::Sender<PrinterEvent>, ctx: &egui::Context) {
+    #[cfg(target_os = "linux")]
+    let devices = linux::paired_printers();
     #[cfg(target_os = "macos")]
-    let response = match run_query_helper(&["list"]) {
-        Ok(output) => PrinterResponse::BluetoothDevices(parse_bluetooth_devices(&output)),
+    let devices = run_query_helper(&["list"]).map(|output| parse_bluetooth_devices(&output));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let devices = Err("Bluetooth requires Linux or macOS.".to_string());
+    let response = match devices {
+        Ok(devices) => PrinterResponse::BluetoothDevices(devices),
         Err(message) => {
             error!("Bluetooth discovery failed: {message}");
             PrinterResponse::BluetoothDiscoveryError(message)
         }
     };
-    #[cfg(not(target_os = "macos"))]
-    let response =
-        PrinterResponse::BluetoothDiscoveryError("Bluetooth is available on macOS only.".into());
-
     let _ = resp_tx.send(PrinterEvent {
         target: None,
         response,
@@ -156,7 +155,7 @@ fn do_poll(target: &PrinterTarget, tx: &mpsc::Sender<PrinterEvent>, ctx: &egui::
         PrinterTarget::Usb | PrinterTarget::UsbAt(_) => poll_usb(target),
         #[cfg(windows)]
         PrinterTarget::UsbPrint { .. } => poll_usb(target),
-        #[cfg(any(target_os = "macos", test))]
+        #[cfg(any(target_os = "linux", target_os = "macos", test))]
         PrinterTarget::Bluetooth { address, .. } => poll_bluetooth(address),
     }
     .unwrap_or_else(|message| {
@@ -204,6 +203,7 @@ fn poll_usb(target: &PrinterTarget) -> Result<PrinterResponse, String> {
         dpi,
         quality_modes,
         tape_width_px,
+        bluetooth_status: None,
     };
     let _ = dev.close();
     Ok(response)
@@ -225,17 +225,21 @@ fn usb_observation(
     })
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn poll_bluetooth(address: &str) -> Result<PrinterResponse, String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::poll(address)
+    }
     #[cfg(target_os = "macos")]
     {
         let output = run_query_helper(&["status", address])?;
         parse_bluetooth_status(&output)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = address;
-        Err("Bluetooth is available on macOS only".to_string())
+        Err("Bluetooth requires Linux or macOS.".to_string())
     }
 }
 
@@ -267,6 +271,7 @@ fn parse_bluetooth_status(output: &str) -> Result<PrinterResponse, String> {
         dpi: fields[4].parse().map_err(|_| "Invalid resolution")?,
         quality_modes: false,
         tape_width_px: fields[5].parse().map_err(|_| "Invalid tape width")?,
+        bluetooth_status: None,
     })
 }
 
@@ -327,8 +332,11 @@ fn do_print(
     response: (&mpsc::Sender<PrinterEvent>, &egui::Context),
     raster_lines: &[Vec<u8>],
     opts: JobOptions,
+    bluetooth_status: Option<&ptouch_core::PrinterStatus>,
     cancellation: &ptouch_core::CancellationToken,
 ) -> (bool, bool) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = bluetooth_status;
     let (tx, ctx) = response;
     let result = match target {
         PrinterTarget::Usb | PrinterTarget::UsbAt(_) => {
@@ -338,10 +346,18 @@ fn do_print(
         PrinterTarget::UsbPrint { .. } => {
             print_usb(raster_lines, opts, target, cancellation.clone())
         }
-        #[cfg(any(target_os = "macos", test))]
+        #[cfg(target_os = "linux")]
+        PrinterTarget::Bluetooth { address, .. } => {
+            linux::print(address, raster_lines, bluetooth_status)
+        }
+        #[cfg(target_os = "macos")]
         PrinterTarget::Bluetooth { address, .. } => print_bluetooth(address, raster_lines)
             .map(|()| PrintOutcome::Completed)
             .map_err(PrintFailure::before_print),
+        #[cfg(all(test, not(any(target_os = "linux", target_os = "macos"))))]
+        PrinterTarget::Bluetooth { .. } => Err(PrintFailure::before_print(
+            "Bluetooth requires Linux or macOS.",
+        )),
     };
     let (response, poll, check) = job_response(result, false);
     let _ = tx.send(PrinterEvent {
@@ -395,18 +411,10 @@ fn print_usb(
     })
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn print_bluetooth(address: &str, raster_lines: &[Vec<u8>]) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let bytes: Vec<u8> = raster_lines.iter().flatten().copied().collect();
-        run_helper(&["print", address], Some(&bytes)).map(|_| ())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (address, raster_lines);
-        Err("Bluetooth is available on macOS only".to_string())
-    }
+    let bytes: Vec<u8> = raster_lines.iter().flatten().copied().collect();
+    run_helper(&["print", address], Some(&bytes)).map(|_| ())
 }
 
 fn do_feed_and_cut(
@@ -417,7 +425,9 @@ fn do_feed_and_cut(
     media_width: u8,
 ) -> (bool, bool) {
     let result = if target.is_bluetooth() {
-        Err(PrintFailure::before_print("PT-P300BT has a manual cutter"))
+        Err(PrintFailure::before_print(
+            "Feed & Cut requires a USB connection.",
+        ))
     } else {
         run_usb_job(target, cancellation, media_width, |dev| {
             dev.feed_and_cut().map(|()| PrintOutcome::Completed)
@@ -477,15 +487,13 @@ fn run_helper(args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
 }
 
 /// Run a Bluetooth operation before eframe claims the process's main thread.
+#[cfg(target_os = "macos")]
 pub fn run_bluetooth_helper_from_args() -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) != Some(HELPER_ARG) {
         return None;
     }
-    #[cfg(target_os = "macos")]
     let result = run_native_helper(&args[2..]);
-    #[cfg(not(target_os = "macos"))]
-    let result: Result<(), String> = Err("Bluetooth is available on macOS only".to_string());
     match result {
         Ok(()) => Some(0),
         Err(message) => {
