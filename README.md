@@ -1,7 +1,7 @@
 # ptouch-rs
 
-Rust tool for Brother P-Touch USB label printers. CLI and GUI.
-Optional native macOS Bluetooth support is available in `ptouch-core` for the PT-P300BT.
+Rust CLI and label editor for Brother P-Touch printers over USB and
+[Bluetooth](#bluetooth).
 
 Download the label editor for your computer:
 
@@ -138,7 +138,17 @@ aligning the inputs and using the overlay keeps the application on your
 system's package set. Updating your own nixpkgs can still introduce build
 changes; retain your lock file for reproducible builds.
 
-## PT-P300BT Bluetooth (macOS)
+## Bluetooth
+
+| Printer | [macOS](#macos) | Linux | Windows |
+| --- | :---: | :---: | :---: |
+| [PT-P300BT](#pt-p300bt) | ✅ | ❌ | ❌ |
+
+✅ Verified on hardware · ❌ No Bluetooth backend
+
+## macOS
+
+### PT-P300BT
 
 The macOS CLI can use the native RFCOMM backend for an already-paired PT-P300BT.
 Pair the printer in macOS Bluetooth settings and grant Bluetooth access to the
@@ -939,9 +949,7 @@ driver binding, result, and relevant diagnostic output for each case.
 
 Windows additionally requires testing with ordinary user permissions. Hosted
 Windows runners run as administrators and cannot establish this property.
-Retain the existing Linux udev and macOS USB access procedures. PT-P300BT
-Bluetooth validation remains specific to macOS and does not establish Windows
-or Linux Bluetooth support.
+Retain the existing Linux udev and macOS USB access procedures.
 
 A Windows 11 ARM64 user confirmed single-label printing on PT-P710BT with v0.8.6
 in [#20](https://github.com/vowstar/ptouch-rs/issues/20#issuecomment-6075544246).
@@ -987,7 +995,7 @@ version, tape type/width and `ptouch doctor --json` output.
 
 ```
 crates/
-  ptouch-core/    -- USB transport, protocol, device/tape tables
+  ptouch-core/    -- USB and Bluetooth transports, protocol, device/tape tables
   ptouch-render/  -- Bitmap, text rendering, image loading, raster
   ptouch-cli/     -- CLI binary
   ptouch-gui/     -- GUI binary (egui)

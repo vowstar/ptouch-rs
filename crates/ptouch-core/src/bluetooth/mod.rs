@@ -11,7 +11,6 @@ mod macos;
 
 use crate::{
     error::{PtouchError, Result},
-    model::ModelProfile,
     protocol::PrintQuality,
     session::PrinterSession,
     status::PrinterStatus,
@@ -68,21 +67,34 @@ impl BluetoothDevice {
     ///
     /// Must be called on the main thread. Call [`Self::init`] before printing.
     pub fn open(address: &str) -> Result<Self> {
+        let (transport, profile) = NativeTransport::open(address)?;
         Ok(Self {
-            session: PrinterSession::new(NativeTransport::open(address)?, ModelProfile::P300BT),
+            session: PrinterSession::new(transport, profile),
         })
     }
     /// Model name, independent of USB identifiers.
     pub fn model_name(&self) -> &'static str {
-        ModelProfile::P300BT.name
+        self.session.profile.name
     }
     /// Resolution in dots per inch.
     pub fn dpi(&self) -> u16 {
-        ModelProfile::P300BT.dpi
+        self.session.profile.dpi
     }
     /// Raster transfer width, distinct from the printable tape width.
     pub fn raster_width_px(&self) -> u16 {
-        ModelProfile::P300BT.raster_width_px
+        self.session.raster_width_px()
+    }
+    /// Whether the printer can leave the tape in place between labels.
+    pub fn supports_chain(&self) -> bool {
+        self.session.profile.supports_chain()
+    }
+    /// Whether the printer can cut before a label.
+    pub fn supports_precut(&self) -> bool {
+        self.session.profile.supports_precut()
+    }
+    /// Set the time limit for sending one label and waiting for the printer.
+    pub fn set_job_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
+        self.session.set_job_timeout(timeout)
     }
     /// Printable dot count for the current tape, or None for an unverified width.
     pub fn tape_width_px(&self) -> Option<u16> {
@@ -111,13 +123,28 @@ impl BluetoothDevice {
     /// operation. A failed job is never automatically resubmitted.
     /// The PT-P300BT has a manual cutter.
     pub fn print_raster(&mut self, lines: &[Vec<u8>]) -> Result<()> {
+        self.print_raster_with_options(lines, false, false, PrintQuality::Standard)
+    }
+
+    /// Print one label. Supply one full-width raster line per column.
+    ///
+    /// Set `chain_print` to hold the tape for the next label and `precut` to
+    /// request a cut before printing. The PT-P300BT uses standard quality
+    /// and a manual cutter.
+    pub fn print_raster_with_options(
+        &mut self,
+        lines: &[Vec<u8>],
+        chain_print: bool,
+        precut: bool,
+        quality: PrintQuality,
+    ) -> Result<()> {
         if !self.session.is_initialized() {
             return Err(PtouchError::NotInitialized);
         }
         // Refresh readiness and media before constructing a new job.
         self.session.query_status()?;
         self.session
-            .print_raster(lines, false, false, PrintQuality::Standard)
+            .print_raster(lines, chain_print, precut, quality)
     }
     /// Close the RFCOMM channel and its exclusively owned baseband connection.
     ///

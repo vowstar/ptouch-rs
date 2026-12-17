@@ -280,13 +280,7 @@ impl PtouchDevice {
 
     /// Set the maximum time for sending and waiting for one USB label (default: 600 seconds).
     pub fn set_job_timeout(&mut self, timeout: Duration) -> Result<()> {
-        if timeout < Duration::from_millis(1) {
-            return Err(PtouchError::UnsupportedOperation(
-                "Job timeout must be at least one millisecond",
-            ));
-        }
-        self.session.job_timeout = timeout;
-        Ok(())
+        self.session.set_job_timeout(timeout)
     }
 
     /// Get a reference to the USB device info.

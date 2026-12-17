@@ -71,7 +71,7 @@ pub enum PrintOutcome {
 
 pub(crate) struct PrinterSession<T: Transport> {
     pub(crate) transport: T,
-    profile: ModelProfile,
+    pub(crate) profile: ModelProfile,
     status_frames: StatusFrameBuffer,
     status: Option<PrinterStatus>,
     tape_width_px: Option<u16>,
@@ -97,6 +97,16 @@ impl<T: Transport> PrinterSession<T> {
             job_timeout: Duration::from_secs(600),
         }
     }
+    pub(crate) fn set_job_timeout(&mut self, timeout: Duration) -> Result<()> {
+        if timeout < Duration::from_millis(1) {
+            return Err(PtouchError::UnsupportedOperation(
+                "Job timeout must be at least one millisecond",
+            ));
+        }
+        self.job_timeout = timeout;
+        Ok(())
+    }
+
     /// Get the device flags.
     pub fn flags(&self) -> DeviceFlags {
         self.profile.flags
@@ -162,7 +172,7 @@ impl<T: Transport> PrinterSession<T> {
 
         // Send the init command (100 zeros + ESC @)
         match self.profile.dialect {
-            Dialect::Usb => self.send(&protocol::cmd_init())?,
+            Dialect::Raster => self.send(&protocol::cmd_init())?,
             Dialect::P300Bt => self.send(&p300bt::cmd_init())?,
         }
 
@@ -511,10 +521,18 @@ impl<T: Transport> PrinterSession<T> {
 
         if self.profile.dialect == Dialect::P300Bt {
             let status = self.status.as_ref().ok_or(PtouchError::NotInitialized)?;
+            if (chain_print && !self.profile.supports_chain())
+                || (precut && !self.profile.supports_precut())
+            {
+                return Err(PtouchError::UnsupportedOperation(
+                    "PT-P300BT has a manual cutter and prints each label separately",
+                ));
+            }
             let job = p300bt::build_print_job(lines, status, chain_print)?;
+            let started = Instant::now();
             let result = self
                 .send_job(job)
-                .and_then(|_| self.receive_p300bt_completion());
+                .and_then(|_| self.receive_p300bt_completion(started));
             if result.is_err() {
                 self.initialized = false;
             }
@@ -643,7 +661,7 @@ impl<T: Transport> PrinterSession<T> {
                 .filter(|duration| *duration >= PRINT_STATUS_MIN_POLL_TIMEOUT)
                 .ok_or(PtouchError::Timeout)?;
             let transfer_timeout = match self.profile.dialect {
-                Dialect::Usb => PRINT_TRANSFER_TIMEOUT,
+                Dialect::Raster => PRINT_TRANSFER_TIMEOUT,
                 Dialect::P300Bt => TRANSFER_TIMEOUT,
             };
             let command_started = Instant::now();
@@ -773,7 +791,7 @@ impl<T: Transport> PrinterSession<T> {
         Ok(self.status.as_ref().unwrap())
     }
 
-    fn receive_p300bt_completion(&mut self) -> Result<()> {
+    fn receive_p300bt_completion(&mut self, started: Instant) -> Result<()> {
         // A fixed total deadline; phase changes alone never complete the job.
         let transport = &self.transport;
         let cancellation = &self.cancellation;
@@ -783,7 +801,9 @@ impl<T: Transport> PrinterSession<T> {
                 cancellation.check()?;
                 transport.receive(buf, timeout)
             },
-            Duration::from_secs(60),
+            self.job_timeout
+                .saturating_sub(started.elapsed())
+                .min(Duration::from_secs(60)),
             true,
         )?);
         Ok(())
@@ -1231,7 +1251,7 @@ mod tests {
         PrinterSession::new(
             ScriptedTransport::new(),
             ModelProfile {
-                dialect: Dialect::Usb,
+                dialect: Dialect::Raster,
                 name: "Test USB",
                 raster_width_px: 128,
                 dpi: 180,
@@ -1543,6 +1563,98 @@ mod tests {
         packet[10] = 12;
         packet
     }
+
+    #[test]
+    fn p710bt_uses_its_raster_profile_and_waits_for_receive_ready() {
+        let profile = ModelProfile::from(&crate::device::PT_P710BT);
+        assert_eq!((profile.name, profile.dpi), ("PT-P710BT", 180));
+        assert!(profile.supports_chain() && profile.supports_precut());
+        for (chain, precut) in [(true, false), (false, true), (false, false)] {
+            let mut session = PrinterSession::new(ScriptedTransport::new(), profile);
+            let mut reply = status_packet(0, 0);
+            reply[2..5].copy_from_slice(&[0x42, 0x30, 0x76]);
+            reply[10] = 24;
+            session.transport.status_reply.set(Some(reply));
+            session.init().unwrap();
+            assert_eq!(session.tape_width_px(), Some(128));
+            assert_eq!(session.raster_width_px(), 128);
+            assert_eq!(
+                *session.transport.writes.borrow(),
+                [
+                    protocol::cmd_init(),
+                    vec![0x1b, 0x69, 0x53],
+                    vec![0x1b, 0x69, 0x21, 0]
+                ]
+            );
+            session.transport.writes.borrow_mut().clear();
+            let mut completed = reply;
+            completed[18] = 1;
+            let mut ready = reply;
+            ready[18] = 6;
+            session.transport.reads.borrow_mut().extend([
+                completed.to_vec(),
+                ready[..9].to_vec(),
+                ready[9..].to_vec(),
+            ]);
+
+            let mut marked = vec![0; 16];
+            marked[3] = 0x80;
+            session
+                .print_raster(
+                    &[vec![0; 16], marked.clone()],
+                    chain,
+                    precut,
+                    protocol::PrintQuality::Standard,
+                )
+                .unwrap();
+            let mut expected = vec![vec![0x1b, 0x69, 0x52, 1]];
+            if precut {
+                expected.push(vec![0x1b, 0x69, 0x4d, 0x40]);
+            }
+            let mut literal = vec![0x47, 17, 0, 15];
+            literal.extend(marked);
+            expected.extend([
+                vec![0x4d, 2],
+                vec![0x5a],
+                literal,
+                vec![if chain { 0x0c } else { 0x1a }],
+            ]);
+            assert_eq!(*session.transport.writes.borrow(), expected);
+            assert!(session.status().unwrap().is_waiting_to_receive());
+        }
+    }
+
+    #[test]
+    fn p300bt_rejects_automatic_finishing_and_obeys_short_job_timeout() {
+        let mut session = PrinterSession::new(ScriptedTransport::new(), ModelProfile::P300BT);
+        session.init().unwrap();
+        session.transport.writes.borrow_mut().clear();
+        for (chain, precut) in [(true, false), (false, true)] {
+            assert!(matches!(
+                session.print_raster(
+                    &[vec![0; 16]],
+                    chain,
+                    precut,
+                    protocol::PrintQuality::Standard
+                ),
+                Err(PtouchError::UnsupportedOperation(_))
+            ));
+        }
+        assert!(session.transport.writes.borrow().is_empty());
+        assert!(session.set_job_timeout(Duration::ZERO).is_err());
+        session.set_job_timeout(Duration::from_millis(5)).unwrap();
+        assert!(matches!(
+            session.print_raster(
+                &[vec![0; 16]],
+                false,
+                false,
+                protocol::PrintQuality::Standard
+            ),
+            Err(PtouchError::Timeout)
+        ));
+        assert!(!session.is_initialized());
+    }
+
     #[test]
     fn p300bt_profile_keeps_printable_and_raster_widths_separate() {
         let mut session = PrinterSession::new(ScriptedTransport::new(), ModelProfile::P300BT);
