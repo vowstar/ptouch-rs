@@ -190,9 +190,13 @@ connection, which is then closed.
 
 ## Linux
 
-Pair the printer in your desktop's Bluetooth settings (BlueZ). Enable the
-`bluetooth` feature in `ptouch-core`, open the paired printer by address with
-`BluetoothDevice::open` and call `query_status` to read the tape width.
+Pair the printer in your desktop's Bluetooth settings (BlueZ). The CLI uses
+USB by default. Replace the example address with the one from `bluetooth-list`.
+
+```sh
+ptouch bluetooth-list
+ptouch info --bluetooth AA:BB:CC:DD:EE:FF
+```
 
 ### PT-P710BT
 
@@ -701,15 +705,16 @@ but does not have a variable-value form; its preview shows the literal tokens.
 CLI substitution retains fixed allocations and content transforms.
 Content-sized v7 allocations remeasure the replacement text and reflow their sequence.
 
-By default, USB CSV batches print as one continuous strip, including all
-`--copies`, with final feed/cut only after the last row. `--chain` skips that final step. Printers
-with manual cutters, such as PT-1230PC, still need manual cutting after feeding.
-Bluetooth printing keeps its normal per-label behavior.
+USB and Linux Bluetooth printers print CSV rows and their copies as one
+strip by default. Only the final copy of the last row requests a final feed and
+cut. `--chain` keeps the strip open. USB models with manual cutters, such as
+the PT-1230PC, need manual cutting after feeding. The macOS PT-P300BT feeds
+each copy separately for manual cutting.
 
-CSV input is processed incrementally, with at most one label of lookahead for
-USB printing. If a later row cannot be parsed or rendered, the CLI finishes an
-already printed USB strip unless `--chain` was requested, then reports the error.
-Printer communication failures are not retried.
+The CLI looks ahead one row when printing a strip. If a later row fails to
+parse or render, it finishes the last valid row according to `--chain` and
+reports the error. A printer communication error stops the batch. Check the
+last label before submitting it again.
 
 ```sh
 # See which placeholders a layout declares
@@ -753,7 +758,8 @@ cat people.csv | ptouch print --layout badge.ptl --csv - --set dept=Eng
 | | `--precut` | Cut before the label |
 | | `--binarize` | Binarization: auto, threshold, dither |
 | | `--copies` | Number of copies |
-| | `--timeout` | Printer timeout in seconds |
+| | `--bluetooth ADDRESS` | Select a [paired Bluetooth printer](#bluetooth) |
+| | `--job-timeout` | Maximum seconds to send and confirm one label (alias `--timeout`) |
 | | `--debug` | Enable debug output |
 
 ## USB Permissions (Linux)

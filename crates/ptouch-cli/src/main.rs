@@ -16,7 +16,7 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use log::debug;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ptouch_core::BluetoothDevice;
 use ptouch_core::PrinterStatus;
 use ptouch_core::device::{self, DeviceFlags, DeviceInfo};
@@ -67,7 +67,7 @@ enum Commands {
         #[arg(long)]
         probe: bool,
     },
-    /// List devices paired in macOS Bluetooth settings
+    /// List paired PT-P710BT printers on Linux or paired devices on macOS
     BluetoothList,
     /// Show how to open the label editor
     Gui,
@@ -83,7 +83,7 @@ struct PrintArgs {
     #[arg(long, value_name = "INSTANCE_ID", conflicts_with_all = ["bluetooth", "usb"])]
     usbprint: Option<String>,
 
-    /// Use an already-paired PT-P300BT at this Bluetooth address (macOS only)
+    /// Print over Bluetooth to a paired Linux PT-P710BT or macOS PT-P300BT
     #[arg(long, value_name = "ADDRESS")]
     bluetooth: Option<String>,
 
@@ -101,8 +101,8 @@ struct PrintArgs {
     #[arg(long = "set", value_name = "KEY=VALUE")]
     set: Vec<String>,
 
-    /// Print one label per row of a CSV file ('-' for stdin); the header row
-    /// names the placeholders. USB rows form one strip with a final feed/cut.
+    /// Print one label per CSV row ('-' for stdin). Headers name the placeholders.
+    /// USB printers and the Linux PT-P710BT finish after the last copy unless --chain is set.
     /// With --output, include '{n}' for the row number.
     #[arg(long, value_name = "FILE")]
     csv: Option<String>,
@@ -198,7 +198,7 @@ struct PrintArgs {
     #[arg(long, default_value = "1")]
     copies: u32,
 
-    /// Maximum seconds for sending and waiting for one USB label
+    /// Maximum seconds to send one label and wait for the printer
     #[arg(long = "job-timeout", alias = "timeout", default_value = "600", value_parser = clap::value_parser!(u32).range(1..))]
     timeout: u32,
 
@@ -232,7 +232,7 @@ struct InfoArgs {
     #[arg(long, value_name = "INSTANCE_ID", conflicts_with_all = ["bluetooth", "usb"])]
     usbprint: Option<String>,
 
-    /// Use an already-paired PT-P300BT at this Bluetooth address (macOS only)
+    /// Read status from a paired PT-P710BT on Linux or PT-P300BT on macOS
     #[arg(long, value_name = "ADDRESS")]
     bluetooth: Option<String>,
 
@@ -276,7 +276,7 @@ fn validate_selected_media(
 /// The printer selected by the CLI. USB remains the default target.
 enum CliDevice {
     Usb(PtouchDevice),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Bluetooth(BluetoothDevice),
 }
 
@@ -300,15 +300,15 @@ impl CliDevice {
             }
         }
         if let Some(address) = bluetooth {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 return BluetoothDevice::open(address).map(Self::Bluetooth);
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 let _ = address;
                 return Err(PtouchError::UnsupportedOperation(
-                    "--bluetooth is available on macOS only",
+                    "--bluetooth requires Linux or macOS",
                 ));
             }
         }
@@ -316,18 +316,34 @@ impl CliDevice {
             .map(Self::Usb)
     }
 
-    fn prepare_print(&mut self, manual_width: Option<u8>) -> Result<(), PtouchError> {
+    fn prepare_print(
+        &mut self,
+        manual_width: Option<u8>,
+        args: &PrintArgs,
+    ) -> Result<(), PtouchError> {
+        let timeout = std::time::Duration::from_secs(u64::from(args.timeout));
         match self {
-            Self::Usb(device) => device.prepare_print(manual_width),
-            #[cfg(target_os = "macos")]
-            Self::Bluetooth(device) => device.init(),
+            Self::Usb(device) => {
+                device.set_job_timeout(timeout)?;
+                device.prepare_print(manual_width)
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Bluetooth(device) => {
+                validate_bluetooth_print_options(
+                    args,
+                    device.supports_chain(),
+                    device.supports_precut(),
+                )?;
+                device.set_job_timeout(timeout)?;
+                device.init()
+            }
         }
     }
 
     fn probe_status(&mut self) -> Result<Option<PrinterStatus>, PtouchError> {
         match self {
             Self::Usb(device) => device.probe_status().map(|status| status.cloned()),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.query_status().map(|status| Some(status.clone())),
         }
     }
@@ -335,7 +351,7 @@ impl CliDevice {
     fn status(&self) -> Option<&PrinterStatus> {
         match self {
             Self::Usb(device) => device.status(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.status(),
         }
     }
@@ -343,7 +359,7 @@ impl CliDevice {
     fn model_name(&self) -> &'static str {
         match self {
             Self::Usb(device) => device.device_info().name,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.model_name(),
         }
     }
@@ -351,7 +367,7 @@ impl CliDevice {
     fn tape_width_px(&self) -> Option<u16> {
         match self {
             Self::Usb(device) => device.tape_width_px(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.tape_width_px(),
         }
     }
@@ -359,7 +375,7 @@ impl CliDevice {
     fn raster_width_px(&self) -> u16 {
         match self {
             Self::Usb(device) => device.max_px(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.raster_width_px(),
         }
     }
@@ -367,7 +383,7 @@ impl CliDevice {
     fn close(self) -> Result<(), PtouchError> {
         match self {
             Self::Usb(device) => device.close(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.close(),
         }
     }
@@ -376,7 +392,7 @@ impl CliDevice {
 /// Operations used by label output, separate from discovery and connection setup.
 trait PrintDevice {
     fn dpi(&self) -> u16;
-    fn is_bluetooth(&self) -> bool;
+    fn supports_chain(&self) -> bool;
     fn print_raster(
         &mut self,
         lines: &[Vec<u8>],
@@ -390,16 +406,16 @@ impl PrintDevice for CliDevice {
     fn dpi(&self) -> u16 {
         match self {
             Self::Usb(device) => device.device_info().dpi,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.dpi(),
         }
     }
 
-    fn is_bluetooth(&self) -> bool {
+    fn supports_chain(&self) -> bool {
         match self {
-            Self::Usb(_) => false,
-            #[cfg(target_os = "macos")]
-            Self::Bluetooth(_) => true,
+            Self::Usb(_) => true,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Bluetooth(device) => device.supports_chain(),
         }
     }
 
@@ -412,8 +428,10 @@ impl PrintDevice for CliDevice {
     ) -> Result<(), PtouchError> {
         match self {
             Self::Usb(device) => device.print_raster(lines, chain_print, precut, quality),
-            #[cfg(target_os = "macos")]
-            Self::Bluetooth(device) => device.print_raster(lines),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Bluetooth(device) => {
+                device.print_raster_with_options(lines, chain_print, precut, quality)
+            }
         }
     }
 }
@@ -712,7 +730,7 @@ fn execute_list() {
 
 /// List paired devices and the stable addresses accepted by `--bluetooth`.
 fn execute_bluetooth_list() -> Result<(), PtouchError> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let devices = BluetoothDevice::paired_devices()?;
         if devices.is_empty() {
@@ -725,10 +743,10 @@ fn execute_bluetooth_list() -> Result<(), PtouchError> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Err(PtouchError::UnsupportedOperation(
-            "bluetooth-list is available on macOS only",
+            "bluetooth-list requires Linux or macOS",
         ))
     }
 }
@@ -822,7 +840,7 @@ fn execute_info(args: &InfoArgs) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         println!("  Tape width:     unknown");
     }
-    if dev.is_bluetooth() {
+    if args.bluetooth.is_some() {
         println!("  Raster width:   {} px", max_px);
     } else {
         println!("  Max printable:  {} px", max_px);
@@ -832,7 +850,7 @@ fn execute_info(args: &InfoArgs) -> Result<(), Box<dyn std::error::Error>> {
     // Look up tape info by the reported media width. The pixel value from
     // the transport is clamped to the head width, so it cannot be used as
     // a reverse lookup key.
-    if !dev.is_bluetooth()
+    if args.bluetooth.is_none()
         && let Some(t) = tape::find_tape(status.media_width, dpi)
     {
         println!("  Tape size:      {} mm", t.width_mm);
@@ -870,7 +888,11 @@ fn execute_print(args: &PrintArgs, ignored: &[String]) -> Result<(), Box<dyn std
         process::exit(1);
     }
 
-    validate_bluetooth_print_options(args)?;
+    // macOS supports one Bluetooth profile and can reject its options before connecting.
+    #[cfg(target_os = "macos")]
+    if args.bluetooth.is_some() {
+        validate_bluetooth_print_options(args, false, false)?;
+    }
 
     if let Some(layout_path) = args.layout.as_deref() {
         if !ignored.is_empty() {
@@ -909,11 +931,7 @@ fn execute_print(args: &PrintArgs, ignored: &[String]) -> Result<(), Box<dyn std
                 args.usb,
                 args.usbprint.as_deref(),
             )?;
-            #[allow(irrefutable_let_patterns)]
-            if let CliDevice::Usb(usb) = &mut dev {
-                usb.set_job_timeout(std::time::Duration::from_secs(u64::from(args.timeout)))?;
-            }
-            dev.prepare_print(args.media_width)?;
+            dev.prepare_print(args.media_width, args)?;
             validate_selected_media(args.media_width, dev.status())?;
             if dev.status().is_none() {
                 eprintln!("Using manually selected TZe tape width");
@@ -980,31 +998,30 @@ fn prepare_output(
     )?)
 }
 
-/// Reject combinations that the physically verified PT-P300BT path does not
-/// implement. Do this before opening the printer or rendering the label.
-fn validate_bluetooth_print_options(args: &PrintArgs) -> Result<(), PtouchError> {
-    if args.bluetooth.is_none() {
-        return Ok(());
-    }
-    if args.chain {
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+fn validate_bluetooth_print_options(
+    args: &PrintArgs,
+    supports_chain: bool,
+    supports_precut: bool,
+) -> Result<(), PtouchError> {
+    if args.chain && !supports_chain {
         return Err(PtouchError::UnsupportedOperation(
-            "--chain is not supported by PT-P300BT",
+            "This printer cannot chain labels (--chain)",
         ));
     }
-    if args.precut {
+    if args.precut && !supports_precut {
         return Err(PtouchError::UnsupportedOperation(
-            "--precut is not supported by PT-P300BT, which has a manual cutter",
+            "This printer has a manual cutter (--precut)",
         ));
     }
     if args.quality != QualityArg::Standard {
         return Err(PtouchError::UnsupportedOperation(
-            "PT-P300BT supports standard print quality only",
+            "Bluetooth printing supports standard quality only",
         ));
     }
     Ok(())
 }
 
-/// Import a `.lbx` file and write a native `.ptl` layout.
 fn execute_import(args: &ImportArgs) -> Result<(), Box<dyn std::error::Error>> {
     let input_path = Path::new(&args.input);
     let options = ptouch_render::lbx::LbxImportOptions {
@@ -1139,8 +1156,7 @@ fn print_layout_batch(
     Ok(())
 }
 
-/// Keep at most one rendered label ahead of the current one. Only USB
-/// printing needs lookahead; exports and Bluetooth can emit each row immediately.
+/// Look ahead one CSV row to choose where a chained strip ends.
 fn emit_batch(
     labels: impl Iterator<Item = Result<LabelBitmap, Box<dyn std::error::Error>>>,
     args: &PrintArgs,
@@ -1149,13 +1165,13 @@ fn emit_batch(
 ) -> Result<usize, Box<dyn std::error::Error>> {
     let mut labels = labels.peekable();
     let chain_rows =
-        args.output.is_none() && device.as_ref().is_some_and(|dev| !dev.is_bluetooth());
+        args.output.is_none() && device.as_ref().is_some_and(|dev| dev.supports_chain());
     let mut count = 0;
 
     while let Some(label) = labels.next() {
         let bitmap = label?;
         // Finish the last valid row before reporting a later local error.
-        // Explicit --chain, exports and Bluetooth need no lookahead.
+        // An explicit --chain keeps the strip open even on the last row.
         let is_last_row = !chain_rows || args.chain || !matches!(labels.peek(), Some(Ok(_)));
         count += 1;
         if let Some(output) = &args.output {
@@ -1231,11 +1247,7 @@ fn resolve_layout_target(
             args.usb,
             args.usbprint.as_deref(),
         )?;
-        #[allow(irrefutable_let_patterns)]
-        if let CliDevice::Usb(usb) = &mut dev {
-            usb.set_job_timeout(std::time::Duration::from_secs(u64::from(args.timeout)))?;
-        }
-        dev.prepare_print(args.media_width.or(Some(doc.tape_width_mm)))?;
+        dev.prepare_print(args.media_width.or(Some(doc.tape_width_mm)), args)?;
         validate_selected_media(args.media_width, dev.status())?;
         if dev.status().is_none() {
             eprintln!("Using manually selected TZe tape width");
@@ -1404,7 +1416,7 @@ fn print_to_device(
         // Chain intermediate copies (no cut between copies), and intermediate
         // CSV rows (no cut between labels in a batch).
         // Very last copy of the very last row: chain only if user requested --chain.
-        let chain_print = !dev.is_bluetooth() && (args.chain || !is_last);
+        let chain_print = dev.supports_chain() && (args.chain || !is_last);
 
         debug!(
             "Printing copy {}/{} ({} raster lines, chain={})",
@@ -1739,7 +1751,7 @@ mod tests {
 
     #[test]
     fn cropped_usb_and_bluetooth_jobs_use_the_selected_raster_columns() {
-        for bluetooth in [false, true] {
+        for model in [TestModel::Usb, TestModel::P300Bt, TestModel::P710Bt] {
             let args = batch_args(&["--range", "10", "20"]);
             let labels = [LabelBitmap::new(300, 76), LabelBitmap::new(20, 76)]
                 .into_iter()
@@ -1749,7 +1761,7 @@ mod tests {
                         .map_err(|error| format!("CSV row {}: {error}", index + 1).into())
                 });
             let mut printer = RecordingPrinter {
-                bluetooth,
+                model,
                 ..Default::default()
             };
             let error = emit_batch(labels, &args, 128, Some(&mut printer))
@@ -2350,17 +2362,53 @@ mod tests {
         };
         assert_eq!(print.bluetooth.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
         assert_eq!(print.text, ["Hello"]);
-        assert!(validate_bluetooth_print_options(&print).is_ok());
+        assert!(validate_bluetooth_print_options(&print, false, false).is_ok());
     }
 
     #[test]
     fn bluetooth_list_command_is_accepted() {
+        Cli::command().debug_assert();
         let cli = Cli::try_parse_from(["ptouch", "bluetooth-list"]).unwrap();
         assert!(matches!(cli.command, Commands::BluetoothList));
     }
 
     #[test]
-    fn bluetooth_rejects_unimplemented_print_options_before_connecting() {
+    fn p710bt_accepts_finishing_options_and_bounds_jobs() {
+        let args = batch_args(&[
+            "--bluetooth",
+            "AA:BB:CC:DD:EE:FF",
+            "--chain",
+            "--precut",
+            "--job-timeout",
+            "12",
+        ]);
+        assert_eq!(args.timeout, 12);
+        assert!(validate_bluetooth_print_options(&args, true, true).is_ok());
+        let draft = batch_args(&["--quality", "draft"]);
+        assert!(validate_bluetooth_print_options(&draft, true, true).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explicit_bluetooth_open_errors_reach_info_and_print() {
+        let Commands::Info(info) = Cli::try_parse_from(["ptouch", "info", "--bluetooth", "bad"])
+            .unwrap()
+            .command
+        else {
+            unreachable!()
+        };
+        let print = batch_args(&["--bluetooth", "bad", "Label"]);
+        for result in [execute_info(&info), execute_print(&print, &[])] {
+            let error = result.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<PtouchError>(),
+                Some(PtouchError::Bluetooth(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn manual_bluetooth_printers_reject_unsupported_options() {
         for option in ["--chain", "--precut", "--quality=high"] {
             let cli = Cli::try_parse_from([
                 "ptouch",
@@ -2376,7 +2424,7 @@ mod tests {
             };
             assert!(
                 matches!(
-                    validate_bluetooth_print_options(&print),
+                    validate_bluetooth_print_options(&print, false, false),
                     Err(PtouchError::UnsupportedOperation(_))
                 ),
                 "option was unexpectedly accepted: {option}"
@@ -2473,10 +2521,18 @@ mod tests {
     fn test_output_n_token_replacement() {
         assert_eq!("label-{n}.png".replace("{n}", "3"), "label-3.png");
     }
+    #[derive(Clone, Copy, Default)]
+    enum TestModel {
+        #[default]
+        Usb,
+        P300Bt,
+        P710Bt,
+    }
+
     #[derive(Default)]
     struct RecordingPrinter {
         commands: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
-        bluetooth: bool,
+        model: TestModel,
         print_calls: usize,
         fail_print_at: Option<usize>,
         raster_lengths: Vec<usize>,
@@ -2487,8 +2543,8 @@ mod tests {
             180
         }
 
-        fn is_bluetooth(&self) -> bool {
-            self.bluetooth
+        fn supports_chain(&self) -> bool {
+            !matches!(self.model, TestModel::P300Bt)
         }
 
         fn print_raster(
@@ -2509,7 +2565,15 @@ mod tests {
                 precut,
                 quality,
             };
-            let job = ptouch_core::protocol::build_print_job(lines, DeviceFlags::NONE, &opts);
+            let flags = match self.model {
+                TestModel::P710Bt => {
+                    device::find_device(device::BROTHER_VENDOR_ID, 0x20af)
+                        .unwrap()
+                        .flags
+                }
+                _ => DeviceFlags::NONE,
+            };
+            let job = ptouch_core::protocol::build_print_job(lines, flags, &opts);
             self.commands.borrow_mut().push(job.last().unwrap()[0]);
             Ok(())
         }
@@ -2555,18 +2619,26 @@ mod tests {
 
     #[test]
     fn csv_batch_finalizes_only_the_last_copy_of_the_last_row() {
-        for (rows, copies, chain, bluetooth, expected) in [
-            (0, "1", false, false, vec![]),
-            (1, "1", false, false, vec![0x1a]),
-            (2, "1", false, false, vec![0x0c, 0x1a]),
-            (2, "2", false, false, vec![0x0c, 0x0c, 0x0c, 0x1a]),
-            (2, "2", true, false, vec![0x0c; 4]),
-            (2, "2", false, true, vec![0x1a; 4]),
+        for (rows, copies, chain, model, expected) in [
+            (0, "1", false, TestModel::Usb, vec![]),
+            (1, "1", false, TestModel::Usb, vec![0x1a]),
+            (2, "1", false, TestModel::Usb, vec![0x0c, 0x1a]),
+            (2, "2", false, TestModel::Usb, vec![0x0c, 0x0c, 0x0c, 0x1a]),
+            (2, "2", true, TestModel::Usb, vec![0x0c; 4]),
+            (2, "2", false, TestModel::P300Bt, vec![0x1a; 4]),
+            (
+                2,
+                "2",
+                false,
+                TestModel::P710Bt,
+                vec![0x0c, 0x0c, 0x0c, 0x1a],
+            ),
+            (2, "2", true, TestModel::P710Bt, vec![0x0c; 4]),
         ] {
             let mut args = batch_args(&["--copies", copies]);
             args.chain = chain;
             let mut printer = RecordingPrinter {
-                bluetooth,
+                model,
                 ..Default::default()
             };
             assert_eq!(
@@ -2600,11 +2672,15 @@ mod tests {
 
     #[test]
     fn batch_errors_respect_explicit_chain_and_bluetooth() {
-        for (chain, bluetooth, expected) in [(true, false, vec![0x0c]), (false, true, vec![0x1a])] {
+        for (chain, model, expected) in [
+            (true, TestModel::Usb, vec![0x0c]),
+            (false, TestModel::P300Bt, vec![0x1a]),
+            (false, TestModel::P710Bt, vec![0x1a]),
+        ] {
             let mut args = batch_args(&[]);
             args.chain = chain;
             let mut printer = RecordingPrinter {
-                bluetooth,
+                model,
                 ..Default::default()
             };
             assert!(
