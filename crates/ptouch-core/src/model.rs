@@ -62,16 +62,21 @@ impl ModelProfile {
 
     #[cfg(any(test, all(feature = "bluetooth", target_os = "linux")))]
     pub(crate) fn p710bt_bluetooth() -> Self {
+        let profile = Self::from(&crate::device::PT_P710BT);
         Self {
             status_model: Some(0x76),
-            ..Self::from(&crate::device::PT_P710BT)
+            flags: profile.flags
+                | DeviceFlags::P700_INIT
+                | DeviceFlags::USE_INFO_CMD
+                | DeviceFlags::P710BT_RASTER,
+            ..profile
         }
     }
 
     pub(crate) fn tape_width_px(self, width_mm: u8) -> Option<u16> {
         match self.dialect {
-            Dialect::Raster if self.flags.contains(DeviceFlags::E550W_RASTER) => {
-                tape::e550w_tape_pixels(width_mm)
+            Dialect::Raster if self.flags.uses_tze_page_settings() => {
+                tape::tze_raster_pixels(width_mm)
             }
             Dialect::Raster => {
                 tape::tape_pixels(width_mm, self.dpi).map(|px| px.min(self.raster_width_px))

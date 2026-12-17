@@ -491,12 +491,13 @@ impl<T: Transport> PrinterSession<T> {
             return Err(PtouchError::NotInitialized);
         }
 
-        if self.profile.flags.contains(DeviceFlags::E550W_RASTER)
+        if self.profile.flags.uses_tze_page_settings()
             && (lines.len() > 7086 || lines.iter().any(|line| line.len() != 16))
         {
-            return Err(PtouchError::SendFailed(
-                "PT-E550W requires 16-byte lines and at most 7086 raster lines per label".into(),
-            ));
+            return Err(PtouchError::SendFailed(format!(
+                "{} requires 16-byte lines and at most 7086 raster lines per label",
+                self.profile.name
+            )));
         }
 
         if let Some(status) = &self.status {
@@ -585,12 +586,7 @@ impl<T: Transport> PrinterSession<T> {
     }
 
     fn build_job(&self, lines: &[Vec<u8>], opts: &protocol::JobOptions) -> Vec<Vec<u8>> {
-        let mut job = protocol::build_print_job(lines, self.profile.flags, opts);
-        if self.profile.flags.contains(DeviceFlags::E550W_RASTER) {
-            // E550W print information follows the raster-mode command.
-            job[1][11] = u8::from(self.next_page);
-        }
-        job
+        protocol::build_print_page(lines, self.profile.flags, opts, self.next_page)
     }
 
     /// Feed tape forward and cut.
@@ -1579,23 +1575,26 @@ mod tests {
         let profile = ModelProfile::p710bt_bluetooth();
         assert_eq!((profile.name, profile.dpi), ("PT-P710BT", 180));
         assert!(profile.supports_chain() && profile.supports_precut());
-        for (chain, precut) in [(true, false), (false, true), (false, false)] {
-            let mut session = PrinterSession::new(ScriptedTransport::new(), profile);
-            let mut reply = status_packet(0, 0);
-            reply[2..5].copy_from_slice(&[0x42, 0x30, 0x76]);
-            reply[10] = 24;
-            session.transport.status_reply.set(Some(reply));
-            session.init().unwrap();
-            assert_eq!(session.tape_width_px(), Some(128));
-            assert_eq!(session.raster_width_px(), 128);
-            assert_eq!(
-                *session.transport.writes.borrow(),
-                [
-                    protocol::cmd_init(),
-                    vec![0x1b, 0x69, 0x53],
-                    vec![0x1b, 0x69, 0x21, 0]
-                ]
-            );
+        assert_eq!(profile.tape_width_px(12), Some(70));
+        assert_eq!(profile.tape_width_px(18), Some(112));
+        let mut session = PrinterSession::new(ScriptedTransport::new(), profile);
+        let mut reply = status_packet(0, 0);
+        reply[2..5].copy_from_slice(&[0x42, 0x30, 0x76]);
+        reply[10] = 24;
+        session.transport.status_reply.set(Some(reply));
+        session.init().unwrap();
+        assert_eq!(session.tape_width_px(), Some(128));
+        assert_eq!(session.raster_width_px(), 128);
+        assert_eq!(
+            *session.transport.writes.borrow(),
+            [
+                protocol::cmd_init(),
+                vec![0x1b, 0x69, 0x53],
+                vec![0x1b, 0x69, 0x21, 0]
+            ]
+        );
+        // The page after a chained label carries the continuation flag.
+        for (chain, precut, page) in [(true, false, 0), (false, true, 1), (false, false, 0)] {
             session.transport.writes.borrow_mut().clear();
             let mut completed = reply;
             completed[18] = 1;
@@ -1617,18 +1616,19 @@ mod tests {
                     protocol::PrintQuality::Standard,
                 )
                 .unwrap();
-            let mut expected = vec![vec![0x1b, 0x69, 0x52, 1]];
-            if precut {
-                expected.push(vec![0x1b, 0x69, 0x4d, 0x40]);
-            }
+            let mut expected = vec![
+                vec![0x1b, 0x69, 0x61, 1],
+                vec![0x1b, 0x69, 0x21, 0],
+                vec![0x1b, 0x69, 0x7a, 0x84, 0, 24, 0, 31, 0, 0, 0, page, 0],
+                vec![0x1b, 0x69, 0x4d, if precut { 0x40 } else { 0 }],
+                vec![0x1b, 0x69, 0x4b, if chain { 0 } else { 8 }],
+                vec![0x1b, 0x69, 0x64, 14, 0],
+            ];
             let mut literal = vec![0x47, 17, 0, 15];
             literal.extend(marked);
-            expected.extend([
-                vec![0x4d, 2],
-                vec![0x5a],
-                literal,
-                vec![if chain { 0x0c } else { 0x1a }],
-            ]);
+            expected.extend([vec![0x4d, 2], vec![0x5a], literal]);
+            expected.extend(vec![vec![0x5a]; 29]);
+            expected.push(vec![if chain { 0x0c } else { 0x1a }]);
             assert_eq!(*session.transport.writes.borrow(), expected);
             assert!(session.status().unwrap().is_waiting_to_receive());
         }

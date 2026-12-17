@@ -24,8 +24,8 @@ pub struct TapeInfo {
     pub margin_mm: f64,
 }
 
-/// PT-E550W TZe print areas. Transfer lines still contain all 128 head dots.
-static E550W_TAPES: &[TapeInfo] = &[
+/// TZe print areas in the PT-E550W/PT-P750W/PT-P710BT raster reference.
+static TZE_RASTER_TAPES: &[TapeInfo] = &[
     TapeInfo {
         width_mm: 4,
         pixels: 24,
@@ -60,8 +60,8 @@ static E550W_TAPES: &[TapeInfo] = &[
 
 /// TZe widths supported by a specific USB printer.
 pub fn supported_tapes_for_device(info: &crate::DeviceInfo) -> &'static [TapeInfo] {
-    if info.flags.contains(crate::DeviceFlags::E550W_RASTER) {
-        E550W_TAPES
+    if info.flags.uses_tze_page_settings() {
+        TZE_RASTER_TAPES
     } else {
         supported_tapes(info.dpi)
     }
@@ -78,8 +78,8 @@ pub fn find_tape_for_device(width_mm: u8, info: &crate::DeviceInfo) -> Option<Ta
         })
 }
 
-pub(crate) fn e550w_tape_pixels(width_mm: u8) -> Option<u16> {
-    E550W_TAPES
+pub(crate) fn tze_raster_pixels(width_mm: u8) -> Option<u16> {
+    TZE_RASTER_TAPES
         .iter()
         .find(|tape| tape.width_mm == width_mm)
         .map(|tape| tape.pixels)

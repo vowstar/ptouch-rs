@@ -46,6 +46,14 @@ bitflags! {
         const E550W_RASTER = 1 << 10;
         /// Native Windows USBPRINT printing has been verified on hardware.
         const USBPRINT_VERIFIED = 1 << 11;
+        /// PT-P710BT raster page settings from Brother's command reference.
+        const P710BT_RASTER = 1 << 12;
+    }
+}
+
+impl DeviceFlags {
+    pub(crate) fn uses_tze_page_settings(self) -> bool {
+        self.intersects(Self::E550W_RASTER | Self::P710BT_RASTER)
     }
 }
 

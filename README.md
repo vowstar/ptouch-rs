@@ -143,7 +143,7 @@ changes; retain your lock file for reproducible builds.
 | Printer | [macOS](#macos) | [Linux](#linux) | Windows |
 | --- | :---: | :---: | :---: |
 | [PT-P300BT](#pt-p300bt) | ✅ | ❓ | ❌ |
-| [PT-P710BT](#pt-p710bt) | ❓ | ✅ Status only | ❌ |
+| [PT-P710BT](#pt-p710bt) | ❓ | ✅ | ❌ |
 
 ✅ Verified on hardware · ❓ Model support and testing needed · ❌ No Bluetooth backend
 
@@ -196,7 +196,11 @@ USB by default. Replace the example address with the one from `bluetooth-list`.
 ```sh
 ptouch bluetooth-list
 ptouch info --bluetooth AA:BB:CC:DD:EE:FF
+ptouch print --bluetooth AA:BB:CC:DD:EE:FF "Hello"
 ```
+
+The PT-P710BT cuts automatically after printing. Use `--chain` to skip the
+final cut or `--precut` to cut before printing.
 
 ### PT-P710BT
 
@@ -234,7 +238,7 @@ host's GPU driver.
 
 | Platform | Rust target | Native CI runner | Hardware validation |
 | --- | --- | --- | --- |
-| Linux x64 | `x86_64-unknown-linux-gnu` | `ubuntu-latest` | PT-P710BT Bluetooth discovery and status confirmed |
+| Linux x64 | `x86_64-unknown-linux-gnu` | `ubuntu-latest` | PT-P710BT Bluetooth discovery, status, single-label printing and final cut confirmed |
 | Linux ARM64 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | PT-P710BT acceptance pending |
 | Windows x64 | `x86_64-pc-windows-msvc` | `windows-latest` | Separate from CI |
 | Windows ARM64 | `aarch64-pc-windows-msvc` | `windows-11-arm` | PT-P710BT single-label printing confirmed |
