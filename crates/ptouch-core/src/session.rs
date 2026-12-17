@@ -361,8 +361,8 @@ impl<T: Transport> PrinterSession<T> {
     /// between attempts.
     /// Updates internal status and tape width fields.
     pub fn get_status(&mut self) -> Result<&PrinterStatus> {
-        if self.profile.dialect == Dialect::P300Bt {
-            return self.get_p300bt_status();
+        if self.profile.status_model.is_some() {
+            return self.get_bluetooth_status();
         }
         if self.profile.flags.contains(DeviceFlags::E550W_RASTER) {
             return self.probe_e550w_status()?.ok_or_else(|| {
@@ -717,6 +717,10 @@ impl<T: Transport> PrinterSession<T> {
                 Ok(())
             }
             Err(PtouchError::Timeout) => Err(PtouchError::CompletionUnknown),
+            Err(PtouchError::Bluetooth(error)) => {
+                warn!("Bluetooth disconnected while waiting for print confirmation: {error}");
+                Err(PtouchError::CompletionUnknown)
+            }
             Err(error) => Err(error),
         }
     }
@@ -773,11 +777,12 @@ impl<T: Transport> PrinterSession<T> {
         }
     }
 
-    fn get_p300bt_status(&mut self) -> Result<&PrinterStatus> {
+    fn get_bluetooth_status(&mut self) -> Result<&PrinterStatus> {
         self.send(&protocol::cmd_status_request())?;
         let transport = &self.transport;
         let cancellation = &self.cancellation;
-        let status = read_p300bt_status(
+        let status = read_bluetooth_status(
+            self.profile,
             &mut self.status_frames,
             |buf, timeout| {
                 cancellation.check()?;
@@ -795,7 +800,8 @@ impl<T: Transport> PrinterSession<T> {
         // A fixed total deadline; phase changes alone never complete the job.
         let transport = &self.transport;
         let cancellation = &self.cancellation;
-        self.status = Some(read_p300bt_status(
+        self.status = Some(read_bluetooth_status(
+            self.profile,
             &mut self.status_frames,
             |buf, timeout| {
                 cancellation.check()?;
@@ -816,7 +822,8 @@ impl<T: Transport> PrinterSession<T> {
     }
 }
 
-fn read_p300bt_status<F>(
+fn read_bluetooth_status<F>(
+    profile: ModelProfile,
     frames: &mut StatusFrameBuffer,
     mut receive: F,
     timeout: Duration,
@@ -828,14 +835,16 @@ where
     let start = Instant::now();
     loop {
         while let Some(packet) = frames.pop() {
-            let status = parse_status_packet(&packet, "Invalid PT-P300BT status header")?;
+            let status = parse_status_packet(&packet, "Invalid Bluetooth status header")?;
             if status.brother_code != 0x42
                 || status.series_code != 0x30
-                || status.model_code != 0x72
+                || Some(status.model_code) != profile.status_model
             {
-                return Err(PtouchError::StatusError(
-                    "Unexpected PT-P300BT status identity".into(),
-                ));
+                return Err(PtouchError::StatusError(format!(
+                    "Unexpected status identity for {} (header {:02x?})",
+                    profile.name,
+                    &packet[..5]
+                )));
             }
             // Error and power-off checks are shared with the USB readiness loop,
             // but P300BT completion does not require a later receiving phase.
@@ -1252,6 +1261,7 @@ mod tests {
             ScriptedTransport::new(),
             ModelProfile {
                 dialect: Dialect::Raster,
+                status_model: None,
                 name: "Test USB",
                 raster_width_px: 128,
                 dpi: 180,
@@ -1566,7 +1576,7 @@ mod tests {
 
     #[test]
     fn p710bt_uses_its_raster_profile_and_waits_for_receive_ready() {
-        let profile = ModelProfile::from(&crate::device::PT_P710BT);
+        let profile = ModelProfile::p710bt_bluetooth();
         assert_eq!((profile.name, profile.dpi), ("PT-P710BT", 180));
         assert!(profile.supports_chain() && profile.supports_precut());
         for (chain, precut) in [(true, false), (false, true), (false, false)] {
@@ -1710,7 +1720,8 @@ mod tests {
             printing[..7].to_vec(),
             [printing[7..].as_ref(), done.as_ref()].concat(),
         ]);
-        let result = read_p300bt_status(
+        let result = read_bluetooth_status(
+            ModelProfile::P300BT,
             &mut StatusFrameBuffer::new(),
             |buf, _| {
                 let bytes = transfers.pop_front().ok_or(PtouchError::Timeout)?;
@@ -1729,7 +1740,8 @@ mod tests {
     fn p300bt_errors_override_completion_and_disconnects_propagate() {
         let mut done = p300bt_packet(1, 1);
         done[8] = 8;
-        let result = read_p300bt_status(
+        let result = read_bluetooth_status(
+            ModelProfile::P300BT,
             &mut StatusFrameBuffer::new(),
             |buf, _| {
                 buf[..32].copy_from_slice(&done);
@@ -1741,7 +1753,8 @@ mod tests {
         assert!(matches!(result, Err(PtouchError::StatusError(_))));
         let off = p300bt_packet(4, 0);
         assert!(
-            read_p300bt_status(
+            read_bluetooth_status(
+                ModelProfile::P300BT,
                 &mut StatusFrameBuffer::new(),
                 |buf, _| {
                     buf[..32].copy_from_slice(&off);
@@ -1753,7 +1766,8 @@ mod tests {
             .is_err()
         );
         assert!(matches!(
-            read_p300bt_status(
+            read_bluetooth_status(
+                ModelProfile::P300BT,
                 &mut StatusFrameBuffer::new(),
                 |_, _| Err(PtouchError::Bluetooth("Disconnected".into())),
                 Duration::from_secs(1),
@@ -1765,7 +1779,8 @@ mod tests {
     #[test]
     fn p300bt_query_skips_stale_notifications_and_checks_identity() {
         let mut transfers = VecDeque::from([p300bt_packet(1, 1), p300bt_packet(0, 0)]);
-        let status = read_p300bt_status(
+        let status = read_bluetooth_status(
+            ModelProfile::P300BT,
             &mut StatusFrameBuffer::new(),
             |buf, _| {
                 let bytes = transfers.pop_front().ok_or(PtouchError::Timeout)?;
@@ -1780,7 +1795,8 @@ mod tests {
         let mut wrong = p300bt_packet(0, 0);
         wrong[4] = 0;
         assert!(
-            read_p300bt_status(
+            read_bluetooth_status(
+                ModelProfile::P300BT,
                 &mut StatusFrameBuffer::new(),
                 |buf, _| {
                     buf[..32].copy_from_slice(&wrong);
@@ -1795,7 +1811,8 @@ mod tests {
     #[test]
     fn p300bt_phase_changes_do_not_extend_the_completion_deadline() {
         let packet = p300bt_packet(6, 1);
-        let result = read_p300bt_status(
+        let result = read_bluetooth_status(
+            ModelProfile::P300BT,
             &mut StatusFrameBuffer::new(),
             |buf, _| {
                 buf[..32].copy_from_slice(&packet);
@@ -1806,7 +1823,8 @@ mod tests {
         );
         assert!(matches!(result, Err(PtouchError::Timeout)));
         assert!(matches!(
-            read_p300bt_status(
+            read_bluetooth_status(
+                ModelProfile::P300BT,
                 &mut StatusFrameBuffer::new(),
                 |_, _| Ok(0),
                 Duration::ZERO,
@@ -2200,7 +2218,7 @@ mod tests {
         let mut frames = StatusFrameBuffer::new();
 
         frames.push(&first[..9]);
-        frames.push(&[first[9..].as_ref(), second[..7].as_ref()].concat());
+        frames.push(&[&first[9..], &second[..7]].concat());
 
         assert_eq!(frames.pop(), Some(first));
         assert_eq!(frames.len(), 7);
@@ -2334,12 +2352,23 @@ mod tests {
             };
             let mut frames = StatusFrameBuffer::new();
 
-            let result =
-                read_p300bt_status(&mut frames, &mut receive, Duration::from_secs(1), false)
-                    .and_then(|_| {
-                        read_p300bt_status(&mut frames, &mut receive, Duration::from_secs(1), true)
-                    })
-                    .map(|_| ());
+            let result = read_bluetooth_status(
+                ModelProfile::P300BT,
+                &mut frames,
+                &mut receive,
+                Duration::from_secs(1),
+                false,
+            )
+            .and_then(|_| {
+                read_bluetooth_status(
+                    ModelProfile::P300BT,
+                    &mut frames,
+                    &mut receive,
+                    Duration::from_secs(1),
+                    true,
+                )
+            })
+            .map(|_| ());
 
             assert!(
                 matches!(result, Err(PtouchError::StatusError(ref message)) if message == "Weak battery"),
