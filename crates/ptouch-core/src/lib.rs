@@ -3,17 +3,17 @@
 
 //! Brother P-Touch printer protocol library.
 //!
-//! This crate provides low-level communication with Brother P-Touch label
-//! printers over USB and optionally native macOS Bluetooth. It handles device
-//! discovery, protocol command construction, status parsing, and raster data
-//! transmission.
+//! This crate handles printer discovery, command construction, status parsing,
+//! and raster data transmission over USB or Bluetooth.
+//!
+//! USB support is built in. The optional `bluetooth` feature exposes the
+//! Bluetooth API on Linux and macOS.
 
 mod model;
 mod p300bt;
 mod session;
 
-/// Native macOS Bluetooth support, enabled with the `bluetooth` feature.
-#[cfg(all(feature = "bluetooth", target_os = "macos"))]
+#[cfg(all(feature = "bluetooth", any(target_os = "linux", target_os = "macos")))]
 pub mod bluetooth;
 
 pub mod control;
@@ -26,7 +26,7 @@ pub mod tape;
 pub mod transport;
 
 // Re-export commonly used types at the crate root.
-#[cfg(all(feature = "bluetooth", target_os = "macos"))]
+#[cfg(all(feature = "bluetooth", any(target_os = "linux", target_os = "macos")))]
 pub use bluetooth::BluetoothDevice;
 pub use control::CancellationToken;
 pub use device::{DeviceFlags, DeviceInfo};

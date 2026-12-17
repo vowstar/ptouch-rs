@@ -1,13 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Native macOS Bluetooth support for the PT-P300BT.
+//! Bluetooth printing with a paired PT-P710BT on Linux or PT-P300BT on macOS.
 //!
-//! Enable the `bluetooth` Cargo feature. Pair the printer in macOS settings,
-//! grant Bluetooth access to the calling application, and open it by address.
-//! Native objects must stay on the main thread; methods service its run loop.
-//! Do not call blocking session methods from an egui frame callback. GUI service
-//! integration is a separate step. This connection assumes exclusive ownership
-//! of the printer: close also disconnects its Bluetooth baseband connection.
+//! This module is gated by the `bluetooth` Cargo feature of `ptouch-core`.
+//! The CLI and GUI enable it automatically on macOS.
+//! USB constructors and discovery are unaffected by Bluetooth support.
+//!
+//! On Linux, pair the printer with BlueZ.
+//! On macOS, pair in Bluetooth settings and grant the calling app Bluetooth access.
+//! Do not call blocking session methods from an egui frame callback.
+//!
+//! ```no_run
+//! use ptouch_core::{BluetoothDevice, Result};
+//!
+//! fn main() -> Result<()> {
+//!     let mut printer = BluetoothDevice::open("AA:BB:CC:DD:EE:FF")?;
+//!     let status = printer.query_status()?;
+//!     println!("{} mm {}", status.media_width, status.media_type_name());
+//!     printer.close()
+//! }
+//! ```
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
 mod macos;
+
+#[cfg(target_os = "linux")]
+use linux::NativeTransport;
+#[cfg(target_os = "macos")]
+use macos::NativeTransport;
 
 use crate::{
     error::{PtouchError, Result},
@@ -15,30 +35,38 @@ use crate::{
     session::PrinterSession,
     status::PrinterStatus,
 };
-use macos::NativeTransport;
 
-/// A main-thread native Bluetooth connection to a PT-P300BT.
+/// A Bluetooth connection to a paired printer.
 ///
-/// Supports the physically verified 12mm tape profile. It is neither `Send`
-/// nor `Sync`. Raster buffers are 16 bytes wide; only the middle 64 dots may
-/// be marked. The existing renderer's bottom-to-top dot order is required.
-/// USB constructors and discovery are unaffected by Bluetooth support.
+/// On macOS, the connection is neither `Send` nor `Sync`. Use it on the
+/// main thread so blocking calls can service its run loop.
 ///
-/// Native handles cannot be moved across threads:
-/// ```compile_fail
-/// fn requires_send<T: Send>() {}
-/// requires_send::<ptouch_core::BluetoothDevice>();
-/// ```
-/// Nor can they be shared across threads:
-/// ```compile_fail
-/// fn requires_sync<T: Sync>() {}
-/// requires_sync::<ptouch_core::BluetoothDevice>();
-/// ```
+/// The PT-P300BT profile accepts only the verified 12 mm tape. Supply
+/// 16-byte raster lines in bottom-to-top dot order. Only the middle 64 dots
+/// may be marked.
+#[cfg_attr(
+    target_os = "macos",
+    doc = r#"
+Native handles cannot be moved across threads.
+
+```compile_fail
+fn requires_send<T: Send>() {}
+requires_send::<ptouch_core::BluetoothDevice>();
+```
+
+Native handles cannot be shared across threads.
+
+```compile_fail
+fn requires_sync<T: Sync>() {}
+requires_sync::<ptouch_core::BluetoothDevice>();
+```
+"#
+)]
 pub struct BluetoothDevice {
     session: PrinterSession<NativeTransport>,
 }
 
-/// A device already paired in macOS Bluetooth settings.
+/// A Bluetooth device paired with this computer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairedBluetoothDevice {
     /// Display name reported by the device.
@@ -49,11 +77,11 @@ pub struct PairedBluetoothDevice {
 }
 
 impl BluetoothDevice {
-    /// List devices already paired in macOS Bluetooth settings.
+    /// List paired devices without connecting to them.
     ///
-    /// This identifies explicit addresses for [`Self::open`]; it does not
-    /// connect to the devices or claim that every listed model is supported.
-    /// Must be called on the main thread.
+    /// Linux lists supported printers across all BlueZ adapters.
+    /// macOS lists all paired devices, including unsupported models, and
+    /// requires a call from the main thread.
     pub fn paired_devices() -> Result<Vec<PairedBluetoothDevice>> {
         NativeTransport::paired_devices().map(|devices| {
             devices
@@ -65,7 +93,8 @@ impl BluetoothDevice {
 
     /// Open an already-paired printer by its colon-separated Bluetooth address.
     ///
-    /// Must be called on the main thread. Call [`Self::init`] before printing.
+    /// Call from the main thread on macOS. On Linux the address must match a
+    /// PT-P710BT paired on a single adapter. Call [`Self::init`] before printing.
     pub fn open(address: &str) -> Result<Self> {
         let (transport, profile) = NativeTransport::open(address)?;
         Ok(Self {
@@ -96,7 +125,7 @@ impl BluetoothDevice {
     pub fn set_job_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
         self.session.set_job_timeout(timeout)
     }
-    /// Printable dot count for the current tape, or None for an unverified width.
+    /// Printable dots across the installed tape, if known.
     pub fn tape_width_px(&self) -> Option<u16> {
         self.session.tape_width_px()
     }
@@ -108,7 +137,7 @@ impl BluetoothDevice {
     pub fn is_initialized(&self) -> bool {
         self.session.is_initialized()
     }
-    /// Initialize raster mode and query status, without inventing USB IDs.
+    /// Initialize the selected model and read its tape status.
     pub fn init(&mut self) -> Result<()> {
         self.session.init()
     }
@@ -116,12 +145,14 @@ impl BluetoothDevice {
     pub fn query_status(&mut self) -> Result<&PrinterStatus> {
         self.session.query_status()
     }
-    /// Print one label and wait for the printer's completion notification.
+    /// Print one standard-quality label with the model's default finishing.
     ///
-    /// Rejects unverified tape widths and marks outside the printable area.
-    /// Phase changes do not indicate completion; errors and timeouts fail the
-    /// operation. A failed job is never automatically resubmitted.
-    /// The PT-P300BT has a manual cutter.
+    /// The PT-P710BT feeds and cuts at the end.
+    /// The PT-P300BT has a manual cutter. For this model, only a completion
+    /// notification confirms the job.
+    ///
+    /// A failed job is never automatically resubmitted. After a communication
+    /// failure, inspect the printer before submitting another label.
     pub fn print_raster(&mut self, lines: &[Vec<u8>]) -> Result<()> {
         self.print_raster_with_options(lines, false, false, PrintQuality::Standard)
     }
@@ -142,14 +173,31 @@ impl BluetoothDevice {
             return Err(PtouchError::NotInitialized);
         }
         // Refresh readiness and media before constructing a new job.
-        self.session.query_status()?;
+        let status = self.session.query_status()?;
+        if status.phase_type != 0 {
+            return Err(PtouchError::StatusError("Printer is busy".into()));
+        }
+        let width = status.media_width;
+        if self.tape_width_px().is_none() {
+            return Err(PtouchError::UnknownTapeWidth(width));
+        }
+        let line_bytes = usize::from(self.raster_width_px()).div_ceil(8);
+        if lines.is_empty() || lines.iter().any(|line| line.len() != line_bytes) {
+            return Err(PtouchError::SendFailed(format!(
+                "{} requires a nonempty raster with {line_bytes} bytes per line",
+                self.model_name()
+            )));
+        }
         self.session
             .print_raster(lines, chain_print, precut, quality)
     }
-    /// Close the RFCOMM channel and its exclusively owned baseband connection.
+    /// Close the RFCOMM channel.
     ///
-    /// Apple's baseband close API is synchronous. Drop also attempts cleanup;
-    /// explicit close allows errors to be observed.
+    /// On macOS, the session assumes exclusive access to the printer and
+    /// synchronously closes its baseband connection.
+    ///
+    /// Dropping the connection also attempts cleanup. Call this method
+    /// explicitly to receive any errors.
     pub fn close(self) -> Result<()> {
         self.session.close()
     }

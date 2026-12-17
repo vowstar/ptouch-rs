@@ -140,11 +140,12 @@ changes; retain your lock file for reproducible builds.
 
 ## Bluetooth
 
-| Printer | [macOS](#macos) | Linux | Windows |
+| Printer | [macOS](#macos) | [Linux](#linux) | Windows |
 | --- | :---: | :---: | :---: |
-| [PT-P300BT](#pt-p300bt) | ✅ | ❌ | ❌ |
+| [PT-P300BT](#pt-p300bt) | ✅ | ❓ | ❌ |
+| [PT-P710BT](#pt-p710bt) | ❓ | ✅ Status only | ❌ |
 
-✅ Verified on hardware · ❌ No Bluetooth backend
+✅ Verified on hardware · ❓ Model support and testing needed · ❌ No Bluetooth backend
 
 ## macOS
 
@@ -187,6 +188,16 @@ never completes, one transfer buffer is conservatively retained to avoid freeing
 memory still potentially used by Bluetooth; this only occurs on a failed
 connection, which is then closed.
 
+## Linux
+
+Pair the printer in your desktop's Bluetooth settings (BlueZ). Enable the
+`bluetooth` feature in `ptouch-core`, open the paired printer by address with
+`BluetoothDevice::open` and call `query_status` to read the tape width.
+
+### PT-P710BT
+
+The Bluetooth name includes the last four digits of the serial number.
+
 ## Prebuilt Packages
 
 The release workflow publishes downloads on the
@@ -219,7 +230,7 @@ host's GPU driver.
 
 | Platform | Rust target | Native CI runner | Hardware validation |
 | --- | --- | --- | --- |
-| Linux x64 | `x86_64-unknown-linux-gnu` | `ubuntu-latest` | Separate from CI |
+| Linux x64 | `x86_64-unknown-linux-gnu` | `ubuntu-latest` | PT-P710BT Bluetooth discovery and status confirmed |
 | Linux ARM64 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | PT-P710BT acceptance pending |
 | Windows x64 | `x86_64-pc-windows-msvc` | `windows-latest` | Separate from CI |
 | Windows ARM64 | `aarch64-pc-windows-msvc` | `windows-11-arm` | PT-P710BT single-label printing confirmed |
