@@ -66,6 +66,19 @@ pub struct DeviceInfo {
     pub flags: DeviceFlags,
 }
 
+pub(crate) const PT_P710BT: DeviceInfo = DeviceInfo {
+    vid: 0x04f9,
+    pid: 0x20af,
+    name: "PT-P710BT",
+    max_px: 128,
+    dpi: 180,
+    flags: DeviceFlags::RASTER_PACKBITS
+        .union(DeviceFlags::HAS_PRECUT)
+        .union(DeviceFlags::WAIT_FOR_RECEIVE_READY)
+        .union(DeviceFlags::AUTO_STATUS_NOTIFICATION)
+        .union(DeviceFlags::USBPRINT_VERIFIED),
+};
+
 /// Static table of all supported P-Touch devices.
 static DEVICE_TABLE: &[DeviceInfo] = &[
     DeviceInfo {
@@ -307,18 +320,7 @@ static DEVICE_TABLE: &[DeviceInfo] = &[
             .union(DeviceFlags::HAS_PRECUT)
             .union(DeviceFlags::D460BT_MAGIC),
     },
-    DeviceInfo {
-        vid: 0x04f9,
-        pid: 0x20af,
-        name: "PT-P710BT",
-        max_px: 128,
-        dpi: 180,
-        flags: DeviceFlags::RASTER_PACKBITS
-            .union(DeviceFlags::HAS_PRECUT)
-            .union(DeviceFlags::WAIT_FOR_RECEIVE_READY)
-            .union(DeviceFlags::AUTO_STATUS_NOTIFICATION)
-            .union(DeviceFlags::USBPRINT_VERIFIED),
-    },
+    PT_P710BT,
     DeviceInfo {
         vid: 0x04f9,
         pid: 0x2201,

@@ -14,7 +14,7 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dialect {
-    Usb,
+    Raster,
     P300Bt,
 }
 
@@ -30,7 +30,7 @@ pub(crate) struct ModelProfile {
 impl From<&DeviceInfo> for ModelProfile {
     fn from(info: &DeviceInfo) -> Self {
         Self {
-            dialect: Dialect::Usb,
+            dialect: Dialect::Raster,
             name: info.name,
             raster_width_px: info.max_px,
             dpi: info.dpi,
@@ -40,6 +40,14 @@ impl From<&DeviceInfo> for ModelProfile {
 }
 
 impl ModelProfile {
+    pub(crate) fn supports_chain(self) -> bool {
+        self.dialect != Dialect::P300Bt
+    }
+
+    pub(crate) fn supports_precut(self) -> bool {
+        self.flags.contains(DeviceFlags::HAS_PRECUT)
+    }
+
     #[cfg(any(test, all(feature = "bluetooth", target_os = "macos")))]
     pub(crate) const P300BT: Self = Self {
         dialect: Dialect::P300Bt,
@@ -51,10 +59,10 @@ impl ModelProfile {
 
     pub(crate) fn tape_width_px(self, width_mm: u8) -> Option<u16> {
         match self.dialect {
-            Dialect::Usb if self.flags.contains(DeviceFlags::E550W_RASTER) => {
+            Dialect::Raster if self.flags.contains(DeviceFlags::E550W_RASTER) => {
                 tape::e550w_tape_pixels(width_mm)
             }
-            Dialect::Usb => {
+            Dialect::Raster => {
                 tape::tape_pixels(width_mm, self.dpi).map(|px| px.min(self.raster_width_px))
             }
             // Only this tape profile has been physically verified so far.

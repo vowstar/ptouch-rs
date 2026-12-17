@@ -116,7 +116,7 @@ impl NativeTransport {
         Ok(paired)
     }
 
-    pub(crate) fn open(address: &str) -> Result<Self> {
+    pub(crate) fn open(address: &str) -> Result<(Self, crate::model::ModelProfile)> {
         let _main = MainThreadMarker::new()
             .ok_or_else(|| bt("Native Bluetooth must be opened and used on the main thread"))?;
         let parts: Vec<_> = address.split(':').collect();
@@ -186,7 +186,7 @@ impl NativeTransport {
         log::debug!("Connected: RFCOMM channel {id}, MTU {}", unsafe {
             conn.channel.getMTU()
         });
-        Ok(conn)
+        Ok((conn, crate::model::ModelProfile::P300BT))
     }
     fn write(&self, bytes: &[u8], timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
