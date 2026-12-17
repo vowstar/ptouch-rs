@@ -255,7 +255,14 @@ fn public_api_waits_for_ready_and_never_replays_after_disconnect() {
         let script = thread::spawn(move || {
             init(&mut peer);
             reply_to_status(&mut peer, &status());
-            expect(&mut peer, &[0x1b, 0x69, 0x52, 1, 0x4d, 2, 0x5a, 0x1a]);
+            expect(&mut peer, b"\x1bia\x01\x1bi!\x00");
+            expect(
+                &mut peer,
+                &[0x1b, 0x69, 0x7a, 0x84, 0, 24, 0, 69, 0, 0, 0, 0, 0],
+            );
+            expect(&mut peer, b"\x1biM\x00\x1biK\x08\x1bid\x0e\x00M\x02");
+            expect(&mut peer, &[0x5a; 69]);
+            expect(&mut peer, &[0x1a]);
             let mut done = status();
             done[18] = 1;
             peer.write_all(&done).unwrap();
@@ -271,7 +278,7 @@ fn public_api_waits_for_ready_and_never_replays_after_disconnect() {
         assert_eq!(printer.dpi(), 180);
         assert_eq!(printer.raster_width_px(), 128);
         assert!(printer.supports_chain() && printer.supports_precut());
-        let lines = [vec![0; 16]];
+        let lines = vec![vec![0; 16]; 69];
         assert!(matches!(
             printer.print_raster(&lines),
             Err(PtouchError::NotInitialized)

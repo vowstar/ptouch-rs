@@ -116,10 +116,11 @@ pub fn cmd_finalize(chain_print: bool, flags: DeviceFlags) -> Vec<u8> {
 ///         <raster_lines as 4 LE bytes> <n9> 0x00
 ///
 /// For D460BT devices, n9 is set to 0x02 to feed the last label properly.
-/// E550W sets n1 to 0x84 to validate the tape width and enable recovery.
+/// The PT-E550W and Bluetooth PT-P710BT set n1 to 0x84 for tape width validation
+/// and printer recovery.
 pub fn cmd_info(media_width: u8, raster_lines: u32, flags: DeviceFlags) -> Vec<u8> {
     let mut buf = vec![0x1B, 0x69, 0x7A]; // ESC i z
-    buf.push(if flags.contains(DeviceFlags::E550W_RASTER) {
+    buf.push(if flags.uses_tze_page_settings() {
         0x84
     } else {
         0x00
@@ -299,6 +300,15 @@ pub struct JobOptions {
 /// PT-P900 reference, section 2.2.3). Printers that boot in ESC/P mode
 /// (PT-9700PC) lock up when M arrives before the raster mode switch.
 pub fn build_print_job(lines: &[Vec<u8>], flags: DeviceFlags, opts: &JobOptions) -> Vec<Vec<u8>> {
+    build_print_page(lines, flags, opts, false)
+}
+
+pub(crate) fn build_print_page(
+    lines: &[Vec<u8>],
+    flags: DeviceFlags,
+    opts: &JobOptions,
+    next_page: bool,
+) -> Vec<Vec<u8>> {
     let use_packbits = flags.contains(DeviceFlags::RASTER_PACKBITS);
     let is_d460bt = flags.contains(DeviceFlags::D460BT_MAGIC);
 
@@ -316,12 +326,15 @@ pub fn build_print_job(lines: &[Vec<u8>], flags: DeviceFlags, opts: &JobOptions)
         PrintQuality::Draft => (1, 2),
     };
     let selected: Vec<&Vec<u8>> = lines.iter().step_by(step).collect();
-    let e550w = flags.contains(DeviceFlags::E550W_RASTER);
-    let line_count = (selected.len() * repeat).max(if e550w { 31 } else { 0 }) as u32;
+    let tze_page = flags.uses_tze_page_settings();
+    let line_count = (selected.len() * repeat).max(if tze_page { 31 } else { 0 }) as u32;
 
     let mut job: Vec<Vec<u8>> = Vec::with_capacity(selected.len() * repeat + 8);
 
     job.push(cmd_raster_start(flags));
+    if flags.contains(DeviceFlags::P710BT_RASTER) {
+        job.push(cmd_auto_status_notification(true));
+    }
 
     // The standard quality path stays byte identical to the verified
     // stream; quality commands are only sent when a non-default mode is
@@ -332,16 +345,22 @@ pub fn build_print_job(lines: &[Vec<u8>], flags: DeviceFlags, opts: &JobOptions)
     }
 
     if flags.contains(DeviceFlags::USE_INFO_CMD) {
-        job.push(cmd_info(opts.media_width, line_count, flags));
+        let mut info = cmd_info(opts.media_width, line_count, flags);
+        if tze_page {
+            info[11] = u8::from(next_page);
+        }
+        job.push(info);
     }
 
     if is_d460bt {
         job.push(cmd_d460bt_magic());
     }
 
-    if e550w {
+    if tze_page {
         job.push(cmd_precut(opts.precut));
-        job.push(vec![0x1b, 0x69, 0x41, 1]); // Cut each label when enabled.
+        if flags.contains(DeviceFlags::E550W_RASTER) {
+            job.push(vec![0x1b, 0x69, 0x41, 1]); // Cut each label when enabled.
+        }
         job.push(cmd_advanced_mode(
             PrintQuality::Standard,
             false,
@@ -373,7 +392,7 @@ pub fn build_print_job(lines: &[Vec<u8>], flags: DeviceFlags, opts: &JobOptions)
         }
     }
 
-    if e550w {
+    if tze_page {
         for _ in lines.len()..31 {
             job.push(cmd_line_feed());
         }
