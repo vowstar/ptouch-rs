@@ -80,16 +80,19 @@ fn discovery_follows_the_pairing_across_adapters() {
     assert_eq!(
         printers
             .iter()
-            .filter(|p| p.supported())
+            .filter(|p| p.link().is_ok())
             .map(|p| p.name.as_str())
             .collect::<Vec<_>>(),
         ["PT-P710BT1111", "PT-P710BT2222"]
     );
     assert_eq!(
-        select(&printers, &PRINTER.to_lowercase()).unwrap().adapter,
+        select(&printers, &PRINTER.to_lowercase())
+            .unwrap()
+            .0
+            .adapter,
         SECONDARY
     );
-    assert_eq!(select(&printers, OTHER_PRINTER).unwrap().adapter, PRIMARY);
+    assert_eq!(select(&printers, OTHER_PRINTER).unwrap().0.adapter, PRIMARY);
     assert!(select(&printers, "AA:BB:CC:DD:EE:03").is_err());
 
     device(&mut objects, a, PRINTER, "Older cached name", true);
@@ -113,7 +116,7 @@ fn rfcomm_addresses_use_kernel_byte_order_and_channel() {
             Err(PtouchError::Bluetooth(_))
         ));
     }
-    let addr = rfcomm_address("01:23:45:67:89:aB", P710BT_CHANNEL).unwrap();
+    let addr = rfcomm_address(address_bytes("01:23:45:67:89:aB").unwrap(), P710BT_CHANNEL);
     assert_eq!(addr.len(), 10);
     // SAFETY: The address owns aligned storage initialized by `rfcomm_address` as a `SockAddrRc`.
     let rc = unsafe { &*addr.as_ptr().cast::<SockAddrRc>() };
@@ -156,13 +159,19 @@ fn only_a_busy_open_retries_within_the_original_deadline() {
 fn pair() -> (NativeTransport, UnixStream) {
     let (a, b) = UnixStream::pair().unwrap();
     b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    (NativeTransport(std::os::fd::OwnedFd::from(a).into()), b)
+    (
+        NativeTransport {
+            socket: Arc::new(std::os::fd::OwnedFd::from(a).into()),
+            profile_bus: None,
+        },
+        b,
+    )
 }
 
 #[test]
 fn partial_socket_write_obeys_the_deadline_and_preserves_the_prefix() {
     let (transport, mut peer) = pair();
-    transport.0.set_send_buffer_size(4096).unwrap();
+    transport.socket.set_send_buffer_size(4096).unwrap();
     let bytes: Vec<u8> = (0..=255).cycle().take(512 * 1024).collect();
     assert!(matches!(
         transport.send(&bytes, Duration::from_millis(50)),
@@ -186,7 +195,7 @@ fn socket_transfers_deliver_all_bytes_and_report_timeout_and_eof() {
         transport.receive(&mut [0], Duration::from_millis(10)),
         Err(PtouchError::Timeout)
     ));
-    transport.0.set_send_buffer_size(4096).unwrap();
+    transport.socket.set_send_buffer_size(4096).unwrap();
     let bytes: Vec<u8> = (0..=255).cycle().take(128 * 1024).collect();
     thread::scope(|scope| {
         scope.spawn(|| {
@@ -305,7 +314,16 @@ fn public_api_waits_for_ready_and_never_replays_after_disconnect() {
 
 #[test]
 fn preflight_rejects_a_wrong_model_busy_printer_unknown_tape_or_invalid_raster() {
-    for (field, value, line_bytes) in [(4, 0x72, 16), (19, 1, 16), (10, 19, 16), (10, 24, 15)] {
+    for (field, value, line_bytes) in [
+        (4, 0x72, 16),
+        (19, 1, 16),
+        (21, 1, 16),
+        (10, 19, 16),
+        (10, 24, 15),
+        (18, 2, 16),
+        (18, 4, 16),
+        (9, 0x20, 16),
+    ] {
         let (transport, mut peer) = pair();
         let script = thread::spawn(move || {
             init(&mut peer);
@@ -328,6 +346,146 @@ fn preflight_rejects_a_wrong_model_busy_printer_unknown_tape_or_invalid_raster()
             Err(PtouchError::StatusError(_)
                 | PtouchError::UnknownTapeWidth(_)
                 | PtouchError::SendFailed(_))
+        ));
+        printer.close().unwrap();
+        script.join().unwrap();
+    }
+}
+
+fn d610bt_status(kind: u8) -> [u8; 32] {
+    let mut packet = status();
+    packet[4] = 0x7c;
+    packet[18] = kind;
+    packet
+}
+
+fn d610bt(transport: NativeTransport) -> BluetoothDevice {
+    BluetoothDevice {
+        session: PrinterSession::new(transport, ModelProfile::d610bt_bluetooth()),
+    }
+}
+
+#[test]
+fn public_info_and_probe_send_only_status_requests() {
+    for model in [0x76, 0x7c] {
+        let (transport, mut peer) = pair();
+        let mut printer = if model == 0x76 {
+            printer(transport)
+        } else {
+            d610bt(transport)
+        };
+        let mut reply = status();
+        reply[4] = model;
+        reply[9] = 0x20;
+        let script = thread::spawn(move || {
+            reply_to_status(&mut peer, &reply);
+            reply_to_status(&mut peer, &reply);
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        });
+        let info = printer.query_info().unwrap();
+        assert_eq!(info.flags, printer.flags());
+        assert_eq!(info.status.as_ref(), printer.probe_status().unwrap());
+        assert_eq!(info.status.unwrap().to_bytes(), reply);
+        assert!(!printer.is_initialized());
+        printer.close().unwrap();
+        script.join().unwrap();
+    }
+}
+
+fn d610bt_init(peer: &mut UnixStream) {
+    expect(peer, &crate::protocol::cmd_init());
+    reply_to_status(peer, &d610bt_status(0));
+    expect(peer, b"\x1bi!\x00");
+}
+
+#[test]
+fn d610bt_sends_usb_page_bytes_and_waits_for_each_completion() {
+    let (transport, mut peer) = pair();
+    let marked = [0xa5; 16];
+    let finishing = [(true, true), (true, false), (false, true), (false, false)];
+    let script = thread::spawn(move || {
+        d610bt_init(&mut peer);
+        for (chain, precut) in finishing {
+            reply_to_status(&mut peer, &d610bt_status(0));
+            expect(
+                &mut peer,
+                b"\x1bia\x01\x1biz\x00\x00\x18\x00\x02\x00\x00\x00\x02\x00",
+            );
+            expect(&mut peer, b"\x1bid\x01\x00M\x00");
+            if precut {
+                expect(&mut peer, b"\x1biM\x40");
+            }
+            if chain {
+                expect(&mut peer, b"\x1biK\x00\x00");
+            }
+            expect(&mut peer, b"ZG\x10\x00");
+            expect(&mut peer, &marked);
+            expect(&mut peer, &[0x1a]);
+            let done = d610bt_status(1);
+            peer.write_all(&d610bt_status(6)).unwrap();
+            peer.write_all(&done[..3]).unwrap();
+            peer.write_all(&done[3..]).unwrap();
+        }
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    });
+    let mut printer = d610bt(transport);
+    assert_eq!(
+        (
+            printer.model_name(),
+            printer.raster_width_px(),
+            printer.dpi()
+        ),
+        ("PT-D610BT", 128, 180)
+    );
+    assert!(printer.supports_chain() && printer.supports_precut());
+    printer.init().unwrap();
+    for (chain, precut) in finishing {
+        printer
+            .print_raster_with_options(
+                &[vec![0; 16], marked.to_vec()],
+                chain,
+                precut,
+                PrintQuality::Standard,
+            )
+            .unwrap();
+        assert_eq!(printer.status().unwrap().status_type, 1);
+    }
+    printer.close().unwrap();
+    script.join().unwrap();
+}
+
+#[test]
+fn d610bt_lost_or_wrong_completion_stops_later_pages() {
+    for wrong_model in [false, true] {
+        let (transport, mut peer) = pair();
+        let script = thread::spawn(move || {
+            d610bt_init(&mut peer);
+            reply_to_status(&mut peer, &d610bt_status(0));
+            expect(&mut peer, b"\x1bia\x01\x1biz\x00\x00\x18\x00\x01\x00\x00\x00\x02\x00\x1bid\x01\x00M\x00\x1biK\x00\x00Z\x1a");
+            if wrong_model {
+                let mut other = d610bt_status(1);
+                other[4] = 0x76;
+                peer.write_all(&other).unwrap();
+            } else {
+                peer.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        });
+        let mut printer = d610bt(transport);
+        printer.init().unwrap();
+        let lines = [vec![0; 16]];
+        let error = printer
+            .print_raster_with_options(&lines, true, false, PrintQuality::Standard)
+            .unwrap_err();
+        if wrong_model {
+            assert!(matches!(error, PtouchError::StatusError(_)));
+        } else {
+            assert!(matches!(error, PtouchError::CompletionUnknown));
+        }
+        assert!(!printer.is_initialized());
+        assert!(matches!(
+            printer.print_raster(&lines),
+            Err(PtouchError::NotInitialized)
         ));
         printer.close().unwrap();
         script.join().unwrap();

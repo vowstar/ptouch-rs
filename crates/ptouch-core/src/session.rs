@@ -11,7 +11,7 @@ use crate::CancellationToken;
 use crate::model::{Dialect, ModelProfile};
 use crate::p300bt;
 use crate::{
-    device::DeviceFlags,
+    device::{DeviceFlags, PrinterInfo},
     error::{PtouchError, Result},
     protocol,
     status::{PrinterStatus, STATUS_PACKET_SIZE},
@@ -212,9 +212,32 @@ impl<T: Transport> PrinterSession<T> {
         Ok(())
     }
 
+    /// Read the idle printer once and resolve the cassette against this connection.
+    pub fn query_info(&mut self) -> Result<PrinterInfo> {
+        let profile = self.profile;
+        let status = self.read_idle_status()?.cloned();
+        let (tape_width_px, tape) = match (&status, self.tape_width_px) {
+            (Some(reply), Some(px)) if reply.has_usable_media() => {
+                (Some(px), profile.tape_info(reply.media_width))
+            }
+            _ => (None, None),
+        };
+        Ok(PrinterInfo {
+            model_name: profile.name,
+            dpi: profile.dpi,
+            raster_width_px: profile.raster_width_px,
+            flags: profile.flags,
+            supports_chain: profile.supports_chain(),
+            supports_precut: profile.supports_precut(),
+            status,
+            tape_width_px,
+            tape,
+        })
+    }
+
     /// Query printer status without sending the init command.
     ///
-    /// Flushes stale USB data and reads the printer status. Unlike
+    /// Flushes stale input and reads the printer status. Unlike
     /// [`init`](Self::init), this does not send the 100-zero + ESC @
     /// reset sequence. Call only while the printer is idle.
     pub fn query_status(&mut self) -> Result<&PrinterStatus> {
@@ -222,13 +245,23 @@ impl<T: Transport> PrinterSession<T> {
         self.get_status()
     }
 
-    /// Query media without resetting. Only E550W can return no status reply.
-    pub fn probe_status(&mut self) -> Result<Option<&PrinterStatus>> {
+    fn read_idle_status(&mut self) -> Result<Option<&PrinterStatus>> {
         if !self.profile.flags.contains(DeviceFlags::E550W_RASTER) {
             return self.query_status().map(Some);
         }
         self.flush_input()?;
         self.probe_e550w_status()
+    }
+
+    /// The PT-E550W media probe distinguishes silence from a printer fault.
+    /// Only silence permits manual tape selection in the editor and print path.
+    pub fn probe_status(&mut self) -> Result<Option<&PrinterStatus>> {
+        let e550w = self.profile.flags.contains(DeviceFlags::E550W_RASTER);
+        let status = self.read_idle_status()?;
+        if e550w && let Some(reply) = status {
+            print_status_is_ready(reply)?;
+        }
+        Ok(status)
     }
 
     fn probe_e550w_status(&mut self) -> Result<Option<&PrinterStatus>> {
@@ -263,8 +296,7 @@ impl<T: Transport> PrinterSession<T> {
                                 "Unexpected PT-E550W model code".into(),
                             ));
                         }
-                        if matches!(status.status_type, 0 | 2 | 4) || status.has_error() {
-                            print_status_is_ready(&status)?;
+                        if status.is_status_response() {
                             self.tape_width_px = if matches!(status.media_type, 0x01 | 0x03) {
                                 self.profile.tape_width_px(status.media_width)
                             } else {
@@ -361,7 +393,7 @@ impl<T: Transport> PrinterSession<T> {
     /// between attempts.
     /// Updates internal status and tape width fields.
     pub fn get_status(&mut self) -> Result<&PrinterStatus> {
-        if self.profile.status_model.is_some() {
+        if self.profile.bluetooth {
             return self.get_bluetooth_status();
         }
         if self.profile.flags.contains(DeviceFlags::E550W_RASTER) {
@@ -401,7 +433,8 @@ impl<T: Transport> PrinterSession<T> {
                                 return Err(error);
                             }
                         };
-                        if matches!(status.status_type, 0 | 2 | 4) || status.has_error() {
+                        self.profile.check_status_identity(&status)?;
+                        if status.is_status_response() {
                             response = Some(status);
                             break;
                         }
@@ -703,6 +736,7 @@ impl<T: Transport> PrinterSession<T> {
             .checked_sub(started.elapsed())
             .unwrap_or_default();
         let result = receive_print_status_bounded(
+            self.profile,
             |buf, timeout| self.receive_with_timeout(buf, timeout),
             PRINT_STATUS_IDLE_TIMEOUT,
             remaining,
@@ -750,6 +784,7 @@ impl<T: Transport> PrinterSession<T> {
                     frames.push(&response[..n]);
                     if let Some(packet) = frames.pop() {
                         let status = parse_status_packet(&packet, "Invalid completion header")?;
+                        self.profile.check_status_identity(&status)?;
                         if self.profile.flags.contains(DeviceFlags::E550W_RASTER)
                             && status.model_code != 0x66
                         {
@@ -768,6 +803,7 @@ impl<T: Transport> PrinterSession<T> {
                     }
                 }
                 Err(PtouchError::Timeout) => {}
+                Err(PtouchError::Bluetooth(_)) => return Err(PtouchError::CompletionUnknown),
                 Err(error) => return Err(error),
             }
         }
@@ -832,22 +868,13 @@ where
     loop {
         while let Some(packet) = frames.pop() {
             let status = parse_status_packet(&packet, "Invalid Bluetooth status header")?;
-            if status.brother_code != 0x42
-                || status.series_code != 0x30
-                || Some(status.model_code) != profile.status_model
-            {
-                return Err(PtouchError::StatusError(format!(
-                    "Unexpected status identity for {} (header {:02x?})",
-                    profile.name,
-                    &packet[..5]
-                )));
-            }
-            // Error and power-off checks are shared with the USB readiness loop,
-            // but P300BT completion does not require a later receiving phase.
-            print_status_is_ready(&status)?;
-            if (!wait_for_completion && status.status_type == 0)
-                || (wait_for_completion && status.status_type == 1)
-            {
+            profile.check_status_identity(&status)?;
+            if wait_for_completion {
+                print_status_is_ready(&status)?;
+                if status.status_type == 1 {
+                    return Ok(status);
+                }
+            } else if status.is_status_response() {
                 return Ok(status);
             }
         }
@@ -872,11 +899,29 @@ where
 }
 
 #[cfg(test)]
+fn usb_profile(flags: DeviceFlags) -> ModelProfile {
+    ModelProfile {
+        dialect: Dialect::Raster,
+        bluetooth: false,
+        status_model: None,
+        name: "Test USB",
+        raster_width_px: 128,
+        dpi: 180,
+        flags,
+    }
+}
+
+#[cfg(test)]
 fn receive_print_status<F>(receive: F) -> Result<PrinterStatus>
 where
     F: FnMut(&mut [u8], Duration) -> Result<usize>,
 {
-    receive_print_status_bounded(receive, PRINT_STATUS_IDLE_TIMEOUT, Duration::from_secs(600))
+    receive_print_status_bounded(
+        usb_profile(DeviceFlags::NONE),
+        receive,
+        PRINT_STATUS_IDLE_TIMEOUT,
+        Duration::from_secs(600),
+    )
 }
 
 /// Bounded drain shared by USB and Bluetooth. Non-timeout errors are preserved.
@@ -915,10 +960,16 @@ fn receive_print_status_with_timeout<F>(receive: F, idle_timeout: Duration) -> R
 where
     F: FnMut(&mut [u8], Duration) -> Result<usize>,
 {
-    receive_print_status_bounded(receive, idle_timeout, Duration::from_secs(600))
+    receive_print_status_bounded(
+        usb_profile(DeviceFlags::NONE),
+        receive,
+        idle_timeout,
+        Duration::from_secs(600),
+    )
 }
 
 fn receive_print_status_bounded<F>(
+    profile: ModelProfile,
     mut receive: F,
     idle_timeout: Duration,
     total_timeout: Duration,
@@ -995,6 +1046,7 @@ where
             continue;
         };
         let status = parse_status_packet(&response, "Invalid status header after print")?;
+        profile.check_status_identity(&status)?;
 
         debug!(
             "Print status: type={}, phase_type={:#04x}, phase={:#04x}{:02x}, notification={:#04x}",
@@ -1073,14 +1125,9 @@ fn parse_status_packet(
     Ok(status)
 }
 
-fn print_status_is_ready(status: &PrinterStatus) -> Result<bool> {
+pub(crate) fn print_status_is_ready(status: &PrinterStatus) -> Result<bool> {
     if status.has_error() || status.status_type == 0x02 {
-        let description = if status.has_error() {
-            status.error_description()
-        } else {
-            "Printer reported an unspecified error".to_string()
-        };
-        return Err(PtouchError::StatusError(description));
+        return Err(PtouchError::StatusError(status.error_description()));
     }
 
     if status.status_type == 0x04 {
@@ -1127,6 +1174,7 @@ mod tests {
         let packet = status_packet(6, 1);
         let mut reads = 0;
         let result = receive_print_status_bounded(
+            usb_profile(DeviceFlags::NONE),
             |buf, _| {
                 reads += 1;
                 if reads > 1000 {
@@ -1253,17 +1301,7 @@ mod tests {
         }
     }
     fn usb_session(flags: DeviceFlags) -> PrinterSession<ScriptedTransport> {
-        PrinterSession::new(
-            ScriptedTransport::new(),
-            ModelProfile {
-                dialect: Dialect::Raster,
-                status_model: None,
-                name: "Test USB",
-                raster_width_px: 128,
-                dpi: 180,
-                flags,
-            },
-        )
+        PrinterSession::new(ScriptedTransport::new(), usb_profile(flags))
     }
 
     fn e550w_session() -> PrinterSession<ScriptedTransport> {
@@ -1271,6 +1309,235 @@ mod tests {
         let session = PrinterSession::new(ScriptedTransport::new(), info.into());
         session.transport.suppress_status.set(true);
         session
+    }
+
+    #[test]
+    fn info_matches_across_transports_and_uses_the_active_tape_table() {
+        for (device, bt, model, mm, pixels, margin, extra_flags) in [
+            (
+                crate::device::PT_D610BT,
+                ModelProfile::d610bt_bluetooth(),
+                0x7c,
+                12,
+                76,
+                2.0,
+                DeviceFlags::AUTO_STATUS_NOTIFICATION,
+            ),
+            (
+                crate::device::PT_P710BT,
+                ModelProfile::p710bt_bluetooth(),
+                0x76,
+                24,
+                128,
+                3.0,
+                DeviceFlags::P700_INIT | DeviceFlags::USE_INFO_CMD | DeviceFlags::P710BT_RASTER,
+            ),
+        ] {
+            let mut reply = status_packet(0, 0);
+            reply[2..5].copy_from_slice(&[0x42, 0x30, model]);
+            reply[10..12].copy_from_slice(&[mm, 1]);
+            reply[24..26].copy_from_slice(&[0x0b, 8]);
+            reply[31] = 0xa5;
+            let mut usb = PrinterSession::new(ScriptedTransport::new(), (&device).into());
+            let mut bluetooth = PrinterSession::new(ScriptedTransport::new(), bt);
+            let mut expected = PrinterInfo {
+                model_name: device.name,
+                dpi: 180,
+                raster_width_px: 128,
+                flags: device.flags,
+                supports_chain: true,
+                supports_precut: true,
+                status: PrinterStatus::from_bytes(&reply),
+                tape_width_px: Some(pixels),
+                tape: Some(crate::TapeInfo {
+                    width_mm: mm,
+                    pixels,
+                    margin_mm: margin,
+                }),
+            };
+            for session in [&mut usb, &mut bluetooth] {
+                let mut stale = reply;
+                stale[18] = 5;
+                session
+                    .transport
+                    .reads
+                    .borrow_mut()
+                    .push_back(stale.to_vec());
+                let stream = [stale, reply].concat();
+                let chunk = if session.profile.bluetooth { 60 } else { 23 };
+                *session.transport.status_chunks.borrow_mut() =
+                    Some(stream.chunks(chunk).map(<[u8]>::to_vec).collect());
+                let snapshot = session.query_info().unwrap();
+                assert_eq!(snapshot, expected);
+                assert_eq!(session.status(), snapshot.status.as_ref());
+                assert!(!session.is_initialized());
+                assert_eq!(
+                    *session.transport.writes.borrow(),
+                    [protocol::cmd_status_request()]
+                );
+                expected.flags |= extra_flags;
+
+                let mut wrong = reply;
+                wrong[4] ^= 1;
+                session.transport.status_reply.set(Some(wrong));
+                assert!(matches!(
+                    session.query_info(),
+                    Err(PtouchError::StatusError(_))
+                ));
+                assert_eq!(snapshot.status.unwrap().to_bytes(), reply);
+            }
+            if model == 0x76 {
+                reply[10] = 12;
+                for (session, width) in [(&mut usb, 76), (&mut bluetooth, 70)] {
+                    session.transport.status_reply.set(Some(reply));
+                    let info = session.query_info().unwrap();
+                    assert_eq!(info.tape_width_px, Some(width));
+                    assert_eq!(info.tape.unwrap().pixels, width);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn info_omits_unverified_dimensions_and_preserves_faults() {
+        let mut session = PrinterSession::new(ScriptedTransport::new(), ModelProfile::P300BT);
+        let mut packet = p300bt_packet(0, 0);
+        packet[11] = 1;
+        session.transport.status_reply.set(Some(packet));
+        let info = session.query_info().unwrap();
+        assert_eq!((info.tape_width_px, info.tape), (Some(64), None));
+        assert!(!info.supports_chain && !info.supports_precut);
+
+        let mut session = e550w_session();
+        let info = session.query_info().unwrap();
+        assert_eq!(
+            (info.status, info.tape_width_px, info.tape),
+            (None, None, None)
+        );
+        session.transport.suppress_status.set(false);
+        packet[4] = 0x66;
+        for (kind, media, width) in [(2, 1, Some(70)), (4, 1, Some(70)), (0, 0x11, None)] {
+            packet[11] = media;
+            packet[18] = kind;
+            session.transport.status_reply.set(Some(packet));
+            let info = session.query_info().unwrap();
+            assert_eq!(info.status.unwrap().to_bytes(), packet);
+            assert_eq!(info.tape_width_px, width);
+            assert_eq!(info.tape.map(|t| t.pixels), width);
+            session.transport.status_reply.set(Some(packet));
+            assert!(session.prepare_print(Some(12)).is_err());
+        }
+        assert!(
+            session
+                .transport
+                .writes
+                .borrow()
+                .iter()
+                .all(|cmd| cmd == &protocol::cmd_status_request())
+        );
+    }
+
+    #[test]
+    fn bluetooth_faults_survive_queries_and_block_initialization_and_completion() {
+        for profile in [
+            ModelProfile::p710bt_bluetooth(),
+            ModelProfile::d610bt_bluetooth(),
+        ] {
+            for (kind, bits) in [(0, 0x20), (2, 0), (4, 0)] {
+                let mut packet = p300bt_packet(kind, 0);
+                packet[4] = profile.status_model.unwrap();
+                packet[9] = bits;
+                packet[11] = 1;
+                let mut session = PrinterSession::new(ScriptedTransport::new(), profile);
+                session.transport.status_reply.set(Some(packet));
+                assert_eq!(
+                    session.query_info().unwrap().status.unwrap().to_bytes(),
+                    packet
+                );
+                session.transport.status_reply.set(Some(packet));
+                assert!(matches!(session.init(), Err(PtouchError::StatusError(_))));
+                assert_eq!(
+                    *session.transport.writes.borrow(),
+                    [
+                        protocol::cmd_status_request(),
+                        protocol::cmd_init(),
+                        protocol::cmd_status_request()
+                    ]
+                );
+                assert!(!session.is_initialized());
+                let mut idle = packet;
+                idle[9] = 0;
+                idle[18] = 0;
+                session.transport.status_reply.set(Some(idle));
+                session.init().unwrap();
+                session
+                    .transport
+                    .reads
+                    .borrow_mut()
+                    .push_back(packet.to_vec());
+                session.job_timeout = Duration::from_millis(100);
+                assert!(matches!(
+                    session.print_raster(
+                        &[vec![0; 16]],
+                        false,
+                        false,
+                        protocol::PrintQuality::Standard
+                    ),
+                    Err(PtouchError::StatusError(_))
+                ));
+                assert!(!session.is_initialized());
+            }
+        }
+    }
+
+    #[test]
+    fn bluetooth_queries_reject_bad_headers_and_missing_replies() {
+        for profile in [
+            ModelProfile::p710bt_bluetooth(),
+            ModelProfile::d610bt_bluetooth(),
+        ] {
+            let mut packet = p300bt_packet(0, 0);
+            packet[4] = profile.status_model.unwrap();
+            for field in 0..5 {
+                let mut malformed = packet;
+                malformed[field] ^= 1;
+                let mut session = PrinterSession::new(ScriptedTransport::new(), profile);
+                session.transport.status_reply.set(Some(malformed));
+                assert!(matches!(
+                    session.query_info(),
+                    Err(PtouchError::StatusError(_))
+                ));
+            }
+            let result = read_bluetooth_status(
+                profile,
+                &mut StatusFrameBuffer::new(),
+                |_, _| Err(PtouchError::Timeout),
+                Duration::from_millis(1),
+                false,
+            );
+            assert!(matches!(result, Err(PtouchError::Timeout)));
+        }
+    }
+
+    #[test]
+    fn info_preserves_unknown_codes_without_inventing_cassette_dimensions() {
+        for profile in [
+            ModelProfile::p710bt_bluetooth(),
+            ModelProfile::d610bt_bluetooth(),
+        ] {
+            let mut session = PrinterSession::new(ScriptedTransport::new(), profile);
+            for (width, media, error) in [(19, 1, 0), (12, 0, 0), (12, 0xff, 0), (12, 1, 1)] {
+                let mut packet = status_packet(0, 0);
+                packet[2..5].copy_from_slice(&[0x42, 0x30, profile.status_model.unwrap()]);
+                packet[8] = error;
+                packet[10..12].copy_from_slice(&[width, media]);
+                packet[24..26].copy_from_slice(&[0x0b, 0xa1]);
+                session.transport.status_reply.set(Some(packet));
+                let info = session.query_info().unwrap();
+                assert_eq!(info.status.unwrap().to_bytes(), packet);
+                assert_eq!((info.tape_width_px, info.tape), (None, None));
+            }
+        }
     }
 
     #[test]
@@ -1568,6 +1835,21 @@ mod tests {
         packet[4] = 0x72;
         packet[10] = 12;
         packet
+    }
+
+    #[test]
+    fn d610bt_bluetooth_uses_usb_tape_widths_and_page_settings() {
+        let profile = ModelProfile::d610bt_bluetooth();
+        let usb = ModelProfile::from(&crate::device::PT_D610BT);
+        assert_eq!(
+            profile.flags,
+            usb.flags | DeviceFlags::AUTO_STATUS_NOTIFICATION
+        );
+        assert_eq!(profile.raster_width_px, usb.raster_width_px);
+        for (width, pixels) in [(9, 52), (12, 76), (18, 120), (24, 128)] {
+            assert_eq!(profile.tape_width_px(width), Some(pixels));
+            assert_eq!(profile.tape_width_px(width), usb.tape_width_px(width));
+        }
     }
 
     #[test]

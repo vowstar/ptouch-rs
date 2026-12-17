@@ -182,6 +182,8 @@
               commonArgs
               // {
                 inherit cargoArtifacts;
+                # The Bluetooth tests start a private dbus-daemon.
+                nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.dbus ];
                 # The sandbox has no fontconfig setup; fontdb reads
                 # FONTCONFIG_FILE, so point it at a config with one font family
                 # for the ptouch-render text tests

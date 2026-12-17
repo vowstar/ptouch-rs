@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::{
-    device::PT_P710BT,
+    device::{PT_D610BT, PT_P710BT},
     error::{PtouchError, Result},
     model::ModelProfile,
     session::Transport,
@@ -9,9 +9,16 @@ use crate::{
 use socket2::{Domain, Protocol, SockAddr, SockAddrStorage, Socket, Type};
 use std::{
     io::{self, Read},
+    sync::Arc,
     time::{Duration, Instant},
 };
-use zbus::{blocking::connection::Builder, fdo::ManagedObjects, zvariant::ObjectPath};
+use zbus::{
+    blocking::{Connection, connection::Builder},
+    fdo::ManagedObjects,
+    zvariant::{ObjectPath, OwnedObjectPath},
+};
+
+mod spp;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const BTPROTO_RFCOMM: i32 = 3;
@@ -21,16 +28,45 @@ struct Pairing {
     name: String,
     address: String,
     adapter: String,
+    path: OwnedObjectPath,
+    serial_port: bool,
+}
+
+enum Link {
+    P710Bt,
+    SerialPort,
 }
 
 impl Pairing {
-    fn supported(&self) -> bool {
-        self.name.to_ascii_uppercase().starts_with(PT_P710BT.name)
+    fn link(&self) -> Result<Link> {
+        let name = self.name.to_ascii_uppercase();
+        if name.starts_with(PT_P710BT.name) {
+            return Ok(Link::P710Bt);
+        }
+        if name.starts_with(PT_D610BT.name) {
+            return if self.serial_port {
+                Ok(Link::SerialPort)
+            } else {
+                Err(PtouchError::Bluetooth(format!(
+                    "PT-D610BT at {} does not advertise the Serial Port Profile",
+                    self.address
+                )))
+            };
+        }
+        Err(PtouchError::Bluetooth(format!(
+            "Unsupported paired printer at {} ({})",
+            self.address, self.name
+        )))
     }
 }
 
-fn managed_objects() -> zbus::Result<ManagedObjects> {
-    let bus = Builder::system()?.method_timeout(CONNECT_TIMEOUT).build()?;
+fn system_bus() -> Result<Connection> {
+    Builder::system()
+        .and_then(|builder| builder.method_timeout(CONNECT_TIMEOUT).build())
+        .map_err(|e| PtouchError::Bluetooth(format!("BlueZ pairing lookup failed: {e}")))
+}
+
+fn managed_objects(bus: &Connection) -> zbus::Result<ManagedObjects> {
     bus.call_method(
         Some("org.bluez"),
         "/",
@@ -44,8 +80,8 @@ fn managed_objects() -> zbus::Result<ManagedObjects> {
 
 fn pairings(objects: &ManagedObjects) -> Vec<Pairing> {
     let mut paired: Vec<_> = objects
-        .values()
-        .filter_map(|interfaces| {
+        .iter()
+        .filter_map(|(path, interfaces)| {
             let device = interfaces.get("org.bluez.Device1")?;
             if !bool::try_from(device.get("Paired")?).ok()? {
                 return None;
@@ -63,6 +99,16 @@ fn pairings(objects: &ManagedObjects) -> Vec<Pairing> {
                 name: name.to_owned(),
                 address: address.to_ascii_uppercase(),
                 adapter: local.to_owned(),
+                path: path.clone(),
+                serial_port: device
+                    .get("UUIDs")
+                    .and_then(|v| <&zbus::zvariant::Array>::try_from(v).ok())
+                    .is_some_and(|uuids| {
+                        uuids
+                            .iter()
+                            .filter_map(|v| <&str>::try_from(v).ok())
+                            .any(|uuid| uuid.eq_ignore_ascii_case(spp::UUID))
+                    }),
             })
         })
         .collect();
@@ -71,31 +117,26 @@ fn pairings(objects: &ManagedObjects) -> Vec<Pairing> {
     paired
 }
 
-fn inventory() -> Result<Vec<Pairing>> {
-    let objects = managed_objects()
+fn inventory(bus: &Connection) -> Result<Vec<Pairing>> {
+    let objects = managed_objects(bus)
         .map_err(|e| PtouchError::Bluetooth(format!("BlueZ pairing lookup failed: {e}")))?;
     Ok(pairings(&objects))
 }
 
-fn select<'a>(printers: &'a [Pairing], address: &str) -> Result<&'a Pairing> {
+fn select<'a>(printers: &'a [Pairing], address: &str) -> Result<(&'a Pairing, Link)> {
     let mut matches = printers
         .iter()
         .filter(|p| p.address.eq_ignore_ascii_case(address));
     let printer = matches
         .next()
-        .ok_or_else(|| PtouchError::Bluetooth(format!("No paired PT-P710BT at {address}")))?;
+        .ok_or_else(|| PtouchError::Bluetooth(format!("No paired printer at {address}")))?;
     if let Some(other) = matches.next() {
         return Err(PtouchError::Bluetooth(format!(
             "{address} is paired on multiple adapters ({} and {}). Keep the pairing on one adapter to select this printer",
             printer.adapter, other.adapter
         )));
     }
-    if !printer.supported() {
-        return Err(PtouchError::Bluetooth(format!(
-            "The device at {address} does not advertise the PT-P710BT model name"
-        )));
-    }
-    Ok(printer)
+    Ok((printer, printer.link()?))
 }
 
 // Linux sockaddr_rc from net/bluetooth/rfcomm.h. bdaddr_t stores its octets
@@ -107,7 +148,7 @@ struct SockAddrRc {
     channel: u8,
 }
 
-fn rfcomm_address(address: &str, channel: u8) -> Result<SockAddr> {
+fn address_bytes(address: &str) -> Result<[u8; 6]> {
     let invalid =
         || PtouchError::Bluetooth("Expected a Bluetooth address such as AA:BB:CC:DD:EE:FF".into());
     let mut octets = [0; 6];
@@ -122,6 +163,10 @@ fn rfcomm_address(address: &str, channel: u8) -> Result<SockAddr> {
     if parts.next().is_some() {
         return Err(invalid());
     }
+    Ok(octets)
+}
+
+fn rfcomm_address(octets: [u8; 6], channel: u8) -> SockAddr {
     let mut storage = SockAddrStorage::zeroed();
     // SAFETY: SockAddrRc matches Linux's sockaddr_rc ABI. The storage is
     // zeroed and aligned for socket addresses, including the trailing padding.
@@ -130,26 +175,52 @@ fn rfcomm_address(address: &str, channel: u8) -> Result<SockAddr> {
         rc.family = libc::AF_BLUETOOTH as _;
         rc.address = octets;
         rc.channel = channel;
-        Ok(SockAddr::new(storage, size_of::<SockAddrRc>() as _))
+        SockAddr::new(storage, size_of::<SockAddrRc>() as _)
     }
 }
 
-pub(super) struct NativeTransport(Socket);
+pub(super) struct NativeTransport {
+    socket: Arc<Socket>,
+    profile_bus: Option<Connection>,
+}
+
+impl Drop for NativeTransport {
+    fn drop(&mut self) {
+        if let Some(bus) = self.profile_bus.take() {
+            // RequestDisconnection wakes the socket reader. Let BlueZ receive
+            // the reply before the CLI exits and drops the profile registration.
+            bus.graceful_shutdown();
+        }
+    }
+}
 
 impl NativeTransport {
     pub(super) fn paired_devices() -> Result<Vec<(String, String)>> {
-        Ok(inventory()?
+        Ok(inventory(&system_bus()?)?
             .into_iter()
-            .filter(Pairing::supported)
+            .filter(|p| p.link().is_ok())
             .map(|p| (p.name, p.address))
             .collect())
     }
 
     pub(super) fn open(address: &str) -> Result<(Self, ModelProfile)> {
-        let remote = rfcomm_address(address, P710BT_CHANNEL)?;
-        let printers = inventory()?;
-        let printer = select(&printers, address)?;
-        let local = rfcomm_address(&printer.adapter, 0)?;
+        let octets = address_bytes(address)?;
+        let bus = system_bus()?;
+        let printers = inventory(&bus)?;
+        let (printer, link) = select(&printers, address)?;
+        if matches!(link, Link::SerialPort) {
+            let socket = spp::connect(&bus, &printer.path)?;
+            return Ok((
+                Self {
+                    socket,
+                    profile_bus: Some(bus),
+                },
+                ModelProfile::d610bt_bluetooth(),
+            ));
+        }
+
+        let remote = rfcomm_address(octets, P710BT_CHANNEL);
+        let local = rfcomm_address(address_bytes(&printer.adapter)?, 0);
         let socket = connect_when_available(CONNECT_TIMEOUT, |budget| {
             let socket = Socket::new(
                 Domain::from(libc::AF_BLUETOOTH),
@@ -160,7 +231,13 @@ impl NativeTransport {
             socket.connect_timeout(&remote, budget)?;
             Ok(socket)
         })?;
-        Ok((Self(socket), ModelProfile::p710bt_bluetooth()))
+        Ok((
+            Self {
+                socket: Arc::new(socket),
+                profile_bus: None,
+            },
+            ModelProfile::p710bt_bluetooth(),
+        ))
     }
 }
 
@@ -199,10 +276,10 @@ impl Transport for NativeTransport {
     fn send(&self, mut bytes: &[u8], timeout: Duration) -> Result<()> {
         let started = Instant::now();
         while !bytes.is_empty() {
-            self.0
+            self.socket
                 .set_write_timeout(Some(remaining(started, timeout)?))
                 .map_err(|e| io_error("set write timeout", e))?;
-            match self.0.send_with_flags(bytes, libc::MSG_NOSIGNAL) {
+            match self.socket.send_with_flags(bytes, libc::MSG_NOSIGNAL) {
                 Ok(0) => return Err(PtouchError::Bluetooth("RFCOMM closed during write".into())),
                 Ok(n) => bytes = &bytes[n..],
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -215,10 +292,10 @@ impl Transport for NativeTransport {
     fn receive(&self, buf: &mut [u8], timeout: Duration) -> Result<usize> {
         let started = Instant::now();
         loop {
-            self.0
+            self.socket
                 .set_read_timeout(Some(remaining(started, timeout)?))
                 .map_err(|e| io_error("set read timeout", e))?;
-            match (&self.0).read(buf) {
+            match (&*self.socket).read(buf) {
                 Ok(0) => return Err(PtouchError::Bluetooth("RFCOMM peer disconnected".into())),
                 Ok(n) => return Ok(n),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

@@ -74,6 +74,46 @@ pub struct DeviceInfo {
     pub flags: DeviceFlags,
 }
 
+/// An owned snapshot from one idle status request.
+///
+/// Only [`status`](Self::status) comes from the printer. The active model and
+/// transport determine the capabilities and how to interpret cassette width.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrinterInfo {
+    /// Model selected when opening the connection.
+    pub model_name: &'static str,
+    /// Print resolution in dots per inch.
+    pub dpi: u16,
+    /// Dots per raster line, including unprinted padding.
+    pub raster_width_px: u16,
+    /// Capabilities and protocol options for this connection.
+    pub flags: DeviceFlags,
+    /// Whether the driver can leave tape in place between labels.
+    pub supports_chain: bool,
+    /// Whether the driver can request a cut before printing.
+    pub supports_precut: bool,
+    /// Complete reply, including any error or power-off indication.
+    /// Only a silent USB PT-E550W can produce `None`.
+    pub status: Option<crate::PrinterStatus>,
+    /// Printable dots across the installed tape, if known.
+    pub tape_width_px: Option<u16>,
+    /// Cassette dimensions from the model's tape table. The PT-P300BT
+    /// has a verified print width but no verified margin.
+    pub tape: Option<crate::TapeInfo>,
+}
+
+pub(crate) const PT_D610BT: DeviceInfo = DeviceInfo {
+    vid: 0x04f9,
+    pid: 0x20e1,
+    name: "PT-D610BT",
+    max_px: 128,
+    dpi: 180,
+    flags: DeviceFlags::P700_INIT
+        .union(DeviceFlags::USE_INFO_CMD)
+        .union(DeviceFlags::HAS_PRECUT)
+        .union(DeviceFlags::D460BT_MAGIC),
+};
+
 pub(crate) const PT_P710BT: DeviceInfo = DeviceInfo {
     vid: 0x04f9,
     pid: 0x20af,
@@ -317,17 +357,7 @@ static DEVICE_TABLE: &[DeviceInfo] = &[
         dpi: 180,
         flags: DeviceFlags::RASTER_PACKBITS,
     },
-    DeviceInfo {
-        vid: 0x04f9,
-        pid: 0x20e1,
-        name: "PT-D610BT",
-        max_px: 128,
-        dpi: 180,
-        flags: DeviceFlags::P700_INIT
-            .union(DeviceFlags::USE_INFO_CMD)
-            .union(DeviceFlags::HAS_PRECUT)
-            .union(DeviceFlags::D460BT_MAGIC),
-    },
+    PT_D610BT,
     PT_P710BT,
     DeviceInfo {
         vid: 0x04f9,

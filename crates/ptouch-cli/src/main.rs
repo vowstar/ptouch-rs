@@ -18,12 +18,12 @@ use log::debug;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ptouch_core::BluetoothDevice;
-use ptouch_core::PrinterStatus;
 use ptouch_core::device::{self, DeviceFlags, DeviceInfo};
 use ptouch_core::error::PtouchError;
 use ptouch_core::protocol::PrintQuality;
 use ptouch_core::tape;
 use ptouch_core::transport::{PtouchDevice, UsbLocation};
+use ptouch_core::{PrinterInfo, PrinterStatus};
 
 use ptouch_render::bitmap::LabelBitmap;
 use ptouch_render::document::{self, LabelDocument};
@@ -67,7 +67,7 @@ enum Commands {
         #[arg(long)]
         probe: bool,
     },
-    /// List paired PT-P710BT printers on Linux or paired devices on macOS
+    /// List supported paired printers on Linux or all paired devices on macOS
     BluetoothList,
     /// Show how to open the label editor
     Gui,
@@ -83,7 +83,7 @@ struct PrintArgs {
     #[arg(long, value_name = "INSTANCE_ID", conflicts_with_all = ["bluetooth", "usb"])]
     usbprint: Option<String>,
 
-    /// Print over Bluetooth to a paired Linux PT-P710BT or macOS PT-P300BT
+    /// Print to a paired PT-P710BT or PT-D610BT on Linux, or PT-P300BT on macOS
     #[arg(long, value_name = "ADDRESS")]
     bluetooth: Option<String>,
 
@@ -102,7 +102,7 @@ struct PrintArgs {
     set: Vec<String>,
 
     /// Print one label per CSV row ('-' for stdin). Headers name the placeholders.
-    /// USB printers and the Linux PT-P710BT finish after the last copy unless --chain is set.
+    /// USB and Linux Bluetooth printers finish after the last copy unless --chain is set.
     /// With --output, include '{n}' for the row number.
     #[arg(long, value_name = "FILE")]
     csv: Option<String>,
@@ -232,11 +232,11 @@ struct InfoArgs {
     #[arg(long, value_name = "INSTANCE_ID", conflicts_with_all = ["bluetooth", "usb"])]
     usbprint: Option<String>,
 
-    /// Read status from a paired PT-P710BT on Linux or PT-P300BT on macOS
+    /// Read status from a paired PT-P710BT or PT-D610BT on Linux, or PT-P300BT on macOS
     #[arg(long, value_name = "ADDRESS")]
     bluetooth: Option<String>,
 
-    /// Enable debug output
+    /// Show the full status frame, raw codes, phase and printer capabilities
     #[arg(long)]
     debug: bool,
 
@@ -340,11 +340,11 @@ impl CliDevice {
         }
     }
 
-    fn probe_status(&mut self) -> Result<Option<PrinterStatus>, PtouchError> {
+    fn query_info(&mut self) -> Result<PrinterInfo, PtouchError> {
         match self {
-            Self::Usb(device) => device.probe_status().map(|status| status.cloned()),
+            Self::Usb(device) => device.query_info(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Bluetooth(device) => device.query_status().map(|status| Some(status.clone())),
+            Self::Bluetooth(device) => device.query_info(),
         }
     }
 
@@ -353,14 +353,6 @@ impl CliDevice {
             Self::Usb(device) => device.status(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.status(),
-        }
-    }
-
-    fn model_name(&self) -> &'static str {
-        match self {
-            Self::Usb(device) => device.device_info().name,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Bluetooth(device) => device.model_name(),
         }
     }
 
@@ -697,9 +689,12 @@ fn validate_vars(
 /// Initialize env_logger with optional debug level.
 fn init_logging(debug: bool) {
     let level = if debug { "debug" } else { "warn" };
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level))
-        .format_timestamp(None)
-        .init();
+    let mut builder =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level));
+    if debug {
+        builder.filter_module("ptouch_core::session", log::LevelFilter::Debug);
+    }
+    builder.format_timestamp(None).init();
 }
 
 // ---------------------------------------------------------------------------
@@ -808,56 +803,100 @@ fn execute_info(args: &InfoArgs) -> Result<(), Box<dyn std::error::Error>> {
         args.usb,
         args.usbprint.as_deref(),
     )?;
-    // A read-only query preserves device errors for display without resetting
-    // the printer or requiring it to be ready for a new print job.
-    let Some(status) = dev.probe_status()? else {
-        println!("Model: {} (USB connected)", dev.model_name());
-        println!("Tape status unavailable. Select the installed TZe width before printing.");
-        dev.close()?;
-        return Ok(());
+    let info = dev.query_info()?;
+    dev.close()?;
+    write_info(
+        &mut io::stdout().lock(),
+        &info,
+        args.bluetooth.is_some(),
+        args.debug,
+    )?;
+    Ok(())
+}
+
+fn write_info(
+    out: &mut impl io::Write,
+    info: &PrinterInfo,
+    bluetooth: bool,
+    debug: bool,
+) -> io::Result<()> {
+    let Some(status) = &info.status else {
+        writeln!(out, "Model: {} (USB connected)", info.model_name)?;
+        return writeln!(
+            out,
+            "Tape status unavailable. Select the installed TZe width before printing."
+        );
     };
 
-    println!("Printer Information");
-    println!("  Model:          {}", dev.model_name());
-    println!("  Status:         {}", status.status_type_name());
-    println!("  Media type:     {}", status.media_type_name());
-    println!("  Media width:    {} mm", status.media_width);
-    println!("  Tape color:     {}", status.tape_color_name());
-    println!("  Text color:     {}", status.text_color_name());
+    writeln!(out, "Printer Information")?;
+    writeln!(out, "  Model:          {}", info.model_name)?;
+    if debug {
+        writeln!(out, "  Model byte:     0x{:02x}", status.model_code)?;
+    }
+    writeln!(out, "  Status:         {}", status.status_type_name())?;
+    writeln!(out, "  Media type:     {}", status.media_type_name())?;
+    writeln!(out, "  Media width:    {} mm", status.media_width)?;
+    writeln!(out, "  Tape color:     {}", status.tape_color_name())?;
+    writeln!(out, "  Text color:     {}", status.text_color_name())?;
 
-    if status.has_error() {
-        println!("  Errors:         {}", status.error_description());
+    if status.has_error() || status.status_type == 2 {
+        writeln!(out, "  Errors:         {}", status.error_description())?;
     }
 
-    let tape_width_px = dev.tape_width_px();
-    let max_px = dev.raster_width_px();
-    let dpi = dev.dpi();
-
-    println!();
-    println!("Tape Details");
-    if let Some(px) = tape_width_px {
-        println!("  Tape width:     {} px", px);
+    writeln!(out)?;
+    writeln!(out, "Tape Details")?;
+    if let Some(px) = info.tape_width_px {
+        writeln!(out, "  Tape width:     {px} px")?;
     } else {
-        println!("  Tape width:     unknown");
+        writeln!(out, "  Tape width:     unknown")?;
     }
-    if args.bluetooth.is_some() {
-        println!("  Raster width:   {} px", max_px);
+    if bluetooth {
+        writeln!(out, "  Raster width:   {} px", info.raster_width_px)?;
     } else {
-        println!("  Max printable:  {} px", max_px);
+        writeln!(out, "  Max printable:  {} px", info.raster_width_px)?;
     }
-    println!("  Resolution:     {} DPI", dpi);
-
-    // Look up tape info by the reported media width. The pixel value from
-    // the transport is clamped to the head width, so it cannot be used as
-    // a reverse lookup key.
-    if args.bluetooth.is_none()
-        && let Some(t) = tape::find_tape(status.media_width, dpi)
-    {
-        println!("  Tape size:      {} mm", t.width_mm);
-        println!("  Margin:         {:.1} mm", t.margin_mm);
+    writeln!(out, "  Resolution:     {} DPI", info.dpi)?;
+    if let Some(tape) = info.tape {
+        writeln!(out, "  Tape size:      {} mm", tape.width_mm)?;
+        writeln!(out, "  Margin:         {:.1} mm", tape.margin_mm)?;
     }
 
-    dev.close()?;
+    if debug {
+        writeln!(out)?;
+        writeln!(out, "Diagnostics")?;
+        writeln!(out, "  Status code:    0x{:02x}", status.status_type)?;
+        writeln!(
+            out,
+            "  Error bytes:    0x{:02x} 0x{:02x}",
+            status.error_info_1, status.error_info_2
+        )?;
+        writeln!(
+            out,
+            "  Media codes:    type 0x{:02x}, tape 0x{:02x}, text 0x{:02x}",
+            status.media_type, status.tape_color, status.text_color
+        )?;
+        writeln!(
+            out,
+            "  Phase:          {} (0x{:02x}, 0x{:04x})",
+            status.phase_description(),
+            status.phase_type,
+            status.phase_number()
+        )?;
+        writeln!(
+            out,
+            "  Notification:   {} (0x{:02x})",
+            status.notification_name(),
+            status.notification_number
+        )?;
+        write!(out, "  Mode:           0x{:02x}", status.mode)?;
+        if let (Some(cut), Some(mirror)) = (status.mode_auto_cut(), status.mode_mirror()) {
+            write!(out, " (auto-cut bit {cut}, mirror bit {mirror})")?;
+        }
+        writeln!(out)?;
+        writeln!(out, "  Profile flags:  {:?}", info.flags)?;
+        writeln!(out, "  Supports chain: {}", info.supports_chain)?;
+        writeln!(out, "  Supports precut: {}", info.supports_precut)?;
+    }
     Ok(())
 }
 
@@ -1448,6 +1487,48 @@ fn print_to_device(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn info_preserves_usb_fallback_unknown_media_and_model_specific_diagnostics() {
+        let mut info = PrinterInfo {
+            model_name: "PT-E550W",
+            dpi: 180,
+            raster_width_px: 128,
+            flags: DeviceFlags::E550W_RASTER,
+            supports_chain: true,
+            supports_precut: true,
+            status: None,
+            tape_width_px: None,
+            tape: None,
+        };
+        let render = |info: &PrinterInfo, debug| {
+            let mut out = Vec::new();
+            write_info(&mut out, info, false, debug).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            render(&info, false),
+            "Model: PT-E550W (USB connected)\nTape status unavailable. Select the installed TZe width before printing.\n"
+        );
+        let mut bytes = [0; 32];
+        bytes[4] = 0x76;
+        bytes[9] = 0x20;
+        bytes[10] = 19;
+        bytes[15] = 0x40;
+        info.model_name = "PT-P710BT";
+        info.flags = device::find_device(device::BROTHER_VENDOR_ID, 0x20af)
+            .unwrap()
+            .flags;
+        info.status = PrinterStatus::from_bytes(&bytes);
+        let normal = render(&info, false);
+        assert!(normal.contains("Tape width:     unknown"));
+        assert!(normal.contains("Max printable:  128 px"));
+        assert!(normal.contains("Overheating"));
+        assert!(!normal.contains("Margin") && !normal.contains("Diagnostics"));
+        let debug = render(&info, true);
+        assert!(debug.contains("auto-cut bit true, mirror bit false"));
+        assert!(debug.contains("0x00 0x20"));
+    }
 
     #[test]
     fn manual_media_width_does_not_change_offline_pixel_width_options() {

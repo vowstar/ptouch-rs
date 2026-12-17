@@ -144,10 +144,14 @@ changes; retain your lock file for reproducible builds.
 | --- | :---: | :---: | :---: |
 | [PT-P300BT](#pt-p300bt) | ✅ | ❓ | ❌ |
 | [PT-P710BT](#pt-p710bt) | ❓ | ✅ | ❌ |
+| [PT-D610BT](#pt-d610bt) | ❓ | ✅ | ❌ |
 
 ✅ Verified on hardware · ❓ Model support and testing needed · ❌ No Bluetooth backend
 
 ## macOS
+
+Contributors with a Mac and a PT-P710BT or PT-D610BT can help add and test
+Bluetooth support for those models.
 
 ### PT-P300BT
 
@@ -199,12 +203,18 @@ ptouch info --bluetooth AA:BB:CC:DD:EE:FF
 ptouch print --bluetooth AA:BB:CC:DD:EE:FF "Hello"
 ```
 
-The PT-P710BT cuts automatically after printing. Use `--chain` to skip the
-final cut or `--precut` to cut before printing.
+Both models cut automatically after printing. In the CLI, use `--chain` to
+skip the final cut or `--precut` to cut before printing.
 
 ### PT-P710BT
 
 The Bluetooth name includes the last four digits of the serial number.
+
+### PT-D610BT
+
+On the printer, select `Home → Settings → Bluetooth → Bluetooth (On/Off) → On`.
+If both devices show a [pairing code](https://support.brother.com/g/b/faqend.aspx?c=us_ot&faqid=faqp00001461_030&lang=en&prod=d610bteus),
+check that the codes match and confirm on both devices.
 
 ## Prebuilt Packages
 
@@ -238,7 +248,7 @@ host's GPU driver.
 
 | Platform | Rust target | Native CI runner | Hardware validation |
 | --- | --- | --- | --- |
-| Linux x64 | `x86_64-unknown-linux-gnu` | `ubuntu-latest` | PT-P710BT Bluetooth discovery, status, single-label printing and final cut confirmed |
+| Linux x64 | `x86_64-unknown-linux-gnu` | `ubuntu-latest` | PT-P710BT and PT-D610BT verified over USB. Bluetooth discovery, status, single-label printing and final cut confirmed on both. |
 | Linux ARM64 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | PT-P710BT acceptance pending |
 | Windows x64 | `x86_64-pc-windows-msvc` | `windows-latest` | Separate from CI |
 | Windows ARM64 | `aarch64-pc-windows-msvc` | `windows-11-arm` | PT-P710BT single-label printing confirmed |
