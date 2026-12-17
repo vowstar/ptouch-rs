@@ -2,7 +2,7 @@
 //! Bluetooth printing with a paired PT-P710BT on Linux or PT-P300BT on macOS.
 //!
 //! This module is gated by the `bluetooth` Cargo feature of `ptouch-core`.
-//! The CLI and GUI enable it automatically on macOS.
+//! The CLI enables it automatically on Linux and macOS, and the GUI on macOS.
 //! USB constructors and discovery are unaffected by Bluetooth support.
 //!
 //! On Linux, pair the printer with BlueZ.
