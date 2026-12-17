@@ -2,7 +2,7 @@
 //! Bluetooth access to paired PT-P710BT and PT-D610BT printers on Linux and PT-P300BT on macOS.
 //!
 //! This module is gated by the `bluetooth` Cargo feature of `ptouch-core`.
-//! The CLI enables it automatically on Linux and macOS, and the GUI on macOS.
+//! The CLI and GUI enable it automatically on Linux and macOS.
 //! USB constructors and discovery are unaffected by Bluetooth support.
 //!
 //! On Linux, pair the printer with BlueZ.
@@ -138,7 +138,8 @@ impl BluetoothDevice {
     pub fn status(&self) -> Option<&PrinterStatus> {
         self.session.status()
     }
-    /// Whether initialization succeeded.
+    /// Whether the session is initialized. A failed transfer or completion
+    /// check clears this flag. A rejected preflight leaves it set.
     pub fn is_initialized(&self) -> bool {
         self.session.is_initialized()
     }
@@ -173,6 +174,21 @@ impl BluetoothDevice {
         self.print_raster_with_options(lines, false, false, PrintQuality::Standard)
     }
 
+    /// Print one label with the default finishing on the tape used for a preview.
+    ///
+    /// Pass the status from [`Self::query_info`]. The final status request
+    /// must match its model, tape width in millimeters, media type and colors.
+    /// Refresh the preview if any of these values change.
+    pub fn print_raster_for_tape(
+        &mut self,
+        lines: &[Vec<u8>],
+        expected: &PrinterStatus,
+    ) -> Result<()> {
+        self.check_raster(lines, Some(expected))?;
+        self.session
+            .print_raster(lines, false, false, PrintQuality::Standard)
+    }
+
     /// Print one label. Supply one full-width raster line per column.
     ///
     /// Set `chain_print` to hold the tape for the next label and `precut` to
@@ -185,6 +201,12 @@ impl BluetoothDevice {
         precut: bool,
         quality: PrintQuality,
     ) -> Result<()> {
+        self.check_raster(lines, None)?;
+        self.session
+            .print_raster(lines, chain_print, precut, quality)
+    }
+
+    fn check_raster(&mut self, lines: &[Vec<u8>], expected: Option<&PrinterStatus>) -> Result<()> {
         if !self.session.is_initialized() {
             return Err(PtouchError::NotInitialized);
         }
@@ -193,6 +215,18 @@ impl BluetoothDevice {
         print_status_is_ready(status)?;
         if status.phase_type != 0 || status.phase_number() != 0 {
             return Err(PtouchError::StatusError("Printer is busy".into()));
+        }
+        if let Some(expected) = expected
+            && (!status.has_usable_media()
+                || status.model_code != expected.model_code
+                || status.media_width != expected.media_width
+                || status.media_type != expected.media_type
+                || status.tape_color != expected.tape_color
+                || status.text_color != expected.text_color)
+        {
+            return Err(PtouchError::StatusError(
+                "Printer or tape changed. Refresh the printer before printing.".into(),
+            ));
         }
         let width = status.media_width;
         if self.tape_width_px().is_none() {
@@ -205,8 +239,7 @@ impl BluetoothDevice {
                 self.model_name()
             )));
         }
-        self.session
-            .print_raster(lines, chain_print, precut, quality)
+        Ok(())
     }
     /// Close the RFCOMM channel.
     ///

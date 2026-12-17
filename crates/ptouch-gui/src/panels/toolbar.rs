@@ -347,15 +347,29 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
                 };
                 let cancellation = ptouch_core::CancellationToken::default();
                 state.cancellation = Some(cancellation.clone());
-                let _ = tx.send(PrinterCommand::Print {
+                let bluetooth = state.printer_target.is_bluetooth();
+                let options = ptouch_core::protocol::JobOptions {
                     media_width: state.tape_width_mm,
-                    raster_lines,
-                    chain_print: !state.auto_cut,
-                    auto_cut: state.auto_cut,
+                    chain_print: !bluetooth && !state.auto_cut,
+                    precut: !bluetooth && state.auto_cut,
                     quality: state.print_quality,
-                    target: state.printer_target.clone(),
-                    cancellation,
-                });
+                };
+                if tx
+                    .send(PrinterCommand::Print {
+                        raster_lines,
+                        options,
+                        bluetooth_status: state.bluetooth_status.clone(),
+                        target: state.printer_target.clone(),
+                        cancellation,
+                    })
+                    .is_err()
+                {
+                    state.cancellation = None;
+                    state.printer_connected = false;
+                    state.status_message =
+                        "Printer connection is unavailable. Restart the program.".into();
+                    return;
+                }
                 state.operation_in_progress = true;
                 state.status_message = "Printing...".into();
             }
@@ -424,10 +438,7 @@ pub(crate) fn apply_layout(state: &mut AppState, document: LabelDocument) -> Res
     if !state.printer_connected {
         state.preview_uses_printer = false;
     }
-    if !state.printer_target.is_bluetooth() || !state.printer_connected {
-        state.tape_width_mm = document.tape_width_mm;
-        state.update_tape_pixels();
-    }
+    state.apply_layout_tape(document.tape_width_mm);
     state.font_name = document.font_name;
     state.font_margin = document.font_margin;
     state.overall_flip_h = document.flip_h;

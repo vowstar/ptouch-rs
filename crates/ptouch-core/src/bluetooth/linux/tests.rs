@@ -399,6 +399,104 @@ fn d610bt_init(peer: &mut UnixStream) {
 }
 
 #[test]
+fn preview_rejects_model_and_cassette_changes_at_the_final_status_request() {
+    for model in [0x76, 0x7c] {
+        for (field, value) in [(4, 0x72), (10, 12), (11, 0), (11, 3), (24, 0x0b), (25, 2)] {
+            let (transport, mut peer) = pair();
+            let mut device = if model == 0x76 {
+                printer(transport)
+            } else {
+                d610bt(transport)
+            };
+            let mut original = status();
+            original[4] = model;
+            let mut preview = original;
+            let mut last = original;
+            if field == 4 {
+                preview[field] = value;
+            } else {
+                last[field] = value;
+            }
+            let script = thread::spawn(move || {
+                expect(&mut peer, &crate::protocol::cmd_init());
+                reply_to_status(&mut peer, &original);
+                expect(&mut peer, b"\x1bi!\x00");
+                reply_to_status(&mut peer, &last);
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            });
+            device.init().unwrap();
+            let expected = crate::PrinterStatus::from_bytes(&preview).unwrap();
+            assert!(matches!(
+                device.print_raster_for_tape(&[vec![0; 16]], &expected),
+                Err(PtouchError::StatusError(message)) if message.contains("Refresh")
+            ));
+            assert!(device.is_initialized());
+            device.close().unwrap();
+            script.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn preview_uses_one_standard_page_and_the_models_completion_signal() {
+    for (mm, p710bt_dots, d610bt_dots) in [
+        (4, 24, 24), // 3.5 mm tape
+        (6, 32, 32),
+        (9, 50, 52),
+        (12, 70, 76),
+        (18, 112, 120),
+        (24, 128, 128),
+    ] {
+        check_preview_page(0x76, mm, p710bt_dots);
+        check_preview_page(0x7c, mm, d610bt_dots);
+    }
+}
+
+fn check_preview_page(model: u8, width: u8, dots: u16) {
+    use crate::protocol::{JobOptions, build_print_job};
+    let (transport, mut peer) = pair();
+    let mut device = if model == 0x76 {
+        printer(transport)
+    } else {
+        d610bt(transport)
+    };
+    let mut frame = status();
+    frame[4] = model;
+    frame[10] = width;
+    let mut line = vec![0; 16];
+    line[8] = 0xa5;
+    let lines = vec![line; 40];
+    let page = build_print_job(
+        &lines,
+        device.flags(),
+        &JobOptions {
+            media_width: width,
+            ..Default::default()
+        },
+    )
+    .concat();
+    assert_eq!(page.last(), Some(&0x1a));
+    let script = thread::spawn(move || {
+        reply_to_status(&mut peer, &frame);
+        expect(&mut peer, &crate::protocol::cmd_init());
+        reply_to_status(&mut peer, &frame);
+        expect(&mut peer, b"\x1bi!\x00");
+        reply_to_status(&mut peer, &frame);
+        expect(&mut peer, &page);
+        frame[18] = if model == 0x76 { 6 } else { 1 };
+        peer.write_all(&frame).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    });
+    let info = device.query_info().unwrap();
+    assert_eq!(info.tape_width_px, Some(dots));
+    let expected = info.status.unwrap();
+    device.init().unwrap();
+    device.print_raster_for_tape(&lines, &expected).unwrap();
+    device.close().unwrap();
+    script.join().unwrap();
+}
+
+#[test]
 fn d610bt_sends_usb_page_bytes_and_waits_for_each_completion() {
     let (transport, mut peer) = pair();
     let marked = [0xa5; 16];

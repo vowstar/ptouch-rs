@@ -75,6 +75,12 @@ fn load_window_icon() -> Option<egui::IconData> {
     })
 }
 
+#[test]
+fn launch_arguments_are_valid() {
+    use clap::CommandFactory;
+    LaunchArgs::command().debug_assert();
+}
+
 fn main() -> std::process::ExitCode {
     #[cfg(windows)]
     {
@@ -82,6 +88,7 @@ fn main() -> std::process::ExitCode {
             std::process::exit(code);
         }
     }
+    #[cfg(target_os = "macos")]
     if let Some(exit_code) = printer_worker::run_bluetooth_helper_from_args() {
         std::process::exit(exit_code);
     }

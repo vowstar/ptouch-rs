@@ -62,6 +62,9 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
     if state.printer_target != old_target {
         state.calibration_enabled = false;
         state.printer_connected = false;
+        state.bluetooth_status = None;
+        state.printer_quality_modes = false;
+        state.print_quality = PrintQuality::Standard;
         state.preview_uses_printer = false;
         state.update_tape_pixels();
         state.mark_dirty();
@@ -71,7 +74,7 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
         state.request_printer_status();
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     if ui
         .add_enabled(
             !state.is_printer_busy() && state.printer_cmd_tx.is_some(),
@@ -91,7 +94,11 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
     let model_text = state.printer_model.as_deref().unwrap_or("Not connected");
     ui.label(format!("Model: {}", model_text));
 
-    let status_text = state.printer_status.as_deref().unwrap_or("Scanning...");
+    let status_text = if state.connecting {
+        "Connecting..."
+    } else {
+        state.printer_status.as_deref().unwrap_or("Scanning...")
+    };
     ui.label(format!("Status: {}", status_text));
     if state.printer_needs_check {
         ui.label("Check the printer before sending another label.");
@@ -195,7 +202,13 @@ fn show_tape_section(ui: &mut egui::Ui, state: &mut AppState) {
 fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
     ui.heading("Print Options");
     ui.add_space(4.0);
-    ui.add_enabled_ui(!state.printer_target.is_bluetooth(), |ui| {
+    if state.printer_target.is_bluetooth() {
+        if cfg!(target_os = "linux") {
+            ui.label("Automatic final cut");
+        } else {
+            ui.label("Manual cutter");
+        }
+    } else {
         ui.horizontal(|ui| {
             let label = if state.auto_cut { "Auto cut" } else { "No cut" };
             ui.label(label);
@@ -205,10 +218,7 @@ fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
             {
                 state.calibration_enabled = false;
             }
-        })
-    });
-    if state.printer_target.is_bluetooth() {
-        ui.label("Manual cutter");
+        });
     }
 
     if state.printer_quality_modes {
@@ -834,6 +844,60 @@ mod tests {
         click_printer(&context, &mut state, "Refresh");
         assert!(rx.try_recv().is_err());
         assert_eq!(state.document().to_toml_string().unwrap(), before);
+    }
+
+    #[test]
+    fn offline_bluetooth_controls_never_start_a_request() {
+        let context = egui::Context::default();
+        let mut state = AppState::default();
+        for label in ["Refresh", "Find Bluetooth printers"] {
+            click_printer(&context, &mut state, label);
+            assert!(!state.is_printer_busy());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bluetooth_selection_polls_only_the_chosen_printer_and_resets_usb_options() {
+        use crate::state::{PrinterCommand, PrinterTarget};
+        let context = egui::Context::default();
+        let target = PrinterTarget::Bluetooth {
+            name: "PT-P710BT5678".into(),
+            address: "AA:BB:CC:DD:EE:03".into(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = AppState {
+            printer_cmd_tx: Some(tx),
+            printer_connected: true,
+            printer_quality_modes: true,
+            print_quality: PrintQuality::Draft,
+            calibration_enabled: true,
+            bluetooth_targets: vec![target.clone()],
+            ..Default::default()
+        };
+        click_printer(&context, &mut state, "USB (automatic)");
+        click_printer(&context, &mut state, "PT-P710BT");
+        assert_eq!(state.printer_target, target);
+        assert!(state.connecting && !state.printer_connected);
+        assert!(!state.printer_quality_modes && !state.calibration_enabled);
+        assert_eq!(state.print_quality, PrintQuality::Standard);
+        assert!(matches!(rx.try_recv(), Ok(PrinterCommand::Poll(t)) if t == target));
+        let frame = printer_frame(&context, &mut state, vec![]);
+        text_position(&frame, "Status: Connecting");
+        let mut options =
+            context.run_ui(Default::default(), |ui| show_print_options(ui, &mut state));
+        options.textures_delta.clear();
+        text_position(&options, "Automatic final cut");
+        click_printer(&context, &mut state, "Refresh");
+        assert!(rx.try_recv().is_err());
+        state.connecting = false;
+        click_printer(&context, &mut state, "PT-P710BT");
+        click_printer(&context, &mut state, "USB (automatic)");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PrinterCommand::Poll(PrinterTarget::Usb))
+        ));
+        assert!(state.auto_cut);
     }
 
     #[test]

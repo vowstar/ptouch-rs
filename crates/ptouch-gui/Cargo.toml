@@ -55,5 +55,8 @@ eframe = { version = "0.36", default-features = false, features = ["wgpu_no_defa
 wgpu = { version = "30.0", default-features = false, features = ["std", "dx12", "wgsl"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 ptouch-core = { path = "../ptouch-core", features = ["bluetooth"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = "5.19"

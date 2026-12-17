@@ -41,7 +41,7 @@ pub enum PrinterTarget {
         model: &'static str,
         verified: bool,
     },
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     Bluetooth {
         name: String,
         address: String,
@@ -66,7 +66,7 @@ impl PrinterTarget {
                 };
                 format!("{model} ({backend}) {instance_id}")
             }
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
             Self::Bluetooth { name, address } => format!("{name} ({address})"),
         }
     }
@@ -83,7 +83,7 @@ impl PrinterTarget {
             Self::Usb | Self::UsbAt(_) => false,
             #[cfg(windows)]
             Self::UsbPrint { .. } => false,
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
             Self::Bluetooth { .. } => true,
         }
     }
@@ -92,17 +92,15 @@ impl PrinterTarget {
 /// Commands sent from the UI thread to the printer worker.
 pub enum PrinterCommand {
     /// Find paired Bluetooth printers supported by this application.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     DiscoverBluetooth,
     /// Poll for a connected printer (query status only, no init).
     Poll(PrinterTarget),
     /// Print raster data.
     Print {
-        media_width: u8,
         raster_lines: Vec<Vec<u8>>,
-        chain_print: bool,
-        auto_cut: bool,
-        quality: PrintQuality,
+        options: ptouch_core::protocol::JobOptions,
+        bluetooth_status: Option<ptouch_core::PrinterStatus>,
         target: PrinterTarget,
         cancellation: ptouch_core::CancellationToken,
     },
@@ -122,11 +120,11 @@ pub struct PrinterEvent {
 
 /// Responses sent from the printer worker back to the UI thread.
 pub enum PrinterResponse {
-    /// Paired PT-P300BT printers found by macOS.
-    #[cfg(any(target_os = "macos", test))]
+    /// Supported printers paired with this computer.
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     BluetoothDevices(Vec<PrinterTarget>),
     /// Bluetooth discovery failed, without changing the USB connection.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     BluetoothDiscoveryError(String),
     /// Detected USB locations for explicit selection.
     UsbDevices(Vec<PrinterTarget>),
@@ -145,6 +143,7 @@ pub enum PrinterResponse {
         dpi: u16,
         quality_modes: bool,
         tape_width_px: u16,
+        bluetooth_status: Option<ptouch_core::PrinterStatus>,
     },
     /// No printer found or previously connected printer lost.
     ConnectionError(String),
@@ -259,7 +258,8 @@ pub struct AppState {
     pub printer_needs_check: bool,
     /// Target selected for polling and printing.
     pub printer_target: PrinterTarget,
-    /// Paired PT-P300BT targets discovered on macOS.
+    /// The Linux Bluetooth reply used to size the current preview.
+    pub bluetooth_status: Option<ptouch_core::PrinterStatus>,
     pub bluetooth_targets: Vec<PrinterTarget>,
     pub bluetooth_discovering: bool,
     pub bluetooth_discovery_error: Option<String>,
@@ -269,7 +269,7 @@ pub struct AppState {
     pub usb_targets: Vec<PrinterTarget>,
     /// Whether the selected printer's status is being requested.
     pub connecting: bool,
-    /// Maximum printable pixels of the last connected printer (0 initially).
+    /// Raster transfer width in dots, including padding outside the printable area.
     pub printer_max_px: u16,
     /// Print resolution of the last connected printer (180 initially).
     /// Kept across disconnects so the canvas does not resize on a
@@ -357,6 +357,7 @@ impl Default for AppState {
             printer_media_error: None,
             printer_needs_check: false,
             printer_target: PrinterTarget::Usb,
+            bluetooth_status: None,
             bluetooth_targets: Vec::new(),
             bluetooth_discovering: false,
             bluetooth_discovery_error: None,
@@ -1675,6 +1676,12 @@ impl AppState {
         self.printer_connected
             && !self.is_printer_busy()
             && self.printer_media_error.is_none()
+            && (!cfg!(target_os = "linux")
+                || !self.printer_target.is_bluetooth()
+                || self
+                    .bluetooth_status
+                    .as_ref()
+                    .is_some_and(|status| status.media_width == self.tape_width_mm))
             && self.printer_device.as_ref().is_none_or(|info| {
                 ptouch_core::tape::find_tape_for_device(self.tape_width_mm, info).is_some()
             })
@@ -1700,6 +1707,7 @@ impl AppState {
             && !self.document_session.is_modified(&self.document());
         let old_geometry = (self.target_dpi(), self.tape_width_mm, self.tape_width_px);
         self.printer_connected = true;
+        self.bluetooth_status = None;
         self.preview_uses_printer = true;
         self.connecting = false;
         self.printer_max_px = info.max_px;
@@ -1754,7 +1762,7 @@ impl AppState {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     pub fn request_bluetooth_discovery(&mut self) {
         if self.is_printer_busy() || self.printer_cmd_tx.is_none() {
             return;
@@ -1775,6 +1783,14 @@ impl AppState {
             self.printer_model = None;
             self.printer_status =
                 Some("Printer connection is unavailable. Restart the program.".into());
+        }
+    }
+
+    /// A connected Bluetooth printer supplies both the width and the printable area.
+    pub fn apply_layout_tape(&mut self, width_mm: u8) {
+        if !self.printer_target.is_bluetooth() || !self.printer_connected {
+            self.tape_width_mm = width_mm;
+            self.update_tape_pixels();
         }
     }
 
@@ -1826,13 +1842,12 @@ impl AppState {
         let generation = self.editor_generation;
         self.document_version = doc.version;
         self.elements = doc.elements;
-        self.tape_width_mm = doc.tape_width_mm;
         self.design_dpi = doc.dpi;
         self.font_name = doc.font_name;
         self.font_margin = doc.font_margin;
         self.overall_flip_h = doc.flip_h;
         self.overall_flip_v = doc.flip_v;
-        self.update_tape_pixels();
+        self.apply_layout_tape(doc.tape_width_mm);
         self.validate_selection();
         if same_content {
             self.editor_generation = generation;
