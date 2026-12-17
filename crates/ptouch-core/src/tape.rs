@@ -60,29 +60,23 @@ static TZE_RASTER_TAPES: &[TapeInfo] = &[
 
 /// TZe widths supported by a specific USB printer.
 pub fn supported_tapes_for_device(info: &crate::DeviceInfo) -> &'static [TapeInfo] {
-    if info.flags.uses_tze_page_settings() {
+    supported_tapes_for_profile(info.flags, info.dpi)
+}
+
+pub(crate) fn supported_tapes_for_profile(
+    flags: crate::DeviceFlags,
+    dpi: u16,
+) -> &'static [TapeInfo] {
+    if flags.uses_tze_page_settings() {
         TZE_RASTER_TAPES
     } else {
-        supported_tapes(info.dpi)
+        supported_tapes(dpi)
     }
 }
 
 /// Resolve a USB printer's TZe printable area without changing generic layouts.
 pub fn find_tape_for_device(width_mm: u8, info: &crate::DeviceInfo) -> Option<TapeInfo> {
-    supported_tapes_for_device(info)
-        .iter()
-        .find(|tape| tape.width_mm == width_mm)
-        .map(|tape| TapeInfo {
-            pixels: tape.pixels.min(info.max_px),
-            ..*tape
-        })
-}
-
-pub(crate) fn tze_raster_pixels(width_mm: u8) -> Option<u16> {
-    TZE_RASTER_TAPES
-        .iter()
-        .find(|tape| tape.width_mm == width_mm)
-        .map(|tape| tape.pixels)
+    crate::model::ModelProfile::from(info).tape_info(width_mm)
 }
 
 /// Tape print areas for 180 dpi printers.
@@ -224,6 +218,8 @@ mod tests {
         }
         assert!(find_tape_for_device(36, e550w).is_none());
         let legacy = crate::device::find_device(0x04f9, 0x201a).unwrap();
+        assert_eq!(supported_tapes_for_device(legacy), supported_tapes(180));
+        assert_eq!(supported_tapes_for_device(e550w), TZE_RASTER_TAPES);
         assert_eq!(find_tape_for_device(12, legacy).unwrap().pixels, 76);
         assert_eq!(tape_pixels(12, 180), Some(76));
     }

@@ -10,7 +10,7 @@
 use crate::session::{PrinterSession, Transport};
 use crate::{
     CancellationToken,
-    device::{self, DeviceFlags, DeviceInfo},
+    device::{self, DeviceFlags, DeviceInfo, PrinterInfo},
     error::{PtouchError, Result},
     protocol,
     status::PrinterStatus,
@@ -319,11 +319,20 @@ impl PtouchDevice {
     pub fn init(&mut self) -> Result<()> {
         self.session.init()
     }
-    /// Query status without resetting the printer.
+    /// Request one status frame while idle, without initializing the printer.
+    /// The snapshot retains device errors and power-off reports. A silent
+    /// PT-E550W returns a snapshot without status or cassette dimensions.
+    /// Invalid replies and transport failures return an error.
+    pub fn query_info(&mut self) -> Result<PrinterInfo> {
+        self.session.query_info()
+    }
+    /// Query status without resetting the printer. A missing reply is an error.
     pub fn query_status(&mut self) -> Result<&PrinterStatus> {
         self.session.query_status()
     }
     /// Probe status without reset, allowing an absent PT-E550W status reply.
+    /// This media probe rejects PT-E550W faults. Use [`Self::query_info`]
+    /// to inspect the full reply in that case.
     pub fn probe_status(&mut self) -> Result<Option<&PrinterStatus>> {
         self.session.probe_status()
     }

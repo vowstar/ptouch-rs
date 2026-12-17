@@ -29,7 +29,7 @@ pub mod transport;
 #[cfg(all(feature = "bluetooth", any(target_os = "linux", target_os = "macos")))]
 pub use bluetooth::BluetoothDevice;
 pub use control::CancellationToken;
-pub use device::{DeviceFlags, DeviceInfo};
+pub use device::{DeviceFlags, DeviceInfo, PrinterInfo};
 pub use error::{PtouchError, Result};
 pub use protocol::PrintQuality;
 pub use session::PrintOutcome;

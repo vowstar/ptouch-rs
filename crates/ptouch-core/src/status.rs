@@ -18,7 +18,13 @@ pub const STATUS_PACKET_SIZE: usize = 32;
 
 /// Parsed printer status from a 32-byte status packet.
 ///
-/// Field layout matches the Brother P-Touch status protocol.
+/// The field names follow the Brother P-Touch status protocol. Their meanings
+/// vary by model. The [PT-E550W, PT-P750W and PT-P710BT reference](https://download.brother.com/welcome/docp100064/cv_pte550wp750wp710bt_eng_raster_102.pdf#page=28)
+/// reserves bytes 6, 7, 14, 30 and 31 and fixes bytes 12, 13, 16 and 23 at zero.
+/// Bytes 26 through 29 have no documented bit assignments. Keep these bytes
+/// for diagnostics. A zero does not establish battery charge, print density
+/// or a hardware setting. The PT-D610BT has no verified mapping for these
+/// fields, its power timers or Bluetooth preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrinterStatus {
     /// Print head mark (byte 0).
@@ -33,9 +39,9 @@ pub struct PrinterStatus {
     pub model_code: u8,
     /// Country code (byte 5).
     pub country_code: u8,
-    /// Battery level (byte 6).
+    /// Raw battery level field (byte 6).
     pub battery_level: u8,
-    /// Extended error byte (byte 7).
+    /// Raw extended error field (byte 7).
     pub extended_error: u8,
     /// Error info 1 (byte 8).
     pub error_info_1: u8,
@@ -49,11 +55,11 @@ pub struct PrinterStatus {
     pub num_colors: u8,
     /// Fonts (byte 13).
     pub fonts: u8,
-    /// Japanese fonts (byte 14).
+    /// Raw Japanese fonts field (byte 14).
     pub japanese_fonts: u8,
     /// Mode (byte 15).
     pub mode: u8,
-    /// Density (byte 16).
+    /// Raw density field (byte 16).
     pub density: u8,
     /// Media length in millimeters (byte 17).
     pub media_length: u8,
@@ -73,17 +79,17 @@ pub struct PrinterStatus {
     pub tape_color: u8,
     /// Text color info (byte 25).
     pub text_color: u8,
-    /// Hardware settings 1 (byte 26).
+    /// Raw hardware settings 1 field (byte 26).
     pub hw_settings_1: u8,
-    /// Hardware settings 2 (byte 27).
+    /// Raw hardware settings 2 field (byte 27).
     pub hw_settings_2: u8,
-    /// Hardware settings 3 (byte 28).
+    /// Raw hardware settings 3 field (byte 28).
     pub hw_settings_3: u8,
-    /// Hardware settings 4 (byte 29).
+    /// Raw hardware settings 4 field (byte 29).
     pub hw_settings_4: u8,
-    /// Hardware settings 5 (byte 30).
+    /// Raw hardware settings 5 field (byte 30).
     pub hw_settings_5: u8,
-    /// Hardware settings 6 (byte 31).
+    /// Raw hardware settings 6 field (byte 31).
     pub hw_settings_6: u8,
 }
 
@@ -174,67 +180,115 @@ impl PrinterStatus {
         self.error_info_1 != 0 || self.error_info_2 != 0
     }
 
-    /// Describe the error bits as a human-readable string.
+    fn uses_p710bt_status_table(&self) -> bool {
+        matches!(self.model_code, 0x66 | 0x68 | 0x76)
+    }
+
+    /// Describe the error bits using the model's status table.
+    ///
+    /// On the models covered by the [`PrinterStatus`] raster reference,
+    /// bit 5 of byte 9 means overheating. Unused bits retain their masks.
     pub fn error_description(&self) -> String {
         let mut errors = Vec::new();
-
-        // Error info 1 bits
-        if self.error_info_1 & 0x01 != 0 {
-            errors.push("No media");
+        let p710 = self.uses_p710bt_status_table();
+        let first = [
+            "No media",
+            "End of media",
+            "Cutter jam",
+            "Weak battery",
+            "Printer in use",
+            "Printer turned off",
+            "High-voltage adapter",
+            "Fan motor error",
+        ];
+        let second = [
+            "Replace media",
+            "Expansion buffer full",
+            "Communication error",
+            "Communication buffer full",
+            "Cover open",
+            if p710 { "Overheating" } else { "Cancel key" },
+            "Media cannot be fed",
+            "System error",
+        ];
+        for (byte, value, labels, used) in [
+            (8, self.error_info_1, first, 0x4d),
+            (9, self.error_info_2, second, 0x31),
+        ] {
+            let known = if p710 { used } else { 0xff };
+            for (bit, label) in labels.iter().enumerate() {
+                if value & known & (1 << bit) != 0 {
+                    errors.push((*label).to_owned());
+                }
+            }
+            let unknown = value & !known;
+            if unknown != 0 {
+                errors.push(format!(
+                    "Unknown error bits in byte {byte} (0x{unknown:02x})"
+                ));
+            }
         }
-        if self.error_info_1 & 0x02 != 0 {
-            errors.push("End of media");
-        }
-        if self.error_info_1 & 0x04 != 0 {
-            errors.push("Cutter jam");
-        }
-        if self.error_info_1 & 0x08 != 0 {
-            errors.push("Weak battery");
-        }
-        if self.error_info_1 & 0x10 != 0 {
-            errors.push("Printer in use");
-        }
-        if self.error_info_1 & 0x20 != 0 {
-            errors.push("Printer turned off");
-        }
-        if self.error_info_1 & 0x40 != 0 {
-            errors.push("High-voltage adapter");
-        }
-        if self.error_info_1 & 0x80 != 0 {
-            errors.push("Fan motor error");
-        }
-
-        // Error info 2 bits
-        if self.error_info_2 & 0x01 != 0 {
-            errors.push("Replace media");
-        }
-        if self.error_info_2 & 0x02 != 0 {
-            errors.push("Expansion buffer full");
-        }
-        if self.error_info_2 & 0x04 != 0 {
-            errors.push("Communication error");
-        }
-        if self.error_info_2 & 0x08 != 0 {
-            errors.push("Communication buffer full");
-        }
-        if self.error_info_2 & 0x10 != 0 {
-            errors.push("Cover open");
-        }
-        if self.error_info_2 & 0x20 != 0 {
-            errors.push("Cancel key");
-        }
-        if self.error_info_2 & 0x40 != 0 {
-            errors.push("Media cannot be fed");
-        }
-        if self.error_info_2 & 0x80 != 0 {
-            errors.push("System error");
-        }
-
         if errors.is_empty() {
-            "No errors".to_string()
+            if self.status_type == 2 {
+                "Printer reported an unspecified error".to_owned()
+            } else {
+                "No errors".to_owned()
+            }
         } else {
             errors.join(", ")
         }
+    }
+
+    /// Combine the high and low phase bytes in wire order.
+    pub fn phase_number(&self) -> u16 {
+        u16::from_be_bytes([self.phase_number_hi, self.phase_number_lo])
+    }
+
+    /// Describe the phase type and number together. Zero can also indicate
+    /// an unused phase field. Only a phase change can confirm receive readiness.
+    pub fn phase_description(&self) -> &'static str {
+        match (self.phase_type, self.phase_number()) {
+            (0, 0) => "Waiting to receive",
+            (0, 1) if self.uses_p710bt_status_table() => "Feeding",
+            (1, 0) => "Printing",
+            (1, 20) if self.uses_p710bt_status_table() => "Cover open while receiving",
+            _ => "Unknown phase",
+        }
+    }
+
+    /// Describe byte 22. The manual cutter notifications apply to the PT-E310BT.
+    /// Check [`Self::status_type`] for a notification event (0x05).
+    pub fn notification_name(&self) -> &'static str {
+        match self.notification_number {
+            0 => "None",
+            1 if self.uses_p710bt_status_table() => "Cover open",
+            2 if self.uses_p710bt_status_table() => "Cover closed",
+            0x0b if self.model_code == 0x7d => "Waiting for manual cut",
+            0x0c if self.model_code == 0x7d => "Manual cut finished",
+            _ => "Unknown notification",
+        }
+    }
+
+    /// Auto-cut bit in the echoed `ESC i M` command on the PT-E550W, PT-P750W
+    /// and PT-P710BT. A zero mode can mean no command was sent. Other models
+    /// return `None`.
+    pub fn mode_auto_cut(&self) -> Option<bool> {
+        self.uses_p710bt_status_table()
+            .then_some(self.mode & 0x40 != 0)
+    }
+
+    /// Mirror bit in the same command echo as [`Self::mode_auto_cut`].
+    pub fn mode_mirror(&self) -> Option<bool> {
+        self.uses_p710bt_status_table()
+            .then_some(self.mode & 0x80 != 0)
+    }
+
+    pub(crate) fn is_status_response(&self) -> bool {
+        matches!(self.status_type, 0 | 2 | 4) || self.has_error()
+    }
+
+    pub(crate) fn has_usable_media(&self) -> bool {
+        self.media_width > 0 && !matches!(self.media_type, 0 | 0xff) && self.error_info_1 & 1 == 0
     }
 
     /// Get the human-readable media type name.
@@ -266,10 +320,6 @@ impl PrinterStatus {
         }
     }
 
-    /// Returns true when the printer can receive the next page.
-    ///
-    /// Brother reports this as a phase change to the editing state with
-    /// phase number zero ("Waiting to receive").
     /// The printer has fed the tape and waits for it to be cut (notification
     /// 0x0B, PT-E310BT manual cutter).
     pub fn is_cut_wait_started(&self) -> bool {
@@ -281,11 +331,9 @@ impl PrinterStatus {
         self.status_type == 0x05 && self.notification_number == 0x0C
     }
 
+    /// Whether a phase change confirms the printer can receive the next page.
     pub fn is_waiting_to_receive(&self) -> bool {
-        self.status_type == 0x06
-            && self.phase_type == 0x00
-            && self.phase_number_hi == 0x00
-            && self.phase_number_lo == 0x00
+        self.status_type == 0x06 && self.phase_type == 0 && self.phase_number() == 0
     }
 }
 
@@ -364,6 +412,75 @@ pub fn text_color_name(text_color: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn documented_error_masks_and_mode_echo_are_model_specific() {
+        let mut status = PrinterStatus::from_bytes(&[0; 32]).unwrap();
+        status.error_info_1 = 0xff;
+        status.error_info_2 = 0xff;
+        for model in [0x66, 0x68, 0x76] {
+            status.model_code = model;
+            assert_eq!(
+                status.error_description(),
+                "No media, Cutter jam, Weak battery, High-voltage adapter, Unknown error bits in byte 8 (0xb2), Replace media, Cover open, Overheating, Unknown error bits in byte 9 (0xce)"
+            );
+            for (mode, cut, mirror) in [
+                (0, false, false),
+                (0x40, true, false),
+                (0x80, false, true),
+                (0xc1, true, true),
+            ] {
+                status.mode = mode;
+                assert_eq!(status.mode_auto_cut(), Some(cut));
+                assert_eq!(status.mode_mirror(), Some(mirror));
+                assert_eq!(status.to_bytes()[15], mode);
+            }
+        }
+        status.model_code = 0x7c;
+        assert_eq!(status.mode_auto_cut(), None);
+        assert_eq!(status.mode_mirror(), None);
+        assert!(status.error_description().contains("Cancel key"));
+        assert!(status.error_description().contains("End of media"));
+        status.error_info_1 = 0;
+        status.error_info_2 = 0;
+        assert_eq!(status.error_description(), "No errors");
+    }
+
+    #[test]
+    fn phases_notifications_and_unknown_codes_keep_the_wire_values() {
+        let mut status = PrinterStatus::from_bytes(&[0; 32]).unwrap();
+        status.model_code = 0x76;
+        for (phase, number, description) in [
+            (0, 0_u16, "Waiting to receive"),
+            (0, 1, "Feeding"),
+            (1, 0, "Printing"),
+            (1, 20, "Cover open while receiving"),
+            (1, 0x0114, "Unknown phase"),
+            (0xfe, 0, "Unknown phase"),
+        ] {
+            status.phase_type = phase;
+            [status.phase_number_hi, status.phase_number_lo] = number.to_be_bytes();
+            assert_eq!(status.phase_number(), number);
+            assert_eq!(status.phase_description(), description);
+        }
+        for (model, code, name) in [
+            (0x76, 0, "None"),
+            (0x76, 1, "Cover open"),
+            (0x76, 2, "Cover closed"),
+            (0x7d, 11, "Waiting for manual cut"),
+            (0x7d, 12, "Manual cut finished"),
+            (0x76, 11, "Unknown notification"),
+            (0x7c, 0xfe, "Unknown notification"),
+        ] {
+            status.model_code = model;
+            status.notification_number = code;
+            assert_eq!(status.notification_name(), name);
+            assert_eq!(status.to_bytes()[22], code);
+        }
+        status.tape_color = 0x0b;
+        assert_eq!(status.tape_color_name(), "Unknown tape color");
+        assert_eq!(status.to_bytes()[24], 0x0b);
+    }
 
     #[test]
     fn test_parse_status() {

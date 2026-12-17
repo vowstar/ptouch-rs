@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Bluetooth printing with a paired PT-P710BT on Linux or PT-P300BT on macOS.
+//! Bluetooth access to paired PT-P710BT and PT-D610BT printers on Linux and PT-P300BT on macOS.
 //!
 //! This module is gated by the `bluetooth` Cargo feature of `ptouch-core`.
 //! The CLI enables it automatically on Linux and macOS, and the GUI on macOS.
@@ -30,9 +30,10 @@ use linux::NativeTransport;
 use macos::NativeTransport;
 
 use crate::{
+    device::{DeviceFlags, PrinterInfo},
     error::{PtouchError, Result},
     protocol::PrintQuality,
-    session::PrinterSession,
+    session::{PrinterSession, print_status_is_ready},
     status::PrinterStatus,
 };
 
@@ -94,7 +95,7 @@ impl BluetoothDevice {
     /// Open an already-paired printer by its colon-separated Bluetooth address.
     ///
     /// Call from the main thread on macOS. On Linux the address must match a
-    /// PT-P710BT paired on a single adapter. Call [`Self::init`] before printing.
+    /// printer paired on a single adapter. Call [`Self::init`] before printing.
     pub fn open(address: &str) -> Result<Self> {
         let (transport, profile) = NativeTransport::open(address)?;
         Ok(Self {
@@ -108,6 +109,10 @@ impl BluetoothDevice {
     /// Resolution in dots per inch.
     pub fn dpi(&self) -> u16 {
         self.session.profile.dpi
+    }
+    /// Capabilities and protocol options for the active Bluetooth connection.
+    pub fn flags(&self) -> DeviceFlags {
+        self.session.flags()
     }
     /// Raster transfer width, distinct from the printable tape width.
     pub fn raster_width_px(&self) -> u16 {
@@ -137,17 +142,28 @@ impl BluetoothDevice {
     pub fn is_initialized(&self) -> bool {
         self.session.is_initialized()
     }
-    /// Initialize the selected model and read its tape status.
+    /// Initialize the selected model and check its identity and tape status.
     pub fn init(&mut self) -> Result<()> {
         self.session.init()
     }
-    /// Query status without resetting the printer.
+    /// Request one status frame while idle, without initializing the printer.
+    /// The snapshot retains device errors and power-off reports. Missing,
+    /// malformed or mismatched replies and transport failures return an error.
+    pub fn query_info(&mut self) -> Result<PrinterInfo> {
+        self.session.query_info()
+    }
+    /// Probe status without reset. Bluetooth requires a reply, so success
+    /// always contains a status, even when the printer reports a fault.
+    pub fn probe_status(&mut self) -> Result<Option<&PrinterStatus>> {
+        self.session.probe_status()
+    }
+    /// Query status without resetting the printer. Includes device faults.
     pub fn query_status(&mut self) -> Result<&PrinterStatus> {
         self.session.query_status()
     }
     /// Print one standard-quality label with the model's default finishing.
     ///
-    /// The PT-P710BT feeds and cuts at the end.
+    /// The PT-P710BT and PT-D610BT request a final cut.
     /// The PT-P300BT has a manual cutter. For this model, only a completion
     /// notification confirms the job.
     ///
@@ -174,7 +190,8 @@ impl BluetoothDevice {
         }
         // Refresh readiness and media before constructing a new job.
         let status = self.session.query_status()?;
-        if status.phase_type != 0 {
+        print_status_is_ready(status)?;
+        if status.phase_type != 0 || status.phase_number() != 0 {
             return Err(PtouchError::StatusError("Printer is busy".into()));
         }
         let width = status.media_width;

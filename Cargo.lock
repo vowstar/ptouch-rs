@@ -3161,6 +3161,7 @@ dependencies = [
  "ptouch-core",
  "ptouch-render",
  "serde_json",
+ "zbus",
 ]
 
 [[package]]
