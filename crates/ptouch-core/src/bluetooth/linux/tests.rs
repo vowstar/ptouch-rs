@@ -254,6 +254,7 @@ fn init(peer: &mut UnixStream) {
 fn printer(transport: NativeTransport) -> BluetoothDevice {
     BluetoothDevice {
         session: PrinterSession::new(transport, ModelProfile::p710bt_bluetooth()),
+        initialized_tape: None,
     }
 }
 
@@ -362,6 +363,7 @@ fn d610bt_status(kind: u8) -> [u8; 32] {
 fn d610bt(transport: NativeTransport) -> BluetoothDevice {
     BluetoothDevice {
         session: PrinterSession::new(transport, ModelProfile::d610bt_bluetooth()),
+        initialized_tape: None,
     }
 }
 

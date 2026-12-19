@@ -205,6 +205,61 @@ fn d610bt_layout_prints_once_with_a_final_cut() {
 }
 
 #[test]
+fn cli_stops_before_sending_a_page_when_the_tape_changes() {
+    let bluez = Bluez::start();
+    let first = usb_page(
+        "A",
+        protocol::JobOptions {
+            media_width: 12,
+            chain_print: true,
+            ..Default::default()
+        },
+    );
+    for (field, value, after_first) in [
+        (10, 6, false),
+        (11, 0, false),
+        (10, 6, true),
+        (11, 3, true),
+        (24, 1, true),
+        (25, 8, true),
+    ] {
+        let child = bluez.cli(&[
+            "print",
+            "--bluetooth",
+            ADDRESS,
+            "--layout",
+            LAYOUT,
+            "--set",
+            "port1=A",
+            "--set",
+            "port2=2",
+            "--set",
+            "port3=3",
+            "--copies",
+            "2",
+            "--job-timeout",
+            "2",
+        ]);
+        let mut peer = bluez.peer();
+        init(&mut peer);
+        if after_first {
+            reply(&mut peer, 0x7c);
+            expect(&mut peer, &first);
+            peer.write_all(&status(0x7c, 1)).unwrap();
+        }
+        expect(&mut peer, b"\x1biS");
+        let mut changed = status(0x7c, 0);
+        changed[field] = value;
+        peer.write_all(&changed).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        let (out, error) = result(child, false);
+        assert!(error.contains("Printer or tape changed"), "{error}");
+        assert!(!out.contains("Printed"));
+        assert!(bluez.peers.try_recv().is_err());
+    }
+}
+
+#[test]
 fn padded_label_with_no_completion_times_out_without_replay() {
     let bluez = Bluez::start();
     let child = bluez.cli(&[

@@ -65,6 +65,8 @@ requires_sync::<ptouch_core::BluetoothDevice>();
 )]
 pub struct BluetoothDevice {
     session: PrinterSession<NativeTransport>,
+    // Completion notifications replace the session status between copies.
+    initialized_tape: Option<PrinterStatus>,
 }
 
 /// A Bluetooth device paired with this computer.
@@ -100,6 +102,7 @@ impl BluetoothDevice {
         let (transport, profile) = NativeTransport::open(address)?;
         Ok(Self {
             session: PrinterSession::new(transport, profile),
+            initialized_tape: None,
         })
     }
     /// Model name, independent of USB identifiers.
@@ -143,9 +146,13 @@ impl BluetoothDevice {
     pub fn is_initialized(&self) -> bool {
         self.session.is_initialized()
     }
-    /// Initialize the selected model and check its identity and tape status.
+    /// Initialize the printer and remember the tape for all copies and rows.
+    /// After changing tape, initialize again and render for the new dimensions.
     pub fn init(&mut self) -> Result<()> {
-        self.session.init()
+        self.initialized_tape = None;
+        self.session.init()?;
+        self.initialized_tape = self.session.status().cloned();
+        Ok(())
     }
     /// Request one status frame while idle, without initializing the printer.
     /// The snapshot retains device errors and power-off reports. Missing,
@@ -216,13 +223,15 @@ impl BluetoothDevice {
         if status.phase_type != 0 || status.phase_number() != 0 {
             return Err(PtouchError::StatusError("Printer is busy".into()));
         }
-        if let Some(expected) = expected
-            && (!status.has_usable_media()
-                || status.model_code != expected.model_code
-                || status.media_width != expected.media_width
-                || status.media_type != expected.media_type
-                || status.tape_color != expected.tape_color
-                || status.text_color != expected.text_color)
+        let expected = expected
+            .or(self.initialized_tape.as_ref())
+            .ok_or(PtouchError::NotInitialized)?;
+        if !status.has_usable_media()
+            || status.model_code != expected.model_code
+            || status.media_width != expected.media_width
+            || status.media_type != expected.media_type
+            || status.tape_color != expected.tape_color
+            || status.text_color != expected.text_color
         {
             return Err(PtouchError::StatusError(
                 "Printer or tape changed. Refresh the printer before printing.".into(),

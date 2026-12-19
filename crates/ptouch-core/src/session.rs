@@ -865,6 +865,7 @@ where
     F: FnMut(&mut [u8], Duration) -> Result<usize>,
 {
     let start = Instant::now();
+    let mut reply = None;
     loop {
         while let Some(packet) = frames.pop() {
             let status = parse_status_packet(&packet, "Invalid Bluetooth status header")?;
@@ -874,18 +875,39 @@ where
                 if status.status_type == 1 {
                     return Ok(status);
                 }
-            } else if status.is_status_response() {
+            } else if status.has_error() || matches!(status.status_type, 2 | 4) {
                 return Ok(status);
+            } else if status.status_type == 0 {
+                // P300BT keeps this buffer for completion. The raster models
+                // start a new reader after sending the page, so first check
+                // notifications that arrived with the reply for faults.
+                if profile.dialect == Dialect::P300Bt {
+                    return Ok(status);
+                }
+                reply = Some(status);
             }
+        }
+        if frames.len() == 0
+            && let Some(status) = reply.take()
+        {
+            return Ok(status);
         }
         let remaining = timeout
             .checked_sub(start.elapsed())
             .filter(|d| !d.is_zero())
             .ok_or(PtouchError::Timeout)?;
-        // A larger receive buffer deliberately permits coalesced notifications.
+        // Finish a partial trailing notification without starting another one.
         let mut bytes = [0u8; STATUS_PACKET_SIZE * 4];
-        match receive(&mut bytes, remaining.min(PRINT_STATUS_POLL_TIMEOUT)) {
-            Ok(n) if n > bytes.len() => {
+        let limit = if reply.is_some() {
+            STATUS_PACKET_SIZE - frames.len()
+        } else {
+            bytes.len()
+        };
+        match receive(
+            &mut bytes[..limit],
+            remaining.min(PRINT_STATUS_POLL_TIMEOUT),
+        ) {
+            Ok(n) if n > limit => {
                 return Err(PtouchError::StatusError(
                     "Transport returned more bytes than the receive buffer".into(),
                 ));
@@ -1435,6 +1457,37 @@ mod tests {
                 .iter()
                 .all(|cmd| cmd == &protocol::cmd_status_request())
         );
+    }
+
+    #[test]
+    fn bluetooth_raster_queries_keep_faults_that_follow_an_idle_reply() {
+        for profile in [
+            ModelProfile::p710bt_bluetooth(),
+            ModelProfile::d610bt_bluetooth(),
+        ] {
+            let mut idle = p300bt_packet(0, 0);
+            idle[4] = profile.status_model.unwrap();
+            idle[11] = 1;
+            let mut ready = idle;
+            ready[18] = 6;
+            let mut fault = idle;
+            fault[18] = 2;
+            fault[9] = 0x10;
+            for prefix in 1..=STATUS_PACKET_SIZE {
+                let mut session = PrinterSession::new(ScriptedTransport::new(), profile);
+                let mut chunks = vec![[idle.as_slice(), &ready, &fault[..prefix]].concat()];
+                if prefix < STATUS_PACKET_SIZE {
+                    chunks.push(fault[prefix..].to_vec());
+                }
+                session.transport.status_chunks.replace(Some(chunks));
+                let error = session.init().unwrap_err();
+                assert!(
+                    matches!(error, PtouchError::StatusError(ref s) if s.contains("Cover open"))
+                );
+                assert!(!session.is_initialized());
+                assert_eq!(session.transport.writes.borrow().len(), 2);
+            }
+        }
     }
 
     #[test]
