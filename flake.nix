@@ -184,6 +184,8 @@
                 inherit cargoArtifacts;
                 # The Bluetooth tests start a private dbus-daemon.
                 nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.dbus ];
+                # The sandbox lacks the /etc/dbus-1/session.conf expected by --session.
+                PTOUCH_TEST_DBUS_CONFIG = "${pkgs.dbus}/share/dbus-1/session.conf";
                 # The sandbox has no fontconfig setup; fontdb reads
                 # FONTCONFIG_FILE, so point it at a config with one font family
                 # for the ptouch-render text tests
