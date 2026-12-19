@@ -139,9 +139,15 @@ pub struct Bluez {
 
 impl Bluez {
     pub fn start() -> Self {
+        let mut command = Command::new("dbus-daemon");
+        if let Some(config) = std::env::var_os("PTOUCH_TEST_DBUS_CONFIG") {
+            command.arg("--config-file").arg(config);
+        } else {
+            command.arg("--session");
+        }
         let mut daemon = Daemon(
-            Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address=1"])
+            command
+                .args(["--nofork", "--print-address=1"])
                 .stdout(Stdio::piped())
                 .spawn()
                 .expect("Linux Bluetooth integration tests require dbus-daemon on PATH"),
@@ -149,8 +155,8 @@ impl Bluez {
         let address = BufReader::new(daemon.0.stdout.take().unwrap())
             .lines()
             .next()
-            .unwrap()
-            .unwrap();
+            .expect("dbus-daemon exited without printing its private bus address")
+            .expect("failed to read the private bus address from dbus-daemon");
         let registration = Registration::default();
         let bus = Builder::address(address.as_str())
             .unwrap()
