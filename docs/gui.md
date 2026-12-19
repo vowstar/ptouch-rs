@@ -1,0 +1,77 @@
+# Label editor
+
+[Project home](../README.md) · [All guides](../README.md#guides)
+
+Open the editor from your application menu or run `ptouch-gui`.
+Use `ptouch-gui --offline` to edit and export without opening or polling devices.
+Offline previews use the saved design DPI.
+
+## Design a label
+
+1. Select the tape width. With a connected printer, select **Refresh** to read the cassette.
+2. Select **Add Text** and enter your text. Use **Insert Symbol** to add a symbol.
+3. Drag the text into place. Select **Add Image** to include a logo.
+4. Use **File > Save** to save a `.ptl` layout with the images embedded.
+5. Select **File > Export Image** to save a preview, or **Print** to send the label.
+
+To open a Brother P-touch Editor design, see [Import Brother files](layouts.md#import-brother-files).
+To use a paired printer, see [Bluetooth printing](bluetooth.md).
+
+## Files and shortcuts
+
+Use File to make, open, save or export a layout. Ctrl+S saves to the current
+file. Ctrl+Shift+S saves to another file. Use Cmd on macOS.
+File > Open Recent keeps your last ten opened or saved layouts across restarts.
+
+Elements has its own scroll area and fixed action buttons. The Up and Down keys
+select rows in the list. Ctrl+scroll zooms around the pointer on the canvas.
+
+Open **Info** for the version and a short editing guide.
+
+## Layout tools
+
+- [Move, rotate and repeat objects](layouts.md#free-layout-and-precise-patch-panel-labels) or set exact positions in millimeters.
+- [Add shapes and overlays](layouts.md#shapes-layers-and-overlays) or adjust the drawing order.
+- [Format part of a text object](layouts.md#rich-text-within-one-object) or mirror a single object or the entire label.
+- [Add frames, vertical text, tables and barcodes](layouts.md#frames-vertical-text-tables-and-barcodes).
+
+## Print options
+
+On supported USB printers, you can feed and cut tape without printing.
+Models with quality modes support high resolution (360 × 720 dpi) and draft (360 × 180 dpi).
+Bluetooth printing uses standard quality.
+
+## Print or export a range
+
+In Print Options, select Range and set Start and End. The values use the preview
+X ruler after label mirrors. Print and Export corrected image apply any enabled
+calibration after the range. Export Image uses the range without calibration.
+New and Open select Entire label.
+Range settings remain editable during printing. A submitted print keeps the
+range captured when Print was clicked.
+
+For command-line examples, see [print or export a range](cli.md#print-or-export-a-range).
+
+## Optional print-position calibration
+
+Open **Print Options > Position calibration** to apply a correction in millimeters.
+Positive values add leading blank space. Negative values remove leading
+blank space. The editor rejects a correction that clips printed content. Correction
+is rounded to the output DPI and moves all label content together. It cannot
+remove a printer's mechanical feed margin.
+
+Calibration starts disabled and resets when choosing another connection. Save
+named profiles for individual printers and cut modes. **Default** disables the
+correction. **Export profile** writes a TOML file for CLI use, and **Export
+corrected image** previews the applied correction without printing. Layout files
+and the ordinary design export retain their original coordinates.
+
+See [CLI calibration](cli.md#calibration) to use an exported profile.
+
+## Launch options
+
+`ptouch-gui --help` lists launch options, and `ptouch-gui --version` prints the
+version. Both work without a display or printer connection.
+
+`ptouch-gui --smoke-test` renders three frames and exits without starting the
+printer worker. This mode requires a working display and graphics context.

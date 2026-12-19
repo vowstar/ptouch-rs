@@ -1,0 +1,158 @@
+# Command line
+
+[Project home](../README.md) · [All guides](../README.md#guides)
+
+Run `ptouch --help` to list commands or `ptouch print --help` for print options.
+From the extracted Windows ZIP folder, use `.\cli\ptouch.exe` in place of `ptouch`.
+Printing uses USB unless you specify a [Bluetooth address](bluetooth.md).
+
+## Print and export
+
+For offline text or image export, use `-o` with `-w` to set the printable height in pixels.
+A saved layout already includes the tape width and design DPI.
+
+```sh
+# Print text
+ptouch print "Hello World"
+
+# Multi-line text
+ptouch print "Line 1" "Line 2"
+
+# Print with options
+ptouch print "Label" -f "DejaVu Sans" -s 32 -a center
+
+# Print image (PNG, JPEG, BMP, SVG, etc.)
+ptouch print -i logo.png
+
+# Text + image + cut mark
+ptouch print "Name" -i photo.png -c
+
+# Mirror the whole label left-right (e.g. clear tape read from the back)
+ptouch print "MIRROR" --flip-h
+
+# Export to image file (no printer needed, format from extension)
+ptouch print "Preview" -o label.png -w 76
+ptouch print "Preview" -o label.bmp -w 76
+
+# Print a layout designed in the GUI (images are embedded in the file)
+ptouch print --layout label.ptl
+
+# Render a layout to an image without a printer (uses the saved tape width)
+ptouch print --layout label.ptl -o label.png
+
+# Convert a Brother P-touch Editor 5.x .lbx file to a native .ptl layout
+ptouch import label.lbx -o label.ptl
+
+# Print or export a .lbx file directly (auto-detected by extension)
+ptouch print --layout label.lbx -o label.png
+
+# Show printer info
+ptouch info
+
+# List supported models
+ptouch list
+```
+
+For device selection, see [USB diagnostics](troubleshooting.md#usb-diagnostics-and-device-selection).
+See [Import Brother files](layouts.md#import-brother-files) for sheet selection and conversion limits.
+
+## Print or export a range
+
+Specify the start and end positions in millimeters on the preview X ruler.
+The range applies after label mirroring and before calibration.
+
+```sh
+ptouch print --layout label.ptl --range 10 30
+ptouch print --layout label.ptl --range 10 30 -o section.png
+```
+
+If a CSV row is too short, the program stops the job and keeps earlier output.
+
+## Calibration
+
+Use an [exported profile](gui.md#optional-print-position-calibration) or a single offset in millimeters.
+
+```sh
+ptouch print --layout ports.ptl --calibration desk-printer.toml
+ptouch print --layout ports.ptl --offset-mm 1.5 --output corrected.png
+```
+
+Omitting both options preserves the existing print behavior, including device
+margin commands. A direct offset and a profile are mutually exclusive. CLI
+exports, copies and CSV rows use the same correction at their output DPI.
+
+## Layout templates and batch printing
+
+You can use `{{name}}` placeholders in text, table cells and barcode data.
+The editor shows and saves the placeholders. Supply values in the CLI with
+`--set` or a CSV file. Try the [patch panel example](layouts.md#patch-panel-example)
+for a complete template and an offline preview command.
+CLI substitution retains fixed allocations and content transforms.
+Content-sized v7 allocations remeasure the replacement text and reflow their sequence.
+
+USB and Linux Bluetooth printers print CSV rows and their copies as one
+strip by default. Only the final copy of the last row requests a final feed and
+cut. `--chain` keeps the strip open. USB models with manual cutters, such as
+the PT-1230PC, need manual cutting after feeding. The macOS PT-P300BT feeds
+each copy separately for manual cutting.
+
+The CLI looks ahead one row when printing a strip. If a later row fails to
+parse or render, it finishes the last valid row according to `--chain` and
+reports the error. A printer communication error stops the batch. Check the
+last label before submitting it again.
+
+```sh
+# See which placeholders a layout declares
+ptouch print --layout badge.ptl --list-vars
+
+# Fill placeholders for a single label
+ptouch print --layout badge.ptl --set name=Alice --set id=A001
+
+# Use the CSV headers as placeholder names and print one label per row
+ptouch print --layout badge.ptl --csv people.csv
+
+# Batch to image files instead of a printer ({n} is the row number)
+ptouch print --layout badge.ptl --csv people.csv -o 'badge-{n}.png'
+
+# CSV from stdin, with a constant value applied to every row
+cat people.csv | ptouch print --layout badge.ptl --csv - --set dept=Eng
+```
+
+If the reported tape changes, Bluetooth printing stops before sending the next label.
+Check the cassette and the last printed row before resuming.
+
+## Print options
+
+| Flag | Long | Description |
+|------|------|-------------|
+| | `TEXT...` | Text lines (max 4) |
+| `-l` | `--layout` | Print a `.ptl` or `.lbx` file and ignore ad hoc content flags |
+| | `--set` | Set a layout placeholder, `KEY=VALUE` (repeatable) |
+| | `--csv` | Batch-print one label per CSV row (`-` for stdin) |
+| | `--list-vars` | List the placeholders a layout declares, then exit |
+| | `--allow-missing` | Render placeholders with no value as blank |
+| `-i` | `--image` | Image file path |
+| `-o` | `--output` | Export to image file instead of printing |
+| `-f` | `--font` | Font name (defaults to DejaVuSans) |
+| `-s` | `--size` | Font size in points (auto if omitted) |
+| `-m` | `--margin` | Top/bottom margin in pixels |
+| `-a` | `--align` | Align text to the left, center or right |
+| `-w` | `--tape-width` | Force tape width in pixels (with `-o`) |
+| `-c` | `--cut` | Add cut mark |
+| `-p` | `--pad` | Add padding in pixels |
+| | `--flip-h` | Mirror the whole label left-right (horizontal) |
+| | `--flip-v` | Mirror the whole label top-bottom (vertical) |
+| | `--chain` | Skip final feed/cut (chained labels) |
+| | `--precut` | Cut before the label |
+| | `--binarize` | Choose `auto`, `threshold` or `dither` |
+| | `--copies` | Number of copies |
+| | `--quality` | `standard`, `high` or `draft` on supported models |
+| | `--range START_MM END_MM` | Print or export a ruler interval |
+| | `--calibration FILE` | Apply a saved TOML calibration profile |
+| | `--offset-mm MM` | Set a direct position correction |
+| | `--media-width MM` | Select the installed TZe width if a USB PT-E550W does not report it |
+| | `--usb BUS:ADDRESS` | Select a USB device from `ptouch doctor` |
+| | `--usbprint INSTANCE_ID` | Select a Windows USBPRINT device |
+| | `--bluetooth ADDRESS` | Select a [paired Bluetooth printer](bluetooth.md) |
+| | `--job-timeout` | Maximum seconds to send and confirm one label (alias `--timeout`) |
+| | `--debug` | Enable debug output |

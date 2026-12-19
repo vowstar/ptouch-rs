@@ -1,0 +1,65 @@
+# Bluetooth printing
+
+[Project home](../README.md) · [All guides](../README.md#guides)
+
+The editor and CLI default to USB. Pair the printer in your system settings
+before selecting it in ptouch-rs. Windows supports [USB](windows.md) only.
+
+## Linux
+
+Use ptouch-rs 0.17.0 or later and pair the printer in your desktop's Bluetooth settings.
+Linux uses BlueZ to list paired printers.
+If two adapters have the same pairing, keep it on the adapter you want to use.
+
+For the **PT-P710BT**, the Bluetooth name includes the last four digits of the serial number.
+
+On the **PT-D610BT**, select **Home > Settings > Bluetooth > Bluetooth (On/Off) > On**.
+If both devices show a [pairing code](https://support.brother.com/g/b/faqend.aspx?c=us_ot&faqid=faqp00001461_030&lang=en&prod=d610bteus),
+check that the codes match and confirm on both devices.
+The printer must advertise the Serial Port Profile.
+
+Both models have automatic cutters. The CLI requests a final cut by default.
+Use `--chain` to skip that cut or `--precut` to request a cut before printing.
+See [CSV batches and copies](cli.md#layout-templates-and-batch-printing).
+
+## macOS
+
+Pair the PT-P300BT in Bluetooth settings. Allow Bluetooth access for the editor
+or the terminal that runs the CLI. No serial device node or Python package is required.
+
+Use 12 mm tape. The printer has 64 printable dots centered in a 128-dot raster at 180 dpi.
+The driver rejects other widths and marks outside this area. Cut each label by hand.
+The CLI rejects `--chain`, `--precut` and non-standard quality modes before connecting.
+
+The editor runs Bluetooth operations in a separate process.
+See the [Rust API notes](api.md#macos-bluetooth) for native connection handling.
+
+## Print from the editor
+
+1. Select **Find Bluetooth printers** and choose the printer under **Connection**.
+2. Select **Refresh** after waking the printer or changing the tape.
+3. Check the tape width and preview, then select **Print**.
+
+## Print from the CLI
+
+Run `ptouch bluetooth-list` and replace the example address with your printer's address.
+On macOS the list includes other paired devices. Select a PT-P300BT.
+
+```sh
+ptouch bluetooth-list
+ptouch info --bluetooth AA:BB:CC:DD:EE:FF
+ptouch print --bluetooth AA:BB:CC:DD:EE:FF "Hello"
+```
+
+Use `ptouch info --bluetooth AA:BB:CC:DD:EE:FF --debug` for raw status codes.
+For an example that uses Cargo, see [building from source](building.md#run-from-source).
+
+## If a job stops
+
+The CLI checks the cassette before each copy and CSV row. If the reported tape width,
+type or colors change, it stops before sending the next page. Check the installed tape and the last
+printed label before restarting the job.
+
+If the printer does not confirm completion, check the output before you print again.
+The application does not automatically resend a label. Wait for the printer to stop.
+If the editor shows **Printer has stopped**, select it to refresh the status.
