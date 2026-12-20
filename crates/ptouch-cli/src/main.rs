@@ -186,7 +186,7 @@ struct PrintArgs {
     #[arg(long, value_name = "FILE")]
     calibration: Option<String>,
 
-    /// Cut before label
+    /// Request a cut before each label, even on USB models with unverified precut support
     #[arg(long)]
     precut: bool,
 
@@ -273,6 +273,23 @@ fn validate_selected_media(
     Ok(())
 }
 
+fn usb_precut_warning(args: &PrintArgs, device: &DeviceInfo) -> Option<String> {
+    if !args.precut || args.output.is_some() {
+        return None;
+    }
+    // Some manual-cutter profiles also set HAS_PRECUT for the mode command.
+    let model = device.name;
+    match model {
+        "PT-1230PC" | "PT-D410" | "PT-D450" | "PT-D460BT" | "PT-E310BT" => Some(format!(
+            "The {model} has a manual cutter. Cut the tape by hand after printing."
+        )),
+        _ if !device.flags.contains(DeviceFlags::HAS_PRECUT) => {
+            Some(format!("Precut support is unverified on the {model}."))
+        }
+        _ => None,
+    }
+}
+
 /// The printer selected by the CLI. USB remains the default target.
 enum CliDevice {
     Usb(PtouchDevice),
@@ -325,7 +342,11 @@ impl CliDevice {
         match self {
             Self::Usb(device) => {
                 device.set_job_timeout(timeout)?;
-                device.prepare_print(manual_width)
+                device.prepare_print(manual_width)?;
+                if let Some(message) = usb_precut_warning(args, device.device_info()) {
+                    eprintln!("WARN: {message}");
+                }
+                Ok(())
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => {
@@ -419,7 +440,10 @@ impl PrintDevice for CliDevice {
         quality: PrintQuality,
     ) -> Result<(), PtouchError> {
         match self {
-            Self::Usb(device) => device.print_raster(lines, chain_print, precut, quality),
+            Self::Usb(device) if precut => {
+                device.print_raster_with_precut(lines, chain_print, quality)
+            }
+            Self::Usb(device) => device.print_raster(lines, chain_print, false, quality),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => {
                 device.print_raster_with_options(lines, chain_print, precut, quality)
@@ -1452,9 +1476,8 @@ fn print_to_device(
     let total_copies = args.copies.max(1);
     for copy_idx in 0..total_copies {
         let is_last = is_last_row && copy_idx == total_copies - 1;
-        // Chain intermediate copies (no cut between copies), and intermediate
-        // CSV rows (no cut between labels in a batch).
-        // Very last copy of the very last row: chain only if user requested --chain.
+        // Defer the final feed until the last copy of the last row.
+        // A requested precut still applies to every copy.
         let chain_print = dev.supports_chain() && (args.chain || !is_last);
 
         debug!(
@@ -2613,6 +2636,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingPrinter {
         commands: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+        precuts: Vec<bool>,
         model: TestModel,
         print_calls: usize,
         fail_print_at: Option<usize>,
@@ -2636,6 +2660,7 @@ mod tests {
             quality: PrintQuality,
         ) -> Result<(), PtouchError> {
             self.print_calls += 1;
+            self.precuts.push(precut);
             self.raster_lengths.push(lines.len());
             if self.fail_print_at == Some(self.print_calls) {
                 return Err(PtouchError::Timeout);
@@ -2727,6 +2752,49 @@ mod tests {
                 rows
             );
             assert_eq!(*printer.commands.borrow(), expected);
+        }
+    }
+
+    #[test]
+    fn usb_precut_warnings_distinguish_manual_and_unverified_models() {
+        let warning = |pid, args: &[&str]| {
+            let device = device::find_device(device::BROTHER_VENDOR_ID, pid).unwrap();
+            usb_precut_warning(&batch_args(args), device)
+        };
+        assert!(warning(0x2074, &["--precut"]).is_none());
+        assert!(warning(0x205f, &[]).is_none());
+        assert!(warning(0x205f, &["--precut", "-o", "label.png"]).is_none());
+        assert!(
+            warning(0x205f, &["--precut"])
+                .unwrap()
+                .contains("unverified")
+        );
+        for pid in [0x202c, 0x20df, 0x2073, 0x20e0, 0x2201] {
+            assert!(
+                warning(pid, &["--precut"])
+                    .unwrap()
+                    .contains("manual cutter")
+            );
+        }
+    }
+
+    #[test]
+    fn precut_applies_to_each_copy_and_csv_row() {
+        for (precut, chain) in [(false, false), (true, false), (true, true)] {
+            let mut flags = vec!["--copies", "2"];
+            if precut {
+                flags.push("--precut");
+            }
+            if chain {
+                flags.push("--chain");
+            }
+            let args = batch_args(&flags);
+            let mut printer = RecordingPrinter::default();
+            let rows = csv_labels("name\nAdapters\nCables\n");
+            assert_eq!(emit_batch(rows, &args, 128, Some(&mut printer)).unwrap(), 2);
+            assert_eq!(printer.precuts, [precut; 4]);
+            let last = if chain { 0x0c } else { 0x1a };
+            assert_eq!(*printer.commands.borrow(), [0x0c, 0x0c, 0x0c, last]);
         }
     }
 
