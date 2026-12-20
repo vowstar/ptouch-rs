@@ -4,7 +4,7 @@
 //! Brother P-Touch printer protocol library.
 //!
 //! This crate handles printer discovery, command construction, status parsing,
-//! and raster data transmission over USB or Bluetooth.
+//! and raster data transmission over USB, Bluetooth or a local network.
 //!
 //! USB support is built in. The optional `bluetooth` feature exposes the
 //! Bluetooth API on Linux and macOS. The CLI and GUI enable it automatically.
@@ -20,6 +20,7 @@ pub mod control;
 pub mod device;
 pub mod diagnostics;
 pub mod error;
+pub mod network;
 pub mod protocol;
 pub mod status;
 pub mod tape;

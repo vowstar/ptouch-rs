@@ -191,6 +191,7 @@ impl PrinterStatus {
     pub fn error_description(&self) -> String {
         let mut errors = Vec::new();
         let p710 = self.uses_p710bt_status_table();
+        let p900w = self.model_code == b'o';
         let first = [
             "No media",
             "End of media",
@@ -207,15 +208,29 @@ impl PrinterStatus {
             "Communication error",
             "Communication buffer full",
             "Cover open",
-            if p710 { "Overheating" } else { "Cancel key" },
-            "Media cannot be fed",
+            if p710 || p900w {
+                "Overheating"
+            } else {
+                "Cancel key"
+            },
+            if p900w {
+                "Black marking not detected"
+            } else {
+                "Media cannot be fed"
+            },
             "System error",
         ];
         for (byte, value, labels, used) in [
             (8, self.error_info_1, first, 0x4d),
             (9, self.error_info_2, second, 0x31),
         ] {
-            let known = if p710 { used } else { 0xff };
+            let known = if p710 {
+                used
+            } else if p900w && byte == 8 {
+                0x4f // PT-P900W raster reference, error information 1
+            } else {
+                0xff
+            };
             for (bit, label) in labels.iter().enumerate() {
                 if value & known & (1 << bit) != 0 {
                     errors.push((*label).to_owned());
