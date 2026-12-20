@@ -513,6 +513,31 @@ mod tests {
     use ptouch_render::text::TextRenderer;
 
     #[test]
+    fn usb_auto_cut_requests_precut_and_no_cut_chains_the_page() {
+        for auto_cut in [true, false] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut bitmap = ptouch_render::bitmap::LabelBitmap::new(80, 76);
+            bitmap.set_pixel(10, 3, true);
+            let mut state = AppState {
+                auto_cut,
+                printer_connected: true,
+                printer_max_px: 128,
+                preview_bitmap: Some(bitmap),
+                printer_cmd_tx: Some(tx),
+                ..Default::default()
+            };
+            state.add_text();
+            state.needs_rerender = false;
+            execute_action(&mut state, ToolbarAction::Print);
+            let PrinterCommand::Print { options, .. } = rx.try_recv().unwrap() else {
+                panic!("expected print");
+            };
+            assert_eq!(options.precut, auto_cut);
+            assert_eq!(options.chain_print, !auto_cut);
+        }
+    }
+
+    #[test]
     fn print_calibration_matches_shared_output_without_editing_the_layout() {
         for offset in [None, Some(1.0), Some(-0.4), Some(-10.0)] {
             let (tx, rx) = std::sync::mpsc::channel();
