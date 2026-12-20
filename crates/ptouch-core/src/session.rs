@@ -520,6 +520,29 @@ impl<T: Transport> PrinterSession<T> {
         precut: bool,
         quality: protocol::PrintQuality,
     ) -> Result<()> {
+        self.print_raster_job(lines, chain_print, precut, quality, self.profile.flags)
+    }
+
+    /// An explicit USB request applies only to this page. Keep the profile
+    /// unchanged for status queries and subsequent automatic cutter choices.
+    pub(crate) fn print_raster_with_precut(
+        &mut self,
+        lines: &[Vec<u8>],
+        chain_print: bool,
+        quality: protocol::PrintQuality,
+    ) -> Result<()> {
+        let flags = self.profile.flags | DeviceFlags::HAS_PRECUT;
+        self.print_raster_job(lines, chain_print, true, quality, flags)
+    }
+
+    fn print_raster_job(
+        &mut self,
+        lines: &[Vec<u8>],
+        chain_print: bool,
+        precut: bool,
+        quality: protocol::PrintQuality,
+        job_flags: DeviceFlags,
+    ) -> Result<()> {
         if !self.initialized {
             return Err(PtouchError::NotInitialized);
         }
@@ -583,7 +606,7 @@ impl<T: Transport> PrinterSession<T> {
             quality,
         };
 
-        let job = self.build_job(lines, &opts);
+        let job = protocol::build_print_page(lines, job_flags, &opts, self.next_page);
         info!(
             "Print job: model={}, tape={}mm, input_lines={}, length={:.2}mm, dpi={}, quality={:?}, wire_bytes={}, final={:02x?}",
             self.profile.name,
@@ -618,10 +641,6 @@ impl<T: Transport> PrinterSession<T> {
         result
     }
 
-    fn build_job(&self, lines: &[Vec<u8>], opts: &protocol::JobOptions) -> Vec<Vec<u8>> {
-        protocol::build_print_page(lines, self.profile.flags, opts, self.next_page)
-    }
-
     /// Feed tape forward and cut.
     ///
     /// Prints a minimal blank strip (a few blank raster lines) then
@@ -652,7 +671,7 @@ impl<T: Transport> PrinterSession<T> {
             ..protocol::JobOptions::default()
         };
 
-        let job = self.build_job(&lines, &opts);
+        let job = protocol::build_print_page(&lines, self.profile.flags, &opts, self.next_page);
         let started = Instant::now();
         if let Err(error) = self.send_job(job) {
             self.initialized = false;
@@ -2182,6 +2201,43 @@ mod tests {
         assert_eq!(session.tape_width_px(), Some(76));
         assert!(session.is_initialized());
     }
+    #[test]
+    fn explicit_usb_precut_does_not_change_the_profile_or_later_jobs() {
+        let device = crate::device::find_device(0x04f9, 0x202d).unwrap(); // PT-2430PC
+        assert!(!device.flags.contains(DeviceFlags::HAS_PRECUT));
+        let mut session = PrinterSession::new(ScriptedTransport::new(), device.into());
+        session.init().unwrap();
+        let lines = [vec![0x80; 16]];
+        let quality = protocol::PrintQuality::Standard;
+        for explicit in [true, false] {
+            session.transport.writes.borrow_mut().clear();
+            session
+                .transport
+                .reads
+                .borrow_mut()
+                .push_back(status_packet(1, 0).to_vec());
+            if explicit {
+                session
+                    .print_raster_with_precut(&lines, true, quality)
+                    .unwrap();
+            } else {
+                // The editor still requests automatic cutting through the profile.
+                session.print_raster(&lines, false, true, quality).unwrap();
+            }
+            let writes = session.transport.writes.borrow();
+            let cuts = writes
+                .iter()
+                .filter(|cmd| cmd.as_slice() == [0x1b, 0x69, 0x4d, 0x40])
+                .count();
+            assert_eq!(cuts, usize::from(explicit));
+            assert_eq!(
+                writes.last().unwrap(),
+                &[if explicit { 0x0c } else { 0x1a }]
+            );
+            assert_eq!(session.flags(), device.flags);
+        }
+    }
+
     #[test]
     fn usb_session_keeps_plain_job_and_reports_unknown_completion() {
         let mut session = usb_session(DeviceFlags::NONE);

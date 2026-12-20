@@ -366,6 +366,18 @@ impl PtouchDevice {
         self.session
             .print_raster(lines, chain_print, precut, quality)
     }
+    /// Send the precut command for this USB page even if the profile lacks
+    /// [`DeviceFlags::HAS_PRECUT`]. Use only on an explicit user request.
+    /// Print completion does not confirm that the cutter operated.
+    pub fn print_raster_with_precut(
+        &mut self,
+        lines: &[Vec<u8>],
+        chain_print: bool,
+        quality: protocol::PrintQuality,
+    ) -> Result<()> {
+        self.session
+            .print_raster_with_precut(lines, chain_print, quality)
+    }
     /// Feed tape forward and cut.
     pub fn feed_and_cut(&mut self) -> Result<()> {
         self.session.feed_and_cut()
