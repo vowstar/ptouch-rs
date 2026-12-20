@@ -141,13 +141,45 @@ fn request(
     Ok((bus, receiver))
 }
 
+fn is_transient_bluez_busy(err: &zbus::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("inprogress")
+        || msg.contains("alreadyexists")
+        || msg.contains("br-connection-busy")
+        || msg.contains("br-connection-canceled")
+        || msg.contains("resource temporarily unavailable")
+        || msg.contains("device or resource busy")
+        || msg.contains("software caused connection abort")
+}
+
 pub(super) fn connect(
     bus: &Connection,
     device: &OwnedObjectPath,
 ) -> Result<(Connection, Arc<Socket>)> {
     let started = Instant::now();
-    let (profile_bus, receiver) = request(bus, device)
-        .map_err(|e| PtouchError::Bluetooth(format!("BlueZ Serial Port connection failed: {e}")))?;
+    let (profile_bus, receiver) = loop {
+        match request(bus, device) {
+            Ok(pair) => break pair,
+            Err(e) if is_transient_bluez_busy(&e) => {
+                let Some(rem) = CONNECT_TIMEOUT.checked_sub(started.elapsed()) else {
+                    return Err(PtouchError::Bluetooth(format!(
+                        "BlueZ Serial Port connection failed: {e}"
+                    )));
+                };
+                if rem <= std::time::Duration::from_millis(150) {
+                    return Err(PtouchError::Bluetooth(format!(
+                        "BlueZ Serial Port connection failed: {e}"
+                    )));
+                }
+                std::thread::sleep(rem.min(std::time::Duration::from_millis(350)));
+            }
+            Err(e) => {
+                return Err(PtouchError::Bluetooth(format!(
+                    "BlueZ Serial Port connection failed: {e}"
+                )));
+            }
+        }
+    };
     let socket = receiver
         .recv_timeout(CONNECT_TIMEOUT.saturating_sub(started.elapsed()))
         .map_err(|e| match e {

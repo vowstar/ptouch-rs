@@ -469,6 +469,7 @@ pub(crate) fn submit(state: &mut AppState, network_job: NetworkJob) {
             chain_print: usb && !state.auto_cut,
             precut: usb && state.auto_cut,
             quality: state.print_quality,
+            ..Default::default()
         };
         if tx
             .send(PrinterCommand::Print {

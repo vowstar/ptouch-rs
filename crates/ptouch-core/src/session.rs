@@ -132,6 +132,15 @@ impl<T: Transport> PrinterSession<T> {
         self.initialized
     }
 
+    /// True after sending a chained intermediate page on a `HOST_CUT_MODE`
+    /// printer (PT-E560BT). Per Brother's E560BT Raster Reference §6.4,
+    /// subsequent pages follow `Phase change: Waiting to receive` directly
+    /// without injecting an intermediate `ESC i S` status query.
+    #[cfg(any(test, feature = "bluetooth"))]
+    pub(crate) fn is_mid_chain(&self) -> bool {
+        self.next_page && self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE)
+    }
+
     /// Send raw bytes through the selected transport.
     pub fn send(&self, data: &[u8]) -> Result<()> {
         self.cancellation.check()?;
@@ -170,8 +179,12 @@ impl<T: Transport> PrinterSession<T> {
         // Flush any stale data from previous sessions
         self.flush_input()?;
 
-        // Send the init command (100 zeros + ESC @)
+        // Send the init command (200 zeros + ESC @ on E560BT per manual §2.1;
+        // 100 zeros + ESC @ on legacy raster devices).
         match self.profile.dialect {
+            Dialect::Raster if self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE) => {
+                self.send(&protocol::cmd_init_e560bt())?;
+            }
             Dialect::Raster => self.send(&protocol::cmd_init())?,
             Dialect::P300Bt => self.send(&p300bt::cmd_init())?,
         }
@@ -192,10 +205,14 @@ impl<T: Transport> PrinterSession<T> {
             self.prepared_width_mm = Some(status.media_width);
         }
 
+        // HOST_CUT_MODE (PT-E560BT) sends `ESC i ! 00` right after `ESC i a 01`
+        // at the start of each page (manual §2.1 & §2.2.3), after all `ESC i S`
+        // preflight queries complete.
         if self
             .profile
             .flags
             .contains(DeviceFlags::AUTO_STATUS_NOTIFICATION)
+            && !self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE)
         {
             // Enable the phase changes used by the post-print readiness handshake.
             self.send(&protocol::cmd_auto_status_notification(true))?;
@@ -366,15 +383,18 @@ impl<T: Transport> PrinterSession<T> {
         Ok(())
     }
 
-    /// Submit a job while preserving unconfirmed E550W completion as an outcome.
+    /// Submit a job with explicit cut options while preserving unconfirmed
+    /// E550W completion as an outcome.
     pub fn print_raster_outcome(
         &mut self,
         lines: &[Vec<u8>],
         chain_print: bool,
         precut: bool,
+        half_cut: bool,
+        special_tape: bool,
         quality: protocol::PrintQuality,
     ) -> Result<PrintOutcome> {
-        self.print_raster(lines, chain_print, precut, quality)
+        self.print_raster(lines, chain_print, precut, half_cut, special_tape, quality)
             .map(|()| PrintOutcome::Completed)
             .or_else(|error| match error {
                 PtouchError::CompletionUnknown
@@ -497,15 +517,15 @@ impl<T: Transport> PrinterSession<T> {
         Ok(self.status.as_ref().unwrap())
     }
 
-    /// Print raster image data.
-    ///
-    /// `lines` is a slice of raster line buffers, each `ceil(max_px/8)` bytes
-    /// wide. The printer will print one raster line per entry.
+    /// Print one label with explicit cut options.
     ///
     /// # Arguments
     /// * `lines` - Raster image data, one byte-slice per line.
     /// * `chain_print` - If true, don't cut the tape (chain mode).
     /// * `precut` - If true AND device supports precut, send precut command.
+    /// * `half_cut` - If true, perf-cut between labels instead of a full cut
+    ///   (TZE page-settings devices only; ignored elsewhere).
+    /// * `special_tape` - If true, disable all cutting (scissors-required tapes).
     /// * `quality` - Print quality mode (device must support non-standard).
     ///
     /// # Errors
@@ -513,14 +533,13 @@ impl<T: Transport> PrinterSession<T> {
     /// Returns [`PtouchError::NotInitialized`] if [`init`](Self::init) was
     /// not called, or [`PtouchError::UnsupportedQuality`] if a non-standard
     /// quality is requested on a device without quality modes.
-    pub fn print_raster(
+    /// Print one label using a complete [`protocol::JobOptions`] specification.
+    pub fn print_raster_with_job_options(
         &mut self,
         lines: &[Vec<u8>],
-        chain_print: bool,
-        precut: bool,
-        quality: protocol::PrintQuality,
+        opts: protocol::JobOptions,
     ) -> Result<()> {
-        self.print_raster_job(lines, chain_print, precut, quality, self.profile.flags)
+        self.print_raster_job(lines, opts, self.profile.flags)
     }
 
     /// An explicit USB request applies only to this page. Keep the profile
@@ -532,15 +551,44 @@ impl<T: Transport> PrinterSession<T> {
         quality: protocol::PrintQuality,
     ) -> Result<()> {
         let flags = self.profile.flags | DeviceFlags::HAS_PRECUT;
-        self.print_raster_job(lines, chain_print, true, quality, flags)
+        self.print_raster_job(
+            lines,
+            protocol::JobOptions {
+                chain_print,
+                precut: true,
+                quality,
+                ..Default::default()
+            },
+            flags,
+        )
+    }
+
+    pub fn print_raster(
+        &mut self,
+        lines: &[Vec<u8>],
+        chain_print: bool,
+        precut: bool,
+        half_cut: bool,
+        special_tape: bool,
+        quality: protocol::PrintQuality,
+    ) -> Result<()> {
+        self.print_raster_with_job_options(
+            lines,
+            protocol::JobOptions {
+                chain_print,
+                precut,
+                half_cut,
+                special_tape,
+                quality,
+                ..Default::default()
+            },
+        )
     }
 
     fn print_raster_job(
         &mut self,
         lines: &[Vec<u8>],
-        chain_print: bool,
-        precut: bool,
-        quality: protocol::PrintQuality,
+        opts: protocol::JobOptions,
         job_flags: DeviceFlags,
     ) -> Result<()> {
         if !self.initialized {
@@ -568,24 +616,43 @@ impl<T: Transport> PrinterSession<T> {
             }
         }
 
-        if quality != protocol::PrintQuality::Standard
-            && !self.profile.flags.contains(DeviceFlags::LEGACY_HIRES)
-        {
+        let supports_quality = match opts.quality {
+            protocol::PrintQuality::Standard => true,
+            protocol::PrintQuality::HighRes => {
+                self.profile.flags.contains(DeviceFlags::LEGACY_HIRES)
+                    || self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE)
+            }
+            protocol::PrintQuality::Draft => {
+                self.profile.flags.contains(DeviceFlags::LEGACY_HIRES)
+            }
+        };
+        if !supports_quality {
             return Err(PtouchError::UnsupportedQuality(
                 self.profile.name.to_string(),
+            ));
+        }
+        // Brother PT-E310BT/E510/E560BT Raster Command Reference p. 37:
+        // "PT-E510 / E560BT support high-resolution printing only on laminated tape."
+        if self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE)
+            && opts.quality == protocol::PrintQuality::HighRes
+            && let Some(status) = &self.status
+            && status.media_type != 0x01
+        {
+            return Err(PtouchError::UnsupportedOperation(
+                "180x360 High-Res requires Laminated tape on PT-E560BT; switch to 180x180 Standard or load Laminated tape",
             ));
         }
 
         if self.profile.dialect == Dialect::P300Bt {
             let status = self.status.as_ref().ok_or(PtouchError::NotInitialized)?;
-            if (chain_print && !self.profile.supports_chain())
-                || (precut && !self.profile.supports_precut())
+            if (opts.chain_print && !self.profile.supports_chain())
+                || (opts.precut && !self.profile.supports_precut())
             {
                 return Err(PtouchError::UnsupportedOperation(
                     "PT-P300BT has a manual cutter and prints each label separately",
                 ));
             }
-            let job = p300bt::build_print_job(lines, status, chain_print)?;
+            let job = p300bt::build_print_job(lines, status, opts.chain_print)?;
             let started = Instant::now();
             let result = self
                 .send_job(job)
@@ -596,26 +663,57 @@ impl<T: Transport> PrinterSession<T> {
             return result;
         }
 
-        let opts = protocol::JobOptions {
+        let effective_opts = protocol::JobOptions {
             media_width: self
                 .prepared_width_mm
                 .or_else(|| self.status.as_ref().map(|s| s.media_width))
-                .unwrap_or(0),
-            chain_print,
-            precut,
-            quality,
+                .unwrap_or(opts.media_width),
+            ..opts
         };
 
-        let job = protocol::build_print_page(lines, job_flags, &opts, self.next_page);
+        // Send one page at a time and wait for the printer's phase-change
+        // handshake (`Printing` -> `Printing completed` -> `Waiting to receive`)
+        // before transmitting the next page, per Brother's PT-E560BT Raster
+        // Command Reference §6.4 ("Buffered printing normal flow for
+        // USB/Bluetooth connection"). Concatenating multiple pages into a
+        // single write burst violates §1 step 3 ("No command can be sent ...
+        // until completion is confirmed") and overflows the printer's ~1.6 KB
+        // Bluetooth receive buffer mid-batch, stalling the printer on
+        // "Receiving...".
+        let job = protocol::build_print_page(lines, job_flags, &effective_opts, self.next_page);
+        let chained = job.last().is_some_and(|c| c == &[0x0C]);
+        let header_hex: Vec<String> = job
+            .iter()
+            .take_while(|c| c.first() != Some(&0x47) && *c != &[0x5a])
+            .map(|c| {
+                c.iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        let non_blank_lines = job.iter().filter(|c| c.first() == Some(&0x47)).count();
+        let feed_dpi = if self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE)
+            && effective_opts.quality == protocol::PrintQuality::HighRes
+        {
+            u32::from(self.profile.dpi) * 2
+        } else {
+            u32::from(self.profile.dpi)
+        };
         info!(
-            "Print job: model={}, tape={}mm, input_lines={}, length={:.2}mm, dpi={}, quality={:?}, wire_bytes={}, final={:02x?}",
+            "Print job: model={}, tape={}mm, input_lines={}, non_blank={}, length={:.2}mm, feed_dpi={}, quality={:?}, cut={:?}, chain={}, next_page={}, wire_bytes={}, headers=[{}], final={:02x?}",
             self.profile.name,
-            opts.media_width,
+            effective_opts.media_width,
             lines.len(),
-            lines.len() as f64 * 25.4 / f64::from(self.profile.dpi),
-            self.profile.dpi,
-            quality,
+            non_blank_lines,
+            lines.len() as f64 * 25.4 / f64::from(feed_dpi),
+            feed_dpi,
+            effective_opts.quality,
+            effective_opts.cut_mode,
+            chained,
+            self.next_page,
             job.iter().map(Vec::len).sum::<usize>(),
+            header_hex.join(" | "),
             job.last().unwrap_or(&Vec::new())
         );
         let started = Instant::now();
@@ -636,11 +734,20 @@ impl<T: Transport> PrinterSession<T> {
         if result.is_err() {
             self.initialized = false;
         } else {
-            self.next_page = chain_print;
+            self.next_page = chained;
+            // Per Brother PT-E560BT Raster Reference §2.2.3 (item 17) & §5,
+            // reset the dynamic command mode back to default (`ESC i a FF`)
+            // after the final page finishes so subsequent connections start
+            // from the same clean state as power-on.
+            if !chained && self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE) {
+                match self.send(&protocol::cmd_reset_command_mode()) {
+                    Ok(()) => info!("Sent ESC i a FF (reset dynamic command mode to default)"),
+                    Err(err) => warn!("Post-job ESC i a FF reset skipped: {err}"),
+                }
+            }
         }
         result
     }
-
     /// Feed tape forward and cut.
     ///
     /// Prints a minimal blank strip (a few blank raster lines) then
@@ -697,11 +804,69 @@ impl<T: Transport> PrinterSession<T> {
     }
 
     fn send_job(&self, job: Vec<Vec<u8>>) -> Result<()> {
+        // On Bluetooth RFCOMM (`SOCK_STREAM`) for PT-E560BT, sending 800+ tiny
+        // 1..10-byte `send()` calls floods the printer's embedded SPP controller
+        // with fragmented frames (~4 KB/s). Coalesce consecutive raster lines
+        // into <= 256-byte frames while keeping control headers and the final
+        // page command (`0x0C`/`0x1A`) as distinct writes.
+        let coalesce_bt_raster = self.profile.bluetooth
+            && self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE);
+        const BT_RASTER_FRAME_BYTES: usize = 256;
+
+        let frames: Vec<(Vec<u8>, usize)> = if coalesce_bt_raster {
+            let mut out: Vec<(Vec<u8>, usize)> = Vec::with_capacity(job.len() / 16 + 16);
+            let mut pending_buf: Vec<u8> = Vec::with_capacity(BT_RASTER_FRAME_BYTES);
+            let mut pending_lines: usize = 0;
+            for chunk in job {
+                let is_raster = chunk.first() == Some(&0x47) || chunk == [0x5a];
+                if is_raster {
+                    if !pending_buf.is_empty()
+                        && pending_buf.len() + chunk.len() > BT_RASTER_FRAME_BYTES
+                    {
+                        out.push((
+                            std::mem::replace(
+                                &mut pending_buf,
+                                Vec::with_capacity(BT_RASTER_FRAME_BYTES),
+                            ),
+                            pending_lines,
+                        ));
+                        pending_lines = 0;
+                    }
+                    pending_buf.extend_from_slice(&chunk);
+                    pending_lines += 1;
+                } else {
+                    if !pending_buf.is_empty() {
+                        out.push((
+                            std::mem::replace(
+                                &mut pending_buf,
+                                Vec::with_capacity(BT_RASTER_FRAME_BYTES),
+                            ),
+                            pending_lines,
+                        ));
+                        pending_lines = 0;
+                    }
+                    out.push((chunk, 0));
+                }
+            }
+            if !pending_buf.is_empty() {
+                out.push((pending_buf, pending_lines));
+            }
+            out
+        } else {
+            job.into_iter()
+                .map(|chunk| {
+                    let lines = usize::from(chunk.first() == Some(&0x47) || chunk == [0x5a]);
+                    (chunk, lines)
+                })
+                .collect()
+        };
+
         let start = Instant::now();
-        let total_chunks = job.len();
+        let total_chunks = frames.len();
         let mut sent_bytes = 0usize;
         let mut sent_lines = 0usize;
-        for (index, chunk) in job.into_iter().enumerate() {
+        let mut next_progress_lines = 256usize;
+        for (index, (chunk, chunk_lines)) in frames.into_iter().enumerate() {
             self.cancellation.check()?;
             let remaining = self
                 .job_timeout
@@ -715,32 +880,74 @@ impl<T: Transport> PrinterSession<T> {
             let command_started = Instant::now();
             if let Err(error) = self.transport.send(&chunk, remaining.min(transfer_timeout)) {
                 warn!(
-                    "Print transfer stopped at command {}/{}, after {} raster lines and {} bytes: {}",
+                    "Print transfer stopped at frame {}/{}, after {} raster lines and {} bytes ({:.3}s elapsed, frame_len={}, head={:02x?}): {}",
                     index + 1,
                     total_chunks,
                     sent_lines,
                     sent_bytes,
+                    start.elapsed().as_secs_f64(),
+                    chunk.len(),
+                    &chunk[..chunk.len().min(20)],
                     error
                 );
+                // Probe briefly for any asynchronous 32-byte error/status frame
+                // the printer may have sent back while our write was blocked.
+                let mut rx = [0u8; STATUS_PACKET_SIZE * 2];
+                match self
+                    .transport
+                    .receive(&mut rx, Duration::from_millis(250))
+                {
+                    Ok(n) if n > 0 => {
+                        let slice = &rx[..n.min(rx.len())];
+                        if slice.len() >= STATUS_PACKET_SIZE
+                            && let Some(st) = PrinterStatus::from_bytes(&slice[..STATUS_PACKET_SIZE])
+                        {
+                            warn!(
+                                "Printer RX after write failure ({} B): type={} phase={:#04x}/{:#06x} err1={:#04x} err2={:#04x} ({}) raw={:02x?}",
+                                n,
+                                st.status_type_name(),
+                                st.phase_type,
+                                st.phase_number(),
+                                st.error_info_1,
+                                st.error_info_2,
+                                st.error_description(),
+                                slice
+                            );
+                        } else {
+                            warn!("Printer RX after write failure ({} B): {:02x?}", n, slice);
+                        }
+                    }
+                    Ok(_) => warn!("Printer RX after write failure: 0 bytes"),
+                    Err(rx_err) => warn!("Printer RX probe after write failure: {}", rx_err),
+                }
                 return Err(error);
             }
-            if command_started.elapsed() >= Duration::from_secs(1) {
-                debug!(
-                    "Command {} resumed after {:.3}s of USB flow control",
+            if command_started.elapsed() >= Duration::from_millis(250) {
+                info!(
+                    "Frame {}/{} resumed after {:.3}s flow control (sent {} lines, {} bytes)",
                     index + 1,
-                    command_started.elapsed().as_secs_f64()
+                    total_chunks,
+                    command_started.elapsed().as_secs_f64(),
+                    sent_lines,
+                    sent_bytes
                 );
             }
             sent_bytes += chunk.len();
-            if chunk.first() == Some(&0x47) || chunk == [0x5a] {
-                sent_lines += 1;
-                if sent_lines.is_multiple_of(1024) {
-                    debug!("Sent {} raster lines, {} bytes", sent_lines, sent_bytes);
+            sent_lines += chunk_lines;
+            if sent_lines >= next_progress_lines {
+                info!(
+                    "Sent {} raster lines, {} bytes ({:.3}s)",
+                    sent_lines,
+                    sent_bytes,
+                    start.elapsed().as_secs_f64()
+                );
+                while next_progress_lines <= sent_lines {
+                    next_progress_lines += 256;
                 }
             }
         }
-        debug!(
-            "Sent all {} commands, {} raster lines, {} bytes in {:.3}s; awaiting device status",
+        info!(
+            "Sent all {} frames, {} raster lines, {} bytes in {:.3}s; awaiting device status",
             total_chunks,
             sent_lines,
             sent_bytes,
@@ -1089,12 +1296,15 @@ where
         let status = parse_status_packet(&response, "Invalid status header after print")?;
         profile.check_status_identity(&status)?;
 
-        debug!(
-            "Print status: type={}, phase_type={:#04x}, phase={:#04x}{:02x}, notification={:#04x}",
+        info!(
+            "Print status ({:.3}s): type={}, phase_type={:#04x}, phase={:#04x}{:02x}, err1={:#04x}, err2={:#04x}, notification={:#04x}",
+            started.elapsed().as_secs_f64(),
             status.status_type_name(),
             status.phase_type,
             status.phase_number_hi,
             status.phase_number_lo,
+            status.error_info_1,
+            status.error_info_2,
             status.notification_number
         );
 
@@ -1248,6 +1458,8 @@ mod tests {
             &[vec![0; 16]],
             true,
             false,
+            false,
+            false,
             protocol::PrintQuality::Standard,
         );
         assert!(matches!(result, Err(PtouchError::CompletionUnknown)));
@@ -1255,6 +1467,8 @@ mod tests {
         assert!(matches!(
             session.print_raster(
                 &[vec![0; 16]],
+                false,
+                false,
                 false,
                 false,
                 protocol::PrintQuality::Standard
@@ -1553,6 +1767,8 @@ mod tests {
                         &[vec![0; 16]],
                         false,
                         false,
+                        false,
+                        false,
                         protocol::PrintQuality::Standard
                     ),
                     Err(PtouchError::StatusError(_))
@@ -1663,6 +1879,8 @@ mod tests {
                     &[vec![0xff; 16]],
                     chain,
                     true,
+                    false,
+                    false,
                     protocol::PrintQuality::Standard,
                 )
                 .unwrap();
@@ -1783,6 +2001,8 @@ mod tests {
                     &[vec![0xff; 16]],
                     false,
                     true,
+                    false,
+                    false,
                     protocol::PrintQuality::Standard,
                 )
                 .unwrap();
@@ -1814,6 +2034,8 @@ mod tests {
                 &[vec![0xff; 16]],
                 false,
                 true,
+                false,
+                false,
                 protocol::PrintQuality::Standard
             ),
             Err(PtouchError::CompletionUnknown)
@@ -1829,6 +2051,8 @@ mod tests {
                 &[vec![0xff; 16]],
                 false,
                 true,
+                false,
+                false,
                 protocol::PrintQuality::Standard
             ),
             Err(PtouchError::SendFailed(_))
@@ -1845,7 +2069,14 @@ mod tests {
             let writes = session.transport.writes.borrow().len();
             assert!(
                 session
-                    .print_raster(&lines, false, true, protocol::PrintQuality::Standard)
+                    .print_raster(
+                        &lines,
+                        false,
+                        true,
+                        false,
+                        false,
+                        protocol::PrintQuality::Standard
+                    )
                     .is_err()
             );
             assert_eq!(session.transport.writes.borrow().len(), writes);
@@ -1883,6 +2114,8 @@ mod tests {
                 &[vec![0xff; 16], vec![0; 16]],
                 false,
                 true,
+                false,
+                false,
                 protocol::PrintQuality::Standard,
             )
             .unwrap();
@@ -1967,6 +2200,8 @@ mod tests {
                     &[vec![0; 16], marked.clone()],
                     chain,
                     precut,
+                    false,
+                    false,
                     protocol::PrintQuality::Standard,
                 )
                 .unwrap();
@@ -1999,6 +2234,8 @@ mod tests {
                     &[vec![0; 16]],
                     chain,
                     precut,
+                    false,
+                    false,
                     protocol::PrintQuality::Standard
                 ),
                 Err(PtouchError::UnsupportedOperation(_))
@@ -2010,6 +2247,8 @@ mod tests {
         assert!(matches!(
             session.print_raster(
                 &[vec![0; 16]],
+                false,
+                false,
                 false,
                 false,
                 protocol::PrintQuality::Standard
@@ -2048,6 +2287,8 @@ mod tests {
                 &[vec![0; 16]],
                 false,
                 false,
+                false,
+                false,
                 protocol::PrintQuality::Standard
             ),
             Err(PtouchError::SendFailed(_))
@@ -2057,6 +2298,8 @@ mod tests {
         assert!(matches!(
             session.print_raster(
                 &[vec![0; 16]],
+                false,
+                false,
                 false,
                 false,
                 protocol::PrintQuality::Standard
@@ -2222,7 +2465,9 @@ mod tests {
                     .unwrap();
             } else {
                 // The editor still requests automatic cutting through the profile.
-                session.print_raster(&lines, false, true, quality).unwrap();
+                session
+                    .print_raster(&lines, false, true, false, false, quality)
+                    .unwrap();
             }
             let writes = session.transport.writes.borrow();
             let cuts = writes
@@ -2247,6 +2492,8 @@ mod tests {
         session.job_timeout = Duration::from_millis(5);
         let result = session.print_raster(
             &[vec![0; 16], vec![0x80; 16]],
+            false,
+            false,
             false,
             false,
             protocol::PrintQuality::Standard,
@@ -2282,6 +2529,8 @@ mod tests {
                 &[vec![0; 16]],
                 false,
                 false,
+                false,
+                false,
                 protocol::PrintQuality::Standard,
             )
             .unwrap();
@@ -2301,7 +2550,7 @@ mod tests {
             .borrow_mut()
             .extend([status_packet(6, 0).to_vec(), error.to_vec()]);
         assert!(matches!(
-            session.print_raster(&[vec![0; 16]], false, false, protocol::PrintQuality::Standard),
+            session.print_raster(&[vec![0; 16]],  false,  false, false, false,  protocol::PrintQuality::Standard),
             Err(PtouchError::StatusError(message)) if message == "Communication error"
         ));
         assert!(!session.is_initialized());
@@ -2359,6 +2608,8 @@ mod tests {
                     &[vec![0; 16]],
                     false,
                     false,
+                    false,
+                    false,
                     protocol::PrintQuality::Standard
                 ),
                 Err(PtouchError::StatusError(_))
@@ -2385,6 +2636,8 @@ mod tests {
             session
                 .print_raster(
                     &[vec![0; 16]],
+                    false,
+                    false,
                     false,
                     false,
                     protocol::PrintQuality::Standard,
@@ -2793,6 +3046,8 @@ mod tests {
                 &[vec![0; 16]],
                 false,
                 false,
+                false,
+                false,
                 protocol::PrintQuality::Standard,
             )
             .unwrap();
@@ -2827,5 +3082,273 @@ mod tests {
             assert_eq!(session.tape_width_px(), Some(64));
             assert!(session.is_initialized());
         }
+    }
+
+    #[test]
+    fn e560bt_host_cut_mode_multi_page_handshakes_between_pages() {
+        // Brother PT-E560BT Raster Reference §6.4: each page in a multi-page
+        // batch is transmitted individually and must wait for Printing ->
+        // Printing completed -> Waiting to receive before the next page starts.
+        let mut session = PrinterSession::new(
+            ScriptedTransport::new(),
+            ModelProfile::e560bt_bluetooth(),
+        );
+        let mut init_reply = [0u8; STATUS_PACKET_SIZE];
+        init_reply[..5].copy_from_slice(&[0x80, 0x20, 0x42, 0x30, 0x7f]);
+        init_reply[10] = 24; // 24 mm tape
+        init_reply[11] = 1; // Laminated
+        session.transport.status_reply.set(Some(init_reply));
+        session.init().unwrap();
+        session.transport.writes.borrow_mut().clear();
+
+        let phase_packet = |status_type: u8, phase_type: u8| {
+            let mut pkt = init_reply;
+            pkt[18] = status_type;
+            pkt[19] = phase_type;
+            pkt.to_vec()
+        };
+
+        // Page 1 (intermediate, chain_print = true): must send immediately,
+        // finalize with 0x0C, n9 = 1, M = 0x00, K = 0x0C, and wait for
+        // Waiting-to-receive before returning.
+        session.transport.reads.borrow_mut().extend([
+            phase_packet(6, 1), // Phase change: Printing
+            phase_packet(1, 0), // Printing completed
+            phase_packet(6, 0), // Phase change: Waiting to receive
+        ]);
+        session
+            .print_raster(
+                &[vec![0xFF; 16]],
+                true,
+                false,
+                false,
+                false,
+                protocol::PrintQuality::Standard,
+            )
+            .unwrap();
+        assert!(session.is_mid_chain());
+        let page1_sent: Vec<Vec<u8>> = session.transport.writes.borrow_mut().drain(..).collect();
+        assert_eq!(page1_sent.last().unwrap(), &vec![0x0C]);
+        assert!(page1_sent.iter().any(|c| c.starts_with(&[0x1B, 0x69, 0x7A]) && c[11] == 1));
+        assert!(page1_sent.contains(&vec![0x1B, 0x69, 0x4D, 0x00]));
+        assert!(page1_sent.contains(&vec![0x1B, 0x69, 0x41, 0x01]));
+        assert!(page1_sent.contains(&vec![0x1B, 0x69, 0x4B, 0x0C]));
+        // Page 1 must have consumed its full status handshake.
+        assert!(session.transport.reads.borrow().is_empty());
+
+        // Page 2 (final, chain_print = false): must finalize with 0x1A,
+        // n9 = 2, M = 0x40, K = 0x0C, and clear is_mid_chain().
+        session.transport.reads.borrow_mut().extend([
+            phase_packet(6, 1),
+            phase_packet(1, 0),
+            phase_packet(6, 0),
+        ]);
+        session
+            .print_raster(
+                &[vec![0xAA; 16]],
+                false,
+                false,
+                false,
+                false,
+                protocol::PrintQuality::Standard,
+            )
+            .unwrap();
+        assert!(!session.is_mid_chain());
+        let page2_sent: Vec<Vec<u8>> = session.transport.writes.borrow_mut().drain(..).collect();
+        // Final page sends 0x1A, waits for completion, then resets dynamic
+        // command mode (`ESC i a FF`) per Brother E560BT manual §2.2.3 item 17.
+        assert_eq!(page2_sent.last().unwrap(), &vec![0x1B, 0x69, 0x61, 0xFF]);
+        assert_eq!(page2_sent[page2_sent.len() - 2], vec![0x1A]);
+        assert!(page2_sent.iter().any(|c| c.starts_with(&[0x1B, 0x69, 0x7A]) && c[11] == 2));
+        assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x4D, 0x40]));
+        assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x41, 0x01]));
+        assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x4B, 0x0C]));
+        assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x70, 0x01]));
+        assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x4C, 0x00, 0x01, 0x01]));
+        assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x43, 0x01, 0xFF, 0xFF, 0xFF]));
+        assert!(session.transport.reads.borrow().is_empty());
+    }
+
+    #[test]
+    fn e560bt_bluetooth_accepts_high_res_180x360_and_rejects_draft() {
+        let mut session = PrinterSession::new(
+            ScriptedTransport::new(),
+            ModelProfile::e560bt_bluetooth(),
+        );
+        let mut init_reply = [0u8; STATUS_PACKET_SIZE];
+        init_reply[..5].copy_from_slice(&[0x80, 0x20, 0x42, 0x30, 0x7f]); // PT-E560BT
+        init_reply[10] = 24;
+        init_reply[11] = 1;
+        session.transport.status_reply.set(Some(init_reply));
+        session.init().unwrap();
+        session.transport.writes.borrow_mut().clear();
+
+        let phase_packet = |status_type: u8, phase_type: u8| {
+            let mut pkt = init_reply;
+            pkt[18] = status_type;
+            pkt[19] = phase_type;
+            pkt.to_vec()
+        };
+        session.transport.reads.borrow_mut().extend([
+            phase_packet(6, 1),
+            phase_packet(1, 0),
+            phase_packet(6, 0),
+        ]);
+
+        // HighRes (180x360 dpi) must succeed and set ESC i K bit 6 (0x40).
+        session
+            .print_raster(
+                &[vec![0xFF; 16]],
+                false,
+                false,
+                false,
+                false,
+                protocol::PrintQuality::HighRes,
+            )
+            .unwrap();
+        let sent: Vec<Vec<u8>> = session.transport.writes.borrow_mut().drain(..).collect();
+        assert!(sent
+            .iter()
+            .any(|c| c.len() == 4 && c[..3] == [0x1B, 0x69, 0x4B] && (c[3] & 0x40) != 0));
+
+        // Draft is not supported on PT-E560BT.
+        let err = session
+            .print_raster(
+                &[vec![0xFF; 16]],
+                false,
+                false,
+                false,
+                false,
+                protocol::PrintQuality::Draft,
+            )
+            .unwrap_err();
+        assert!(matches!(err, PtouchError::UnsupportedQuality(_)));
+
+        // Non-laminated tape (e.g. Flexible ID = 0x14) must reject HighRes before sending bytes.
+        let mut flex_reply = init_reply;
+        flex_reply[11] = 0x14;
+        session.transport.status_reply.set(Some(flex_reply));
+        session.init().unwrap();
+        session.transport.writes.borrow_mut().clear();
+        let err = session
+            .print_raster(
+                &[vec![0xFF; 16]],
+                false,
+                false,
+                false,
+                false,
+                protocol::PrintQuality::HighRes,
+            )
+            .unwrap_err();
+        assert!(matches!(err, PtouchError::UnsupportedOperation(_)));
+        assert!(session.transport.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn e560bt_standalone_full_cut_each_pages_emit_identical_headers_and_margins() {
+        let mut session = PrinterSession::new(
+            ScriptedTransport::new(),
+            ModelProfile::e560bt_bluetooth(),
+        );
+        let mut init_reply = [0u8; STATUS_PACKET_SIZE];
+        init_reply[..5].copy_from_slice(&[0x80, 0x20, 0x42, 0x30, 0x7f]);
+        init_reply[10] = 24;
+        init_reply[11] = 1; // Laminated
+        session.transport.status_reply.set(Some(init_reply));
+        let phase_packet = |status_type: u8, phase_type: u8| {
+            let mut pkt = init_reply;
+            pkt[18] = status_type;
+            pkt[19] = phase_type;
+            pkt.to_vec()
+        };
+        let opts = protocol::JobOptions {
+            media_width: 24,
+            chain_print: false,
+            cut_mode: protocol::CutMode::FullCutEach,
+            trailing_margin_dots: Some(14),
+            quality: protocol::PrintQuality::HighRes,
+            ..Default::default()
+        };
+
+        let mut pages = Vec::new();
+        for _ in 0..2 {
+            session.transport.status_reply.set(Some(init_reply));
+            session.init().unwrap();
+            session.transport.writes.borrow_mut().clear();
+            session.transport.reads.borrow_mut().extend([
+                phase_packet(6, 1),
+                phase_packet(1, 0),
+                phase_packet(6, 0),
+            ]);
+            session
+                .print_raster_with_job_options(&[vec![0xFF; 16]], opts)
+                .unwrap();
+            assert!(!session.is_mid_chain());
+            pages.push(
+                session
+                    .transport
+                    .writes
+                    .borrow_mut()
+                    .drain(..)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        // Both standalone pages must emit byte-identical commands (same n9=2,
+        // same M=0x40, same ESC i d 28 00, same 0x1A finalize + ESC i a FF).
+        assert_eq!(pages[0], pages[1]);
+        assert_eq!(pages[0].last().unwrap(), &vec![0x1B, 0x69, 0x61, 0xFF]);
+        assert_eq!(pages[0][pages[0].len() - 2], vec![0x1A]);
+    }
+
+    #[test]
+    fn e560bt_bluetooth_coalesces_raster_lines_and_uses_200_byte_invalidate() {
+        let mut session = PrinterSession::new(
+            ScriptedTransport::new(),
+            ModelProfile::e560bt_bluetooth(),
+        );
+        let mut init_reply = [0u8; STATUS_PACKET_SIZE];
+        init_reply[..5].copy_from_slice(&[0x80, 0x20, 0x42, 0x30, 0x7f]);
+        init_reply[10] = 24;
+        init_reply[11] = 1;
+        session.transport.status_reply.set(Some(init_reply));
+        session.init().unwrap();
+        let init_writes: Vec<Vec<u8>> = session.transport.writes.borrow_mut().drain(..).collect();
+        // 200 zero bytes + ESC @ = 202 bytes; no premature ESC i ! 00 during init.
+        assert_eq!(init_writes[0].len(), 202);
+        assert!(init_writes[0][..200].iter().all(|&b| b == 0));
+        assert_eq!(&init_writes[0][200..], &[0x1B, 0x40]);
+        assert!(!init_writes.contains(&vec![0x1B, 0x69, 0x21, 0x00]));
+
+        let phase_packet = |status_type: u8, phase_type: u8| {
+            let mut pkt = init_reply;
+            pkt[18] = status_type;
+            pkt[19] = phase_type;
+            pkt.to_vec()
+        };
+        session.transport.reads.borrow_mut().extend([
+            phase_packet(6, 1),
+            phase_packet(1, 0),
+            phase_packet(6, 0),
+        ]);
+        // 200 non-blank raster lines (~5 bytes each in TIFF RLE = ~1000 bytes)
+        // must coalesce into far fewer than 200 RFCOMM writes (<= 256 B each).
+        let lines = vec![vec![0xFF; 16]; 200];
+        session
+            .print_raster(
+                &lines,
+                false,
+                false,
+                false,
+                false,
+                protocol::PrintQuality::HighRes,
+            )
+            .unwrap();
+        let writes: Vec<Vec<u8>> = session.transport.writes.borrow_mut().drain(..).collect();
+        assert!(
+            writes.len() < 30,
+            "expected coalesced RFCOMM frames, got {} writes",
+            writes.len()
+        );
+        assert!(writes.iter().all(|w| w.len() <= 256));
     }
 }

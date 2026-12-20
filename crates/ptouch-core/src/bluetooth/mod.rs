@@ -133,6 +133,10 @@ impl BluetoothDevice {
     pub fn set_job_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
         self.session.set_job_timeout(timeout)
     }
+    /// Attach a cooperative cancellation token checked between transfers.
+    pub fn set_cancellation_token(&mut self, token: crate::CancellationToken) {
+        self.session.cancellation = token;
+    }
     /// Printable dots across the installed tape, if known.
     pub fn tape_width_px(&self) -> Option<u16> {
         self.session.tape_width_px()
@@ -178,7 +182,7 @@ impl BluetoothDevice {
     /// A failed job is never automatically resubmitted. After a communication
     /// failure, inspect the printer before submitting another label.
     pub fn print_raster(&mut self, lines: &[Vec<u8>]) -> Result<()> {
-        self.print_raster_with_options(lines, false, false, PrintQuality::Standard)
+        self.print_raster_with_options(lines, false, false, false, false, PrintQuality::Standard)
     }
 
     /// Print one label with the default finishing on the tape used for a preview.
@@ -193,7 +197,39 @@ impl BluetoothDevice {
     ) -> Result<()> {
         self.check_raster(lines, Some(expected))?;
         self.session
-            .print_raster(lines, false, false, PrintQuality::Standard)
+            .print_raster(lines, false, false, false, false, PrintQuality::Standard)
+    }
+
+    /// Print one label using a full [`crate::protocol::JobOptions`] struct,
+    /// optionally validating against the previewed cassette status.
+    pub fn print_raster_job(
+        &mut self,
+        lines: &[Vec<u8>],
+        expected: Option<&PrinterStatus>,
+        opts: crate::protocol::JobOptions,
+    ) -> Result<()> {
+        self.check_raster(lines, expected)?;
+        self.session.print_raster_with_job_options(lines, opts)
+    }
+
+    /// Print one label with explicit cut options on the tape used for a preview.
+    ///
+    /// Pass the status from [`Self::query_info`] on the first page so a
+    /// cassette swap between preview and print is rejected before data leaves
+    /// the host.
+    pub fn print_raster_with_options_for_tape(
+        &mut self,
+        lines: &[Vec<u8>],
+        expected: &PrinterStatus,
+        chain_print: bool,
+        precut: bool,
+        half_cut: bool,
+        special_tape: bool,
+        quality: PrintQuality,
+    ) -> Result<()> {
+        self.check_raster(lines, Some(expected))?;
+        self.session
+            .print_raster(lines, chain_print, precut, half_cut, special_tape, quality)
     }
 
     /// Print one label. Supply one full-width raster line per column.
@@ -206,20 +242,32 @@ impl BluetoothDevice {
         lines: &[Vec<u8>],
         chain_print: bool,
         precut: bool,
+        half_cut: bool,
+        special_tape: bool,
         quality: PrintQuality,
     ) -> Result<()> {
         self.check_raster(lines, None)?;
         self.session
-            .print_raster(lines, chain_print, precut, quality)
+            .print_raster(lines, chain_print, precut, half_cut, special_tape, quality)
     }
 
     fn check_raster(&mut self, lines: &[Vec<u8>], expected: Option<&PrinterStatus>) -> Result<()> {
         if !self.session.is_initialized() {
             return Err(PtouchError::NotInitialized);
         }
-        // Refresh readiness and media before constructing a new job.
-        let status = self.session.query_status()?;
-        print_status_is_ready(status)?;
+        // Per Brother PT-E560BT Raster Reference §6.4, subsequent pages in a
+        // buffered multi-page batch follow `Phase change: Waiting to receive`
+        // directly without injecting an intermediate `ESC i S` status query.
+        // Validate the fresh post-page status already stored by `wait_until_ready`.
+        let status = if self.session.is_mid_chain() {
+            self.session
+                .status()
+                .ok_or(PtouchError::NotInitialized)?
+                .clone()
+        } else {
+            self.session.query_status()?.clone()
+        };
+        print_status_is_ready(&status)?;
         if status.phase_type != 0 || status.phase_number() != 0 {
             return Err(PtouchError::StatusError("Printer is busy".into()));
         }

@@ -32,6 +32,7 @@ impl PtouchApp {
         offline: bool,
         network: Option<std::net::IpAddr>,
     ) -> Self {
+        crate::graphics::notify_wayland_startup(cc);
         setup_fallback_fonts(&cc.egui_ctx);
 
         let (cmd_tx, cmd_rx) = mpsc::channel();

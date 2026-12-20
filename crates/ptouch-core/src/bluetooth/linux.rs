@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::{
-    device::{PT_D610BT, PT_P710BT},
+    device::{PT_D610BT, PT_E560BT, PT_P710BT},
     error::{PtouchError, Result},
     model::ModelProfile,
     session::Transport,
@@ -49,6 +49,16 @@ impl Pairing {
             } else {
                 Err(PtouchError::Bluetooth(format!(
                     "PT-D610BT at {} does not advertise the Serial Port Profile",
+                    self.address
+                )))
+            };
+        }
+        if name.starts_with(PT_E560BT.name) {
+            return if self.serial_port {
+                Ok(Link::SerialPort)
+            } else {
+                Err(PtouchError::Bluetooth(format!(
+                    "PT-E560BT at {} does not advertise the Serial Port Profile",
                     self.address
                 )))
             };
@@ -186,6 +196,10 @@ pub(super) struct NativeTransport {
 
 impl Drop for NativeTransport {
     fn drop(&mut self) {
+        // Close the RFCOMM channel before shutting down the profile bus so
+        // BlueZ tears down the SPP link immediately instead of leaving the
+        // channel busy for the next Refresh/Print.
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
         if let Some(bus) = self.profile_bus.take() {
             // RequestDisconnection wakes the socket reader. Let BlueZ receive
             // the reply before the CLI exits and drops the profile registration.
@@ -210,12 +224,21 @@ impl NativeTransport {
         let (printer, link) = select(&printers, address)?;
         if matches!(link, Link::SerialPort) {
             let (profile_bus, socket) = spp::connect(&bus, &printer.path)?;
+            let profile = if printer
+                .name
+                .to_ascii_uppercase()
+                .starts_with(PT_E560BT.name)
+            {
+                ModelProfile::e560bt_bluetooth()
+            } else {
+                ModelProfile::d610bt_bluetooth()
+            };
             return Ok((
                 Self {
                     socket,
                     profile_bus: Some(profile_bus),
                 },
-                ModelProfile::d610bt_bluetooth(),
+                profile,
             ));
         }
 

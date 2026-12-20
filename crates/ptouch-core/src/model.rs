@@ -14,6 +14,8 @@ use crate::{
     tape::{self, TapeInfo},
 };
 
+use crate::device::PT_E560BT;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dialect {
     Raster,
@@ -40,6 +42,10 @@ impl From<&DeviceInfo> for ModelProfile {
                 Some(0x76)
             } else if info.pid == PT_D610BT.pid {
                 Some(0x7c)
+            } else if info.pid == PT_E560BT.pid {
+                // Confirmed on PT-E560BT hardware (2026-12-20) and Brother
+                // PT-E310BT/E510/E560BT Raster Command Reference §3.1.
+                Some(0x7f)
             } else {
                 None
             },
@@ -111,6 +117,19 @@ impl ModelProfile {
         }
     }
 
+    #[cfg(any(test, all(feature = "bluetooth", target_os = "linux")))]
+    pub(crate) fn e560bt_bluetooth() -> Self {
+        // The PT-E560BT USB profile is hardware-verified and already carries
+        // AUTO_STATUS_NOTIFICATION + WAIT_FOR_RECEIVE_READY; the generic SPP
+        // transport reuses them unchanged, with status model byte 0x7F
+        // verified on hardware and in Brother's E560BT reference (§3.1).
+        let profile = Self::from(&PT_E560BT);
+        Self {
+            bluetooth: true,
+            ..profile
+        }
+    }
+
     pub(crate) fn tape_info(self, width_mm: u8) -> Option<TapeInfo> {
         if self.dialect == Dialect::P300Bt {
             return None;
@@ -131,5 +150,39 @@ impl ModelProfile {
             Dialect::P300Bt if width_mm == 12 => Some(64),
             Dialect::P300Bt => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e560bt_bluetooth_profile_matches_verified_usb_capabilities() {
+        let profile = ModelProfile::e560bt_bluetooth();
+        assert!(profile.bluetooth);
+        assert_eq!(profile.name, "PT-E560BT");
+        // The hardware-verified USB flag set carries over unchanged.
+        assert!(
+            profile
+                .flags
+                .contains(DeviceFlags::AUTO_STATUS_NOTIFICATION)
+        );
+        assert!(profile.flags.contains(DeviceFlags::WAIT_FOR_RECEIVE_READY));
+        assert!(profile.flags.contains(DeviceFlags::D460BT_MAGIC));
+        assert!(profile.flags.contains(DeviceFlags::USE_INFO_CMD));
+        // Hardware-verified PT-E560BT model byte (Brother manual §3.1).
+        assert_eq!(profile.status_model, Some(0x7f));
+    }
+
+    #[test]
+    fn d610bt_bluetooth_profile_adds_auto_status_notification() {
+        let profile = ModelProfile::d610bt_bluetooth();
+        assert!(profile.bluetooth);
+        assert!(
+            profile
+                .flags
+                .contains(DeviceFlags::AUTO_STATUS_NOTIFICATION)
+        );
     }
 }
