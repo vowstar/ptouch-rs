@@ -121,6 +121,31 @@ cat people.csv | ptouch print --layout badge.ptl --csv - --set dept=Eng
 If the reported tape changes, Bluetooth printing stops before sending the next label.
 Check the cassette and the last printed row before resuming.
 
+## Cutting chained labels
+
+Use tape suitable for the automatic cutter. For fabric iron-on and extra-strength
+adhesive tapes, follow [Brother's PT-D600 special tape instructions](https://support.brother.com/g/b/faqend.aspx?c=us&faqid=faqp00001298_004&lang=en&prod=d600eus).
+Omitting `--precut` alone does not prevent the final cut.
+
+On USB, `--precut` sends the command even if `ptouch list` omits `precut` for
+your model. The CLI warns once for unverified models and known manual cutters.
+A manual cutter still requires you to cut the tape. The `--cut` option only
+prints a dashed mark.
+
+On a PT-D600 with standard laminated TZe tape, use `--precut` to separate
+labels. Add `--chain` to keep the tape in place between print jobs. Omit
+`--chain` on the last label to feed and cut the tape.
+
+```sh
+ptouch print --precut --chain "Adapters"
+ptouch print --precut --chain "Power Cables"
+ptouch print --precut "Video Cables"
+```
+
+For identical labels, use `ptouch print --precut --copies 3 "Adapters"`.
+With CSV input, `--precut` requests a cut before every copy of every row.
+The printer can cut off a short blank strip before the first label.
+
 ## Print options
 
 | Flag | Long | Description |
@@ -143,7 +168,7 @@ Check the cassette and the last printed row before resuming.
 | | `--flip-h` | Mirror the whole label left-right (horizontal) |
 | | `--flip-v` | Mirror the whole label top-bottom (vertical) |
 | | `--chain` | Skip final feed/cut (chained labels) |
-| | `--precut` | Cut before the label |
+| | `--precut` | [Request a cut before each label](#cutting-chained-labels) |
 | | `--binarize` | Choose `auto`, `threshold` or `dither` |
 | | `--copies` | Number of copies |
 | | `--quality` | `standard`, `high` or `draft` on supported models |
