@@ -10,7 +10,7 @@ use std::{
     time::Instant,
 };
 use zbus::{
-    blocking::{Connection, fdo::DBusProxy},
+    blocking::{Connection, connection::Builder, fdo::DBusProxy},
     fdo,
     message::Header,
     names::OwnedUniqueName,
@@ -101,19 +101,24 @@ impl SerialPort {
 fn request(
     bus: &Connection,
     device: &OwnedObjectPath,
-) -> zbus::Result<mpsc::Receiver<Arc<Socket>>> {
+) -> zbus::Result<(Connection, mpsc::Receiver<Arc<Socket>>)> {
     let owner = DBusProxy::new(bus)?.get_name_owner("org.bluez".try_into()?)?;
     let (handoff, receiver) = mpsc::channel();
     let path = ObjectPath::from_static_str(PROFILE)?;
-    bus.object_server().at(
-        &path,
-        SerialPort {
-            owner: owner.clone(),
-            device: device.clone(),
-            handoff: Some(handoff),
-            socket: Weak::new(),
-        },
-    )?;
+    // BlueZ can call NewConnection as soon as it receives ConnectProfile.
+    // serve_at waits for the dispatcher before the profile is registered.
+    let bus = Builder::system()?
+        .method_timeout(CONNECT_TIMEOUT)
+        .serve_at(
+            &path,
+            SerialPort {
+                owner: owner.clone(),
+                device: device.clone(),
+                handoff: Some(handoff),
+                socket: Weak::new(),
+            },
+        )?
+        .build()?;
     let options = HashMap::from([
         ("Role", Value::from("client")),
         ("RequireAuthentication", Value::from(true)),
@@ -133,19 +138,23 @@ fn request(
         "ConnectProfile",
         &UUID,
     )?;
-    Ok(receiver)
+    Ok((bus, receiver))
 }
 
-pub(super) fn connect(bus: &Connection, device: &OwnedObjectPath) -> Result<Arc<Socket>> {
+pub(super) fn connect(
+    bus: &Connection,
+    device: &OwnedObjectPath,
+) -> Result<(Connection, Arc<Socket>)> {
     let started = Instant::now();
-    let receiver = request(bus, device)
+    let (profile_bus, receiver) = request(bus, device)
         .map_err(|e| PtouchError::Bluetooth(format!("BlueZ Serial Port connection failed: {e}")))?;
-    receiver
+    let socket = receiver
         .recv_timeout(CONNECT_TIMEOUT.saturating_sub(started.elapsed()))
         .map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => PtouchError::Timeout,
             mpsc::RecvTimeoutError::Disconnected => {
                 PtouchError::Bluetooth("BlueZ released the serial port before connecting".into())
             }
-        })
+        })?;
+    Ok((profile_bus, socket))
 }

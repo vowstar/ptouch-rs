@@ -209,11 +209,11 @@ impl NativeTransport {
         let printers = inventory(&bus)?;
         let (printer, link) = select(&printers, address)?;
         if matches!(link, Link::SerialPort) {
-            let socket = spp::connect(&bus, &printer.path)?;
+            let (profile_bus, socket) = spp::connect(&bus, &printer.path)?;
             return Ok((
                 Self {
                     socket,
-                    profile_bus: Some(bus),
+                    profile_bus: Some(profile_bus),
                 },
                 ModelProfile::d610bt_bluetooth(),
             ));
