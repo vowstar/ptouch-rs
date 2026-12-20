@@ -60,7 +60,7 @@ fn connection(info: PrinterInfo) -> Result<PrinterResponse, String> {
         dpi: info.dpi,
         quality_modes: false,
         tape_width_px,
-        bluetooth_status: Some(status),
+        preview_status: Some(status),
     })
 }
 

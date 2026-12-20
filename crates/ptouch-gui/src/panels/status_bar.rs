@@ -15,7 +15,11 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &mut AppState) {
         ui.separator();
 
         // Tape info
-        ui.label(format!("Tape: {} mm", state.tape_width_mm));
+        if state.tape_width_mm == 4 {
+            ui.label("Tape: 3.5 mm");
+        } else {
+            ui.label(format!("Tape: {} mm", state.tape_width_mm));
+        }
 
         ui.separator();
 
