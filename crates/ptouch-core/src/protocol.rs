@@ -656,6 +656,28 @@ mod tests {
     }
 
     #[test]
+    fn d600_precut_is_independent_of_final_feed() {
+        let device = crate::device::find_device(0x04f9, 0x2074).unwrap();
+        let lines = [vec![0x80; 16]];
+        for (precut, chain_print) in [(false, false), (false, true), (true, false), (true, true)] {
+            let options = JobOptions {
+                media_width: 12,
+                precut,
+                chain_print,
+                ..Default::default()
+            };
+            let mut expected = vec![vec![0x1b, 0x69, 0x52, 1]];
+            if precut {
+                expected.push(vec![0x1b, 0x69, 0x4d, 0x40]);
+            }
+            expected.push(vec![0x4d, 2]);
+            expected.push(cmd_send_raster_packbits(&lines[0]));
+            expected.push(vec![if chain_print { 0x0c } else { 0x1a }]);
+            assert_eq!(build_print_job(&lines, device.flags, &options), expected);
+        }
+    }
+
+    #[test]
     fn test_job_precut_requires_device_support() {
         let lines = vec![vec![0x01]];
         let opts = JobOptions {
