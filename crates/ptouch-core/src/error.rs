@@ -45,6 +45,16 @@ pub enum PtouchError {
     )]
     AmbiguousDevice,
 
+    /// Network status or print submission failed.
+    #[error("Network printer: {0}")]
+    Network(String),
+
+    /// Network transfer stopped after opening the print connection.
+    #[error(
+        "Transfer interrupted. Check the printer before retrying, as the label may already have printed."
+    )]
+    NetworkTransferInterrupted,
+
     /// Native Bluetooth communication or setup error.
     #[error("Bluetooth error: {0}")]
     Bluetooth(String),
