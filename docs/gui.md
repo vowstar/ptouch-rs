@@ -38,6 +38,12 @@ Open **Info** for the version and a short editing guide.
 ## Print options
 
 On supported USB printers, you can feed and cut tape without printing.
+On the USB PT-D600, **Auto cut** also requests a cut before printing.
+For individual cuts between chained labels, see the [CLI examples](cli.md#cutting-chained-labels).
+For fabric iron-on or extra-strength adhesive tapes on the PT-D600, select
+**No cut**, avoid **Feed & Cut** and follow
+[Brother's special tape instructions](https://support.brother.com/g/b/faqend.aspx?c=us&faqid=faqp00001298_004&lang=en&prod=d600eus).
+
 Models with quality modes support high resolution (360 × 720 dpi) and draft (360 × 180 dpi).
 Bluetooth printing uses standard quality.
 
