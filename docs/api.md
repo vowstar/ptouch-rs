@@ -17,6 +17,15 @@ Use `query_info()` on an idle printer to get a `PrinterInfo` snapshot.
 It contains the model capabilities, raw status and available tape dimensions.
 A USB PT-E550W that does not answer can return a snapshot without status.
 
+## PT-P900W network printing
+
+`ptouch_core::network::NetworkPrinter::probe` reads a status snapshot over SNMP.
+Call `check_ready()` before rendering a single label at 360 dpi. Use
+`info().tape_width_px` for the printable height and `info().raster_width_px`
+for the centered raster lines. `send_label` applies the print head offset and
+submits the job over TCP. A successful write cannot confirm physical printing.
+Probe again for each label. See [Wi-Fi setup and limits](cli.md#pt-p900w-over-wi-fi).
+
 ## Bluetooth
 
 After [pairing](bluetooth.md), use an address from `BluetoothDevice::paired_devices()`.
@@ -59,7 +68,7 @@ The connection then closes.
 
 ```
 crates/
-  ptouch-core/    -- USB and Bluetooth transports, protocol, device/tape tables
+  ptouch-core/    -- USB, network and Bluetooth transports, protocol, device/tape tables
   ptouch-render/  -- Bitmap, text rendering, image loading, raster
   ptouch-cli/     -- CLI binary
   ptouch-gui/     -- GUI binary (egui)

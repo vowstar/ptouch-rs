@@ -17,6 +17,20 @@ Offline previews use the saved design DPI.
 To open a Brother P-touch Editor design, see [Import Brother files](layouts.md#import-brother-files).
 To use a paired printer, see [Bluetooth printing](bluetooth.md).
 
+## PT-P900W over Wi-Fi
+
+Experimental since v0.18.0. Connect the printer to a trusted local network
+first. Use standard TZe tape suitable for automatic cutting.
+
+1. In **Printer and tape**, open **Connection** and choose **Wi-Fi (PT-P900W)**.
+2. Enter the printer’s IP address, then select **Check printer**. This reads the cassette without feeding or cutting tape.
+3. Check the width and preview. The editor uses the printer’s 360 dpi resolution.
+4. Select **Print** once. The editor checks the tape again before sending one label. If you changed the cassette, select **Check printer** and review the updated preview first.
+
+“Label sent” means the transfer finished. Check the printed label before
+sending another. Select **Check printer** to prepare the next label.
+If the printer does not respond, see [Wi-Fi troubleshooting](cli.md#pt-p900w-over-wi-fi).
+
 ## Files and shortcuts
 
 Use File to make, open, save or export a layout. Ctrl+S saves to the current

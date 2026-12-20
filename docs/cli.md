@@ -4,7 +4,8 @@
 
 Run `ptouch --help` to list commands or `ptouch print --help` for print options.
 From the extracted Windows ZIP folder, use `.\cli\ptouch.exe` in place of `ptouch`.
-Printing uses USB unless you specify a [Bluetooth address](bluetooth.md).
+Printing uses USB by default. You can also select a [Bluetooth printer](bluetooth.md)
+or a [PT-P900W over Wi-Fi](#pt-p900w-over-wi-fi).
 
 ## Print and export
 
@@ -55,6 +56,45 @@ ptouch list
 
 For device selection, see [USB diagnostics](troubleshooting.md#usb-diagnostics-and-device-selection).
 See [Import Brother files](layouts.md#import-brother-files) for sheet selection and conversion limits.
+
+## PT-P900W over Wi-Fi
+
+Experimental since v0.18.0. To print from the editor instead, see
+[Wi-Fi in the label editor](gui.md#pt-p900w-over-wi-fi).
+
+Connect the printer to your network first. Find its IP address in your router's
+device list. Replace `192.0.2.10` in both commands below with that address.
+
+**Check the printer first.** This reads the model and cassette without feeding
+or cutting tape.
+
+```sh
+ptouch info --network 192.0.2.10
+```
+
+**Print one label.** Check that the reported width matches the cassette.
+Use standard TZe tape suitable for automatic cutting. The printer feeds and
+cuts the label at the end.
+
+```sh
+ptouch print --network 192.0.2.10 "Wi-Fi test"
+```
+
+“Sent” means the computer finished sending the label. Check the printer
+before retrying to avoid duplicates. For a saved layout, replace the text
+with `--layout label.ptl`.
+
+| What happened | What to check |
+| --- | --- |
+| No status reply | Check the IP address and network connection. Status uses SNMPv2c read access on UDP 161 with the `public` community. |
+| Status works but the print port does not open | Check that raw printing on TCP 9100 is enabled on the printer. |
+| Nothing printed after sending | Check the cassette, cover and printer indicators before sending another label. |
+| Wrong model or unexpected status | Run `ptouch info --network 192.0.2.10 --debug` with your printer's IP and share the model code and error in [#91](https://github.com/vowstar/ptouch-rs/issues/91). Omit your IP address. |
+
+Use a trusted local network. Status and print data travel unencrypted.
+The CLI supports one standard-quality label per command on 3.5, 6, 9, 12,
+18, 24 or 36 mm TZe tape. Batch printing, chaining, precut and special
+media are unavailable on this connection.
 
 ## Print or export a range
 
@@ -178,6 +218,7 @@ The printer can cut off a short blank strip before the first label.
 | | `--media-width MM` | Select the installed TZe width if a USB PT-E550W does not report it |
 | | `--usb BUS:ADDRESS` | Select a USB device from `ptouch doctor` |
 | | `--usbprint INSTANCE_ID` | Select a Windows USBPRINT device |
+| | `--network IP` | Send one label to a [PT-P900W over Wi-Fi](#pt-p900w-over-wi-fi) |
 | | `--bluetooth ADDRESS` | Select a [paired Bluetooth printer](bluetooth.md) |
-| | `--job-timeout` | Maximum seconds to send and confirm one label (alias `--timeout`) |
+| | `--job-timeout` | Maximum seconds to send one label and wait for confirmation where available (alias `--timeout`) |
 | | `--debug` | Enable debug output |

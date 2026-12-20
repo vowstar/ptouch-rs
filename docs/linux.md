@@ -7,6 +7,9 @@ Download the `.deb` or `.rpm` for your architecture from the
 The packages install the editor, CLI, desktop entry, icon and udev rule.
 Open **P-Touch** in your application menu or run `ptouch-gui`.
 
+For the PT-P900W, use Wi-Fi in the [editor](gui.md#pt-p900w-over-wi-fi) or [CLI](cli.md#pt-p900w-over-wi-fi).
+You can skip USB permissions when using Wi-Fi.
+
 For Bluetooth, use version 0.17.0 or later and follow the [BlueZ pairing instructions](bluetooth.md#linux).
 For NixOS, use the [system package set](building.md#nix-and-nixos).
 
