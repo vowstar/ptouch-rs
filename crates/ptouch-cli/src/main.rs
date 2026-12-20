@@ -9,12 +9,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read};
+use std::net::IpAddr;
 use std::path::Path;
 use std::process;
 
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use log::debug;
+use ptouch_core::network::NetworkPrinter;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ptouch_core::BluetoothDevice;
@@ -86,6 +88,10 @@ struct PrintArgs {
     /// Print to a paired PT-P710BT or PT-D610BT on Linux, or PT-P300BT on macOS
     #[arg(long, value_name = "ADDRESS")]
     bluetooth: Option<String>,
+
+    /// Send one label to a PT-P900W over Wi-Fi (experimental). Check with ptouch info --network IP first
+    #[arg(long, value_name = "IP", conflicts_with_all = ["usb", "usbprint", "bluetooth", "media_width", "tape_width", "output", "csv", "list_vars", "chain", "precut"])]
+    network: Option<IpAddr>,
 
     /// Text lines to print (each argument = one line, max 4)
     #[arg(value_name = "TEXT")]
@@ -236,12 +242,16 @@ struct InfoArgs {
     #[arg(long, value_name = "ADDRESS")]
     bluetooth: Option<String>,
 
-    /// Show the full status frame, raw codes, phase and printer capabilities
+    /// Check a PT-P900W over Wi-Fi without printing (experimental, requires SNMP)
+    #[arg(long, value_name = "IP", conflicts_with_all = ["usb", "usbprint", "bluetooth"])]
+    network: Option<IpAddr>,
+
+    /// Show raw status codes, phase and printer capabilities
     #[arg(long)]
     debug: bool,
 
-    /// Printer timeout in seconds
-    #[arg(long, default_value = "1")]
+    /// Network status timeout in seconds
+    #[arg(long, default_value = "3", value_parser = clap::value_parser!(u32).range(1..))]
     timeout: u32,
 }
 
@@ -292,6 +302,7 @@ fn usb_precut_warning(args: &PrintArgs, device: &DeviceInfo) -> Option<String> {
 
 /// The printer selected by the CLI. USB remains the default target.
 enum CliDevice {
+    Network(NetworkPrinter, std::time::Duration),
     Usb(PtouchDevice),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Bluetooth(BluetoothDevice),
@@ -299,10 +310,16 @@ enum CliDevice {
 
 impl CliDevice {
     fn open(
+        network: Option<IpAddr>,
+        timeout: u32,
         bluetooth: Option<&str>,
         usb: Option<UsbLocation>,
         usbprint: Option<&str>,
     ) -> Result<Self, PtouchError> {
+        if let Some(ip) = network {
+            let timeout = std::time::Duration::from_secs(u64::from(timeout));
+            return NetworkPrinter::probe(ip, timeout).map(|device| Self::Network(device, timeout));
+        }
         if let Some(id) = usbprint {
             #[cfg(windows)]
             {
@@ -340,6 +357,10 @@ impl CliDevice {
     ) -> Result<(), PtouchError> {
         let timeout = std::time::Duration::from_secs(u64::from(args.timeout));
         match self {
+            Self::Network(device, job_timeout) => {
+                *job_timeout = timeout;
+                device.check_ready()
+            }
             Self::Usb(device) => {
                 device.set_job_timeout(timeout)?;
                 device.prepare_print(manual_width)?;
@@ -363,6 +384,7 @@ impl CliDevice {
 
     fn query_info(&mut self) -> Result<PrinterInfo, PtouchError> {
         match self {
+            Self::Network(device, _) => Ok(device.info().clone()),
             Self::Usb(device) => device.query_info(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.query_info(),
@@ -371,6 +393,7 @@ impl CliDevice {
 
     fn status(&self) -> Option<&PrinterStatus> {
         match self {
+            Self::Network(device, _) => device.info().status.as_ref(),
             Self::Usb(device) => device.status(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.status(),
@@ -379,6 +402,7 @@ impl CliDevice {
 
     fn tape_width_px(&self) -> Option<u16> {
         match self {
+            Self::Network(device, _) => device.info().tape_width_px,
             Self::Usb(device) => device.tape_width_px(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.tape_width_px(),
@@ -387,6 +411,7 @@ impl CliDevice {
 
     fn raster_width_px(&self) -> u16 {
         match self {
+            Self::Network(device, _) => device.info().raster_width_px,
             Self::Usb(device) => device.max_px(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.raster_width_px(),
@@ -395,6 +420,7 @@ impl CliDevice {
 
     fn close(self) -> Result<(), PtouchError> {
         match self {
+            Self::Network(..) => Ok(()),
             Self::Usb(device) => device.close(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.close(),
@@ -418,6 +444,7 @@ trait PrintDevice {
 impl PrintDevice for CliDevice {
     fn dpi(&self) -> u16 {
         match self {
+            Self::Network(device, _) => device.info().dpi,
             Self::Usb(device) => device.device_info().dpi,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.dpi(),
@@ -426,6 +453,7 @@ impl PrintDevice for CliDevice {
 
     fn supports_chain(&self) -> bool {
         match self {
+            Self::Network(..) => false,
             Self::Usb(_) => true,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.supports_chain(),
@@ -440,6 +468,7 @@ impl PrintDevice for CliDevice {
         quality: PrintQuality,
     ) -> Result<(), PtouchError> {
         match self {
+            Self::Network(device, timeout) => device.send_label(lines, *timeout),
             Self::Usb(device) if precut => {
                 device.print_raster_with_precut(lines, chain_print, quality)
             }
@@ -729,7 +758,7 @@ fn init_logging(debug: bool) {
 fn execute_list() {
     let devices = device::supported_devices();
     println!(
-        "Supported Brother P-Touch printers ({} models):",
+        "Supported Brother P-Touch USB printers ({} models):",
         devices.len()
     );
     println!();
@@ -745,6 +774,9 @@ fn execute_list() {
             dev.name, dev.vid, dev.pid, dev.dpi, dev.max_px, flags
         );
     }
+    println!(
+        "\nWi-Fi (experimental): PT-P900W at 360 DPI. For example, ptouch info --network 192.0.2.10"
+    );
 }
 
 /// List paired devices and the stable addresses accepted by `--bluetooth`.
@@ -823,16 +855,24 @@ fn execute_gui() {
 /// Open the printer and display status and tape information.
 fn execute_info(args: &InfoArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut dev = CliDevice::open(
+        args.network,
+        args.timeout,
         args.bluetooth.as_deref(),
         args.usb,
         args.usbprint.as_deref(),
     )?;
     let info = dev.query_info()?;
+    if let CliDevice::Network(printer, _) = &dev {
+        match printer.check_ready() {
+            Ok(()) => println!("PT-P900W ready for one label over Wi-Fi. No label sent."),
+            Err(e) => println!("Cannot print yet. {e}"),
+        }
+    }
     dev.close()?;
     write_info(
         &mut io::stdout().lock(),
         &info,
-        args.bluetooth.is_some(),
+        args.bluetooth.is_some() || args.network.is_some(),
         args.debug,
     )?;
     Ok(())
@@ -841,7 +881,7 @@ fn execute_info(args: &InfoArgs) -> Result<(), Box<dyn std::error::Error>> {
 fn write_info(
     out: &mut impl io::Write,
     info: &PrinterInfo,
-    bluetooth: bool,
+    show_raster_width: bool,
     debug: bool,
 ) -> io::Result<()> {
     let Some(status) = &info.status else {
@@ -859,7 +899,11 @@ fn write_info(
     }
     writeln!(out, "  Status:         {}", status.status_type_name())?;
     writeln!(out, "  Media type:     {}", status.media_type_name())?;
-    writeln!(out, "  Media width:    {} mm", status.media_width)?;
+    if info.model_name == "PT-P900W" && status.media_width == 4 {
+        writeln!(out, "  Media width:    3.5 mm")?;
+    } else {
+        writeln!(out, "  Media width:    {} mm", status.media_width)?;
+    }
     writeln!(out, "  Tape color:     {}", status.tape_color_name())?;
     writeln!(out, "  Text color:     {}", status.text_color_name())?;
 
@@ -874,15 +918,19 @@ fn write_info(
     } else {
         writeln!(out, "  Tape width:     unknown")?;
     }
-    if bluetooth {
+    if show_raster_width {
         writeln!(out, "  Raster width:   {} px", info.raster_width_px)?;
     } else {
         writeln!(out, "  Max printable:  {} px", info.raster_width_px)?;
     }
     writeln!(out, "  Resolution:     {} DPI", info.dpi)?;
     if let Some(tape) = info.tape {
-        writeln!(out, "  Tape size:      {} mm", tape.width_mm)?;
-        writeln!(out, "  Margin:         {:.1} mm", tape.margin_mm)?;
+        if info.model_name == "PT-P900W" {
+            writeln!(out, "  Edge margin:    {:.2} mm", tape.margin_mm)?;
+        } else {
+            writeln!(out, "  Tape size:      {} mm", tape.width_mm)?;
+            writeln!(out, "  Margin:         {:.1} mm", tape.margin_mm)?;
+        }
     }
 
     if debug {
@@ -930,6 +978,9 @@ fn write_info(
 
 /// Build a label from a layout file or ad-hoc text/images, then print or save.
 fn execute_print(args: &PrintArgs, ignored: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if args.network.is_some() && (args.copies != 1 || args.quality != QualityArg::Standard) {
+        return Err("PT-P900W Wi-Fi currently supports one label at standard quality. Omit --copies and --quality.".into());
+    }
     // Reject an invalid interval before loading profiles or opening a device.
     resolve_output_range(args)?;
     // Resolve a file once so all copies/CSV rows use the same correction.
@@ -990,6 +1041,8 @@ fn execute_print(args: &PrintArgs, ignored: &[String]) -> Result<(), Box<dyn std
             // Connect to the printer
             debug!("Connecting to printer...");
             let mut dev = CliDevice::open(
+                args.network,
+                args.timeout.min(5),
                 args.bluetooth.as_deref(),
                 args.usb,
                 args.usbprint.as_deref(),
@@ -1306,6 +1359,8 @@ fn resolve_layout_target(
         Ok((w, w as u16, None))
     } else {
         let mut dev = CliDevice::open(
+            args.network,
+            args.timeout.min(5),
             args.bluetooth.as_deref(),
             args.usb,
             args.usbprint.as_deref(),
@@ -1496,6 +1551,12 @@ fn print_to_device(
         )?;
     }
 
+    if let Some(ip) = args.network {
+        println!(
+            "Sent one label to PT-P900W at {ip}. Check the printer for the result before sending another label."
+        );
+        return Ok(());
+    }
     let tape_mm = bitmap.width() as f64 / f64::from(dev.dpi()) * 25.4;
     println!(
         "Printed {} cop{} ({:.1} mm of tape each)",
@@ -2442,6 +2503,44 @@ mod tests {
 
     fn print_matches(argv: &[&str]) -> ArgMatches {
         Cli::command().get_matches_from(argv)
+    }
+
+    #[test]
+    fn network_selection_is_explicit_and_exclusive() {
+        for command in ["info", "print"] {
+            let base = ["ptouch", command, "--network", "192.0.2.10"];
+            assert!(Cli::try_parse_from(base).is_ok());
+            for extra in [
+                ["--usb", "1:2"],
+                ["--usbprint", "id"],
+                ["--bluetooth", "addr"],
+            ] {
+                assert!(Cli::try_parse_from(base.into_iter().chain(extra)).is_err());
+            }
+            assert!(Cli::try_parse_from(["ptouch", command, "--network", "bad"]).is_err());
+        }
+        for extra in [
+            "--chain",
+            "--precut",
+            "--list-vars",
+            "--output=x",
+            "--media-width=12",
+            "--csv=x",
+            "--tape-width=150",
+        ] {
+            assert!(
+                Cli::try_parse_from(["ptouch", "print", "--network", "192.0.2.10", extra]).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_network_settings_fail_before_connecting() {
+        for extra in ["--copies=2", "--quality=high", "--quality=draft"] {
+            let args = batch_args(&["--network", "0.0.0.0", extra, "Test"]);
+            let error = execute_print(&args, &[]).unwrap_err();
+            assert!(error.to_string().contains("one label at standard quality"));
+        }
     }
 
     #[test]
