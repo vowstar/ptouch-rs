@@ -69,13 +69,19 @@ Tape widths include 3.5, 6, 9, 12, 18, 24 and 36 mm, depending on the printer.
 For the PT-E550W, see
 [manual tape selection](docs/troubleshooting.md#pt-e550w).
 
+### PT-P900W over Wi-Fi
+
+In the [editor](docs/gui.md#pt-p900w-over-wi-fi), select **Wi-Fi (PT-P900W)**,
+enter the printer’s IP address and select **Check printer**. The
+[CLI](docs/cli.md#pt-p900w-over-wi-fi) uses `--network IP`. Both are experimental.
+
 ### Bluetooth
 
 | Platform | Supported printers | Setup |
 | --- | --- | --- |
 | Linux | PT-P710BT and PT-D610BT | [Pair with BlueZ](docs/bluetooth.md#linux) |
 | macOS | PT-P300BT with 12 mm tape | [Pair in Bluetooth settings](docs/bluetooth.md#macos) |
-| Windows | USB only | [Windows drivers](docs/windows.md) |
+| Windows | No Bluetooth support | [Windows drivers](docs/windows.md) |
 
 Linux Bluetooth requires version 0.17.0 or later. If your package is older,
 [build from source](docs/building.md).
