@@ -7,7 +7,7 @@ use log::info;
 
 use ptouch_core::protocol::PrintQuality;
 
-use crate::state::{AppState, CanvasEditTarget, CanvasTarget};
+use crate::state::{AppState, CanvasEditTarget, CanvasTarget, PrinterTarget};
 
 /// Render the left sidebar.
 pub fn show_sidebar(ui: &mut egui::Ui, state: &mut AppState) {
@@ -41,12 +41,14 @@ pub fn show_sidebar(ui: &mut egui::Ui, state: &mut AppState) {
 
 /// Printer connection section.
 fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
-    ui.heading("Printer");
+    let heading = ui.heading("Connection");
     ui.add_space(4.0);
 
     let old_target = state.printer_target.clone();
     ui.add_enabled_ui(!state.is_printer_busy(), |ui| {
-        egui::ComboBox::from_label("Connection")
+        egui::ComboBox::from_id_salt("printer_connection")
+            .width(ui.available_width())
+            .truncate()
             .selected_text(state.printer_target.label())
             .show_ui(ui, |ui| {
                 ui.selectable_value(
@@ -54,24 +56,50 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
                     crate::state::PrinterTarget::Usb,
                     "USB (automatic)",
                 );
+                let wifi = PrinterTarget::Network(String::new());
+                if ui
+                    .selectable_label(state.printer_target.is_network(), wifi.label())
+                    .clicked()
+                    && !state.printer_target.is_network()
+                {
+                    state.printer_target = wifi;
+                }
                 for target in state.usb_targets.iter().chain(&state.bluetooth_targets) {
                     ui.selectable_value(&mut state.printer_target, target.clone(), target.label());
                 }
-            });
+            })
+            .response
+            .labelled_by(heading.id)
+            .on_hover_text(state.printer_target.label());
     });
     if state.printer_target != old_target {
         state.calibration_enabled = false;
         state.printer_connected = false;
-        state.bluetooth_status = None;
+        state.preview_status = None;
         state.printer_quality_modes = false;
         state.print_quality = PrintQuality::Standard;
         state.preview_uses_printer = false;
         state.update_tape_pixels();
         state.mark_dirty();
         state.printer_model = None;
-        state.printer_status = Some("Connecting...".to_string());
+        state.printer_device = None;
+        state.printer_manual_tape = false;
+        state.printer_media_error = None;
         state.auto_cut = !state.printer_target.is_bluetooth();
-        state.request_printer_status();
+        if state.printer_target.is_network() {
+            state.printer_status = None;
+            if let Some(tx) = &state.printer_cmd_tx {
+                let _ = tx.send(crate::state::PrinterCommand::PausePolling);
+            }
+        } else {
+            state.printer_status = Some("Connecting...".to_string());
+            state.request_printer_status();
+        }
+    }
+
+    if state.printer_target.is_network() {
+        show_network(ui, state);
+        return;
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -121,6 +149,67 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
     }
 }
 
+fn show_network(ui: &mut egui::Ui, state: &mut AppState) {
+    if state.printer_cmd_tx.is_none() {
+        ui.label("Offline mode. Reopen the editor without --offline to connect.");
+        return;
+    }
+    ui.small("Experimental · Use a trusted local network.");
+    let enabled = !state.is_printer_busy();
+    let PrinterTarget::Network(address) = &mut state.printer_target else {
+        return;
+    };
+    let label = ui.label("Printer IP address");
+    let edit = ui
+        .add_enabled(
+            enabled,
+            egui::TextEdit::singleline(address)
+                .hint_text("e.g. 192.0.2.10")
+                .char_limit(64)
+                .desired_width(ui.available_width()),
+        )
+        .labelled_by(label.id);
+    if edit.changed() {
+        state.printer_connected = false;
+        state.printer_model = None;
+        state.printer_status = None;
+        state.preview_status = None;
+        state.calibration_enabled = false;
+    }
+    if state.printer_needs_check {
+        ui.label("Transfer interrupted. Check for a printed label before retrying.");
+        if ui.button("I checked the printer").clicked() {
+            state.printer_needs_check = false;
+            state.request_printer_status();
+        }
+        return;
+    }
+    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let valid = address.trim().parse::<std::net::IpAddr>().is_ok();
+    let check = ui
+        .add_enabled(
+            enabled && !address.trim().is_empty(),
+            egui::Button::new("Check printer"),
+        )
+        .on_hover_text("Read the model and tape width without feeding or cutting tape.");
+    if enabled && (enter || check.clicked()) {
+        if valid {
+            state.request_printer_status();
+        } else {
+            state.printer_status = Some("Enter an IP address without a port or URL.".into());
+        }
+    }
+    if state.connecting {
+        ui.label("Checking printer and tape…");
+    } else if state.operation_in_progress {
+        ui.label("Sending label…");
+    } else if let Some(message) = &state.printer_status {
+        ui.label(message);
+    } else {
+        ui.small("Check the model and tape without printing.");
+    }
+}
+
 /// Tape width selection section.
 fn show_tape_section(ui: &mut egui::Ui, state: &mut AppState) {
     ui.heading("Tape");
@@ -148,7 +237,7 @@ fn show_tape_section(ui: &mut egui::Ui, state: &mut AppState) {
     }
 
     ui.add_enabled_ui(
-        !state.printer_target.is_bluetooth() || !state.printer_connected,
+        state.printer_target.is_usb() || !state.printer_connected,
         |ui| {
             egui::ComboBox::from_label("Width")
                 .selected_text(&current_label)
@@ -202,7 +291,10 @@ fn show_tape_section(ui: &mut egui::Ui, state: &mut AppState) {
 fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
     ui.heading("Print Options");
     ui.add_space(4.0);
-    if state.printer_target.is_bluetooth() {
+    if state.printer_target.is_network() {
+        ui.label("Automatic final cut");
+        ui.small("Use standard TZe tape suitable for cutting.");
+    } else if state.printer_target.is_bluetooth() {
         if cfg!(target_os = "linux") {
             ui.label("Automatic final cut");
         } else {
@@ -815,6 +907,66 @@ mod tests {
             state,
             vec![pointer_event(pos, egui::PointerButton::Primary, false)],
         );
+    }
+
+    #[test]
+    fn network_address_requires_an_explicit_check_and_edits_invalidate_it() {
+        use crate::state::PrinterCommand;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = AppState {
+            printer_cmd_tx: Some(tx),
+            printer_connected: true,
+            ..Default::default()
+        };
+        let context = egui::Context::default();
+        click_printer(&context, &mut state, "USB (automatic)");
+        click_printer(&context, &mut state, "Wi-Fi (PT-P900W)");
+        assert!(matches!(rx.try_recv(), Ok(PrinterCommand::PausePolling)));
+        assert!(!state.printer_ready_for_output());
+        click_printer(&context, &mut state, "e.g. 192.0.2.10");
+        printer_frame(
+            &context,
+            &mut state,
+            vec![egui::Event::Text("192.0.2.".into())],
+        );
+        click_printer(&context, &mut state, "Check printer");
+        assert!(
+            state
+                .printer_status
+                .as_ref()
+                .unwrap()
+                .contains("IP address")
+        );
+        assert!(rx.try_recv().is_err());
+        click_printer(&context, &mut state, "192.0.2.");
+        printer_frame(
+            &context,
+            &mut state,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::End,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                },
+                egui::Event::Text("10".into()),
+            ],
+        );
+        assert!(rx.try_recv().is_err());
+        click_printer(&context, &mut state, "Check printer");
+        assert!(
+            matches!(rx.try_recv(),Ok(PrinterCommand::Poll(PrinterTarget::Network(ip))) if ip=="192.0.2.10")
+        );
+        assert!(state.connecting);
+        click_printer(&context, &mut state, "Check printer");
+        assert!(rx.try_recv().is_err());
+        state.connecting = false;
+        state.printer_connected = true;
+        click_printer(&context, &mut state, "192.0.2.10");
+        printer_frame(&context, &mut state, vec![egui::Event::Text("1".into())]);
+        assert!(!state.printer_connected);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

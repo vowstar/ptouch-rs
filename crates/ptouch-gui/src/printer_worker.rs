@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 
-//! Background worker for non-blocking USB and Bluetooth printer operations.
+//! Background worker for non-blocking USB, Wi-Fi and Bluetooth printer operations.
 
 #[cfg(target_os = "macos")]
 use std::io::Write;
@@ -20,6 +20,8 @@ use crate::state::{PrinterCommand, PrinterEvent, PrinterResponse, PrinterTarget}
 
 #[cfg(target_os = "linux")]
 mod linux;
+
+mod network;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 #[cfg(target_os = "macos")]
@@ -42,8 +44,9 @@ pub fn printer_worker(
         match cmd_rx.recv_timeout(POLL_INTERVAL) {
             #[cfg(any(target_os = "linux", target_os = "macos", test))]
             Ok(PrinterCommand::DiscoverBluetooth) => discover_bluetooth(&resp_tx, &ctx),
+            Ok(PrinterCommand::PausePolling) => poll_enabled = false,
             Ok(PrinterCommand::Poll(target)) => {
-                if !target.is_bluetooth() {
+                if target.is_usb() {
                     discover_usb(&resp_tx, &ctx);
                 }
                 current_target = target;
@@ -54,7 +57,7 @@ pub fn printer_worker(
             Ok(PrinterCommand::Print {
                 raster_lines,
                 options,
-                bluetooth_status,
+                preview_status,
                 target,
                 cancellation,
             }) => {
@@ -68,7 +71,7 @@ pub fn printer_worker(
                     (&resp_tx, &ctx),
                     &raster_lines,
                     options,
-                    bluetooth_status.as_ref(),
+                    preview_status.as_ref(),
                     &cancellation,
                 );
             }
@@ -86,7 +89,7 @@ pub fn printer_worker(
                     do_feed_and_cut(&current_target, &resp_tx, &ctx, cancellation, media_width);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if poll_enabled && !current_target.is_bluetooth() {
+                if poll_enabled && current_target.is_usb() {
                     do_poll(&current_target, &resp_tx, &ctx);
                 }
             }
@@ -152,6 +155,7 @@ fn discover_bluetooth(resp_tx: &mpsc::Sender<PrinterEvent>, ctx: &egui::Context)
 
 fn do_poll(target: &PrinterTarget, tx: &mpsc::Sender<PrinterEvent>, ctx: &egui::Context) {
     let response = match target {
+        PrinterTarget::Network(address) => network::poll(address),
         PrinterTarget::Usb | PrinterTarget::UsbAt(_) => poll_usb(target),
         #[cfg(windows)]
         PrinterTarget::UsbPrint { .. } => poll_usb(target),
@@ -203,7 +207,7 @@ fn poll_usb(target: &PrinterTarget) -> Result<PrinterResponse, String> {
         dpi,
         quality_modes,
         tape_width_px,
-        bluetooth_status: None,
+        preview_status: None,
     };
     let _ = dev.close();
     Ok(response)
@@ -271,7 +275,7 @@ fn parse_bluetooth_status(output: &str) -> Result<PrinterResponse, String> {
         dpi: fields[4].parse().map_err(|_| "Invalid resolution")?,
         quality_modes: false,
         tape_width_px: fields[5].parse().map_err(|_| "Invalid tape width")?,
-        bluetooth_status: None,
+        preview_status: None,
     })
 }
 
@@ -332,13 +336,12 @@ fn do_print(
     response: (&mpsc::Sender<PrinterEvent>, &egui::Context),
     raster_lines: &[Vec<u8>],
     opts: JobOptions,
-    bluetooth_status: Option<&ptouch_core::PrinterStatus>,
+    preview_status: Option<&ptouch_core::PrinterStatus>,
     cancellation: &ptouch_core::CancellationToken,
 ) -> (bool, bool) {
-    #[cfg(not(target_os = "linux"))]
-    let _ = bluetooth_status;
     let (tx, ctx) = response;
     let result = match target {
+        PrinterTarget::Network(address) => network::print(address, raster_lines, preview_status),
         PrinterTarget::Usb | PrinterTarget::UsbAt(_) => {
             print_usb(raster_lines, opts, target, cancellation.clone())
         }
@@ -348,7 +351,7 @@ fn do_print(
         }
         #[cfg(target_os = "linux")]
         PrinterTarget::Bluetooth { address, .. } => {
-            linux::print(address, raster_lines, bluetooth_status)
+            linux::print(address, raster_lines, preview_status)
         }
         #[cfg(target_os = "macos")]
         PrinterTarget::Bluetooth { address, .. } => print_bluetooth(address, raster_lines)
@@ -424,7 +427,7 @@ fn do_feed_and_cut(
     cancellation: ptouch_core::CancellationToken,
     media_width: u8,
 ) -> (bool, bool) {
-    let result = if target.is_bluetooth() {
+    let result = if !target.is_usb() {
         Err(PrintFailure::before_print(
             "Feed & Cut requires a USB connection.",
         ))

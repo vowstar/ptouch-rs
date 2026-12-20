@@ -33,6 +33,8 @@ pub struct CanvasTarget {
 /// Printer connection selected in the GUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrinterTarget {
+    /// The address is entered explicitly and stays in this editor session.
+    Network(String),
     Usb,
     UsbAt(ptouch_core::transport::UsbLocation),
     #[cfg(windows)]
@@ -51,6 +53,7 @@ pub enum PrinterTarget {
 impl PrinterTarget {
     pub fn label(&self) -> String {
         match self {
+            Self::Network(_) => "Wi-Fi (PT-P900W)".into(),
             Self::Usb => "USB (automatic)".to_string(),
             Self::UsbAt(location) => format!("USB {location}"),
             #[cfg(windows)]
@@ -78,9 +81,17 @@ impl PrinterTarget {
         }
     }
 
+    pub fn is_network(&self) -> bool {
+        matches!(self, Self::Network(_))
+    }
+
+    pub fn is_usb(&self) -> bool {
+        !self.is_network() && !self.is_bluetooth()
+    }
+
     pub fn is_bluetooth(&self) -> bool {
         match self {
-            Self::Usb | Self::UsbAt(_) => false,
+            Self::Network(_) | Self::Usb | Self::UsbAt(_) => false,
             #[cfg(windows)]
             Self::UsbPrint { .. } => false,
             #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -91,6 +102,8 @@ impl PrinterTarget {
 
 /// Commands sent from the UI thread to the printer worker.
 pub enum PrinterCommand {
+    /// Stop background USB polling while the network address is edited.
+    PausePolling,
     /// Find paired Bluetooth printers supported by this application.
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     DiscoverBluetooth,
@@ -100,7 +113,7 @@ pub enum PrinterCommand {
     Print {
         raster_lines: Vec<Vec<u8>>,
         options: ptouch_core::protocol::JobOptions,
-        bluetooth_status: Option<ptouch_core::PrinterStatus>,
+        preview_status: Option<ptouch_core::PrinterStatus>,
         target: PrinterTarget,
         cancellation: ptouch_core::CancellationToken,
     },
@@ -143,7 +156,7 @@ pub enum PrinterResponse {
         dpi: u16,
         quality_modes: bool,
         tape_width_px: u16,
-        bluetooth_status: Option<ptouch_core::PrinterStatus>,
+        preview_status: Option<ptouch_core::PrinterStatus>,
     },
     /// No printer found or previously connected printer lost.
     ConnectionError(String),
@@ -258,8 +271,8 @@ pub struct AppState {
     pub printer_needs_check: bool,
     /// Target selected for polling and printing.
     pub printer_target: PrinterTarget,
-    /// The Linux Bluetooth reply used to size the current preview.
-    pub bluetooth_status: Option<ptouch_core::PrinterStatus>,
+    /// The network or Linux Bluetooth reply used to size the current preview.
+    pub preview_status: Option<ptouch_core::PrinterStatus>,
     pub bluetooth_targets: Vec<PrinterTarget>,
     pub bluetooth_discovering: bool,
     pub bluetooth_discovery_error: Option<String>,
@@ -357,7 +370,7 @@ impl Default for AppState {
             printer_media_error: None,
             printer_needs_check: false,
             printer_target: PrinterTarget::Usb,
-            bluetooth_status: None,
+            preview_status: None,
             bluetooth_targets: Vec::new(),
             bluetooth_discovering: false,
             bluetooth_discovery_error: None,
@@ -1676,10 +1689,10 @@ impl AppState {
         self.printer_connected
             && !self.is_printer_busy()
             && self.printer_media_error.is_none()
-            && (!cfg!(target_os = "linux")
-                || !self.printer_target.is_bluetooth()
+            && (self.printer_target.is_usb()
+                || (self.printer_target.is_bluetooth() && !cfg!(target_os = "linux"))
                 || self
-                    .bluetooth_status
+                    .preview_status
                     .as_ref()
                     .is_some_and(|status| status.media_width == self.tape_width_mm))
             && self.printer_device.as_ref().is_none_or(|info| {
@@ -1707,7 +1720,7 @@ impl AppState {
             && !self.document_session.is_modified(&self.document());
         let old_geometry = (self.target_dpi(), self.tape_width_mm, self.tape_width_px);
         self.printer_connected = true;
-        self.bluetooth_status = None;
+        self.preview_status = None;
         self.preview_uses_printer = true;
         self.connecting = false;
         self.printer_max_px = info.max_px;
@@ -1786,9 +1799,9 @@ impl AppState {
         }
     }
 
-    /// A connected Bluetooth printer supplies both the width and the printable area.
+    /// A connected wireless printer supplies both the width and the printable area.
     pub fn apply_layout_tape(&mut self, width_mm: u8) {
-        if !self.printer_target.is_bluetooth() || !self.printer_connected {
+        if self.printer_target.is_usb() || !self.printer_connected {
             self.tape_width_mm = width_mm;
             self.update_tape_pixels();
         }

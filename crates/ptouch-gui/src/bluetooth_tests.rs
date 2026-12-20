@@ -73,7 +73,7 @@ fn bluetooth_preview_keeps_the_printers_geometry_through_layout_edits_and_histor
                     dpi: 180,
                     quality_modes: false,
                     tape_width_px: dots,
-                    bluetooth_status: expected.clone(),
+                    preview_status: expected.clone(),
                 },
             })
             .unwrap();
@@ -108,7 +108,7 @@ fn bluetooth_preview_keeps_the_printers_geometry_through_layout_edits_and_histor
         let crate::state::PrinterCommand::Print {
             raster_lines,
             options,
-            bluetooth_status,
+            preview_status,
             target: selected,
             ..
         } = rx.try_recv().unwrap()
@@ -116,7 +116,7 @@ fn bluetooth_preview_keeps_the_printers_geometry_through_layout_edits_and_histor
             panic!("expected a print command")
         };
         assert_eq!(selected, target);
-        assert_eq!(bluetooth_status, expected);
+        assert_eq!(preview_status, expected);
         assert_eq!(options.media_width, mm);
         assert!(!options.chain_print && !options.precut);
         assert_eq!(options.quality, ptouch_core::PrintQuality::Standard);
@@ -223,7 +223,7 @@ fn gui_on_private_bus() {
         wait_for_worker(&mut editor);
     }
     assert!(!editor.state.printer_ready_for_output());
-    assert!(editor.state.bluetooth_status.is_none());
+    assert!(editor.state.preview_status.is_none());
     assert!(
         editor
             .state

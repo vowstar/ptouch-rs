@@ -253,7 +253,7 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
         }
         if ui
             .add_enabled(
-                ready && !state.printer_target.is_bluetooth(),
+                ready && state.printer_target.is_usb(),
                 egui::Button::new("Feed & Cut"),
             )
             .clicked()
@@ -261,7 +261,7 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
             action = Some(ToolbarAction::Feed);
         }
         if state.operation_in_progress
-            && !state.printer_target.is_bluetooth()
+            && state.printer_target.is_usb()
             && ui.button("Cancel").clicked()
         {
             action = Some(ToolbarAction::Cancel);
@@ -347,18 +347,18 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
                 };
                 let cancellation = ptouch_core::CancellationToken::default();
                 state.cancellation = Some(cancellation.clone());
-                let bluetooth = state.printer_target.is_bluetooth();
+                let usb = state.printer_target.is_usb();
                 let options = ptouch_core::protocol::JobOptions {
                     media_width: state.tape_width_mm,
-                    chain_print: !bluetooth && !state.auto_cut,
-                    precut: !bluetooth && state.auto_cut,
+                    chain_print: usb && !state.auto_cut,
+                    precut: usb && state.auto_cut,
                     quality: state.print_quality,
                 };
                 if tx
                     .send(PrinterCommand::Print {
                         raster_lines,
                         options,
-                        bluetooth_status: state.bluetooth_status.clone(),
+                        preview_status: state.preview_status.clone(),
                         target: state.printer_target.clone(),
                         cancellation,
                     })
@@ -376,7 +376,7 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
         }
         ToolbarAction::Feed => {
             if state.printer_ready_for_output()
-                && !state.printer_target.is_bluetooth()
+                && state.printer_target.is_usb()
                 && let Some(tx) = &state.printer_cmd_tx
             {
                 let cancellation = ptouch_core::CancellationToken::default();

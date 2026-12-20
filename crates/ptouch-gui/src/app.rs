@@ -191,7 +191,7 @@ impl PtouchApp {
                     dpi,
                     quality_modes,
                     tape_width_px,
-                    bluetooth_status,
+                    preview_status,
                 } => {
                     let initial_blank = self.state.elements.is_empty()
                         && self.state.document_session.current_path().is_none()
@@ -202,7 +202,7 @@ impl PtouchApp {
                     let old_dpi = self.state.target_dpi();
                     let old_width_mm = self.state.tape_width_mm;
                     self.state.printer_connected = true;
-                    self.state.bluetooth_status = bluetooth_status;
+                    self.state.preview_status = preview_status;
                     self.state.printer_device = None;
                     self.state.printer_manual_tape = false;
                     self.state.printer_media_error = None;
@@ -216,9 +216,20 @@ impl PtouchApp {
                     if !quality_modes {
                         self.state.print_quality = ptouch_core::protocol::PrintQuality::Standard;
                     }
+                    let width = if media_width == 4 {
+                        "3.5".into()
+                    } else {
+                        media_width.to_string()
+                    };
                     self.state.printer_model =
-                        Some(format!("{}: {} mm {}", model_name, media_width, media_type));
-                    self.state.printer_status = Some("Connected".to_string());
+                        Some(format!("{model_name}: {width} mm {media_type}"));
+                    self.state.printer_status = Some(if self.state.printer_target.is_network() {
+                        format!(
+                            "{model_name} ready · {width} mm {media_type}. Check the preview before printing."
+                        )
+                    } else {
+                        "Connected".to_string()
+                    });
                     if media_width > 0 {
                         self.state.tape_width_mm = media_width;
                     }
@@ -236,7 +247,7 @@ impl PtouchApp {
                     }
                 }
                 PrinterResponse::ConnectionError(message) => {
-                    self.state.bluetooth_status = None;
+                    self.state.preview_status = None;
                     self.state.printer_status = Some(message);
                     self.state.printer_model = None;
                     self.state.printer_connected = false;
@@ -260,11 +271,27 @@ impl PtouchApp {
                 PrinterResponse::Error(msg) => {
                     self.state.operation_in_progress = false;
                     self.state.cancellation = None;
-                    if self.state.bluetooth_status.take().is_some() {
+                    if self.state.printer_target.is_network() {
+                        self.state.printer_connected = false;
+                        self.state.preview_status = None;
+                        self.state.printer_status = Some(msg.clone());
+                    } else if self.state.preview_status.take().is_some() {
                         self.state.printer_connected = false;
                         self.state.printer_status = Some("Refresh before printing again.".into());
                     }
                     self.state.status_message = msg;
+                }
+                PrinterResponse::SubmissionUnconfirmed
+                    if self.state.printer_target.is_network() =>
+                {
+                    self.state.operation_in_progress = false;
+                    self.state.cancellation = None;
+                    self.state.printer_connected = false;
+                    self.state.preview_status = None;
+                    self.state.printer_status = Some(
+                        "Label sent. Check the result before sending another. Select “Check printer” to continue.".into()
+                    );
+                    self.state.status_message = "Label sent. Check the printer.".into();
                 }
                 PrinterResponse::SubmissionUnconfirmed => {
                     self.state.operation_in_progress = false;
@@ -857,7 +884,7 @@ mod tests {
                 dpi: 180,
                 quality_modes: false,
                 tape_width_px: 128,
-                bluetooth_status: None,
+                preview_status: None,
             },
         }
     }
@@ -1031,6 +1058,89 @@ mod tests {
     }
 
     #[test]
+    fn network_preview_and_single_submission_follow_the_checked_address() {
+        use crate::panels::toolbar::{ToolbarAction, execute_action};
+        use crate::state::PrinterCommand;
+        let (commands, rx) = mpsc::channel();
+        let target = PrinterTarget::Network("192.0.2.10".into());
+        let (mut editor, events) = app(AppState {
+            printer_target: target.clone(),
+            connecting: true,
+            printer_cmd_tx: Some(commands),
+            ..Default::default()
+        });
+        let mut bytes = [0; 32];
+        bytes[..6].copy_from_slice(b"\x80\x20B0o0");
+        bytes[10..12].copy_from_slice(&[12, 1]);
+        let status = ptouch_core::PrinterStatus::from_bytes(&bytes).unwrap();
+        let connected = |target| PrinterEvent {
+            target: Some(target),
+            response: PrinterResponse::Connected {
+                model_name: "PT-P900W".into(),
+                media_width: 12,
+                media_type: "Laminated tape".into(),
+                max_px: 560,
+                dpi: 360,
+                quality_modes: false,
+                tape_width_px: 150,
+                preview_status: Some(status.clone()),
+            },
+        };
+        events
+            .send(connected(PrinterTarget::Network("192.0.2.11".into())))
+            .unwrap();
+        editor.drain_printer_responses();
+        assert!(!editor.state.printer_connected);
+        events.send(connected(target.clone())).unwrap();
+        editor.drain_printer_responses();
+        let s = &mut editor.state;
+        s.apply_layout_tape(24);
+        assert_eq!(
+            (s.target_dpi(), s.tape_width_mm, s.tape_width_px),
+            (360, 12, 150)
+        );
+        assert!(s.printer_ready_for_output());
+        let mut bitmap = ptouch_render::bitmap::LabelBitmap::new(100, 150);
+        bitmap.set_pixel(1, 0, true);
+        s.preview_bitmap = Some(bitmap);
+        s.needs_rerender = false;
+        execute_action(s, ToolbarAction::Feed);
+        assert!(rx.try_recv().is_err());
+        execute_action(s, ToolbarAction::Print);
+        execute_action(s, ToolbarAction::Print);
+        let PrinterCommand::Print {
+            target: chosen,
+            raster_lines,
+            preview_status,
+            options,
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected network label")
+        };
+        assert_eq!(chosen, target);
+        assert_eq!(preview_status, Some(status));
+        assert!(!options.precut && !options.chain_print);
+        assert_eq!(raster_lines.len(), 100);
+        assert!(raster_lines.iter().all(|l| l.len() == 70));
+        assert!(rx.try_recv().is_err());
+        events
+            .send(PrinterEvent {
+                target: Some(target),
+                response: PrinterResponse::SubmissionUnconfirmed,
+            })
+            .unwrap();
+        editor.drain_printer_responses();
+        assert!(editor.state.status_message.contains("Label sent"));
+        assert!(!editor.state.printer_ready_for_output());
+        editor.state.request_printer_status();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PrinterCommand::Poll(PrinterTarget::Network(_)))
+        ));
+    }
+
+    #[test]
     fn late_usb_poll_does_not_connect_selected_bluetooth_printer() {
         let (mut app, tx) = app(AppState {
             printer_target: PrinterTarget::Bluetooth {
@@ -1063,7 +1173,7 @@ mod tests {
                 dpi: 180,
                 quality_modes: false,
                 tape_width_px: 64,
-                bluetooth_status: None,
+                preview_status: None,
             },
         })
         .unwrap();
