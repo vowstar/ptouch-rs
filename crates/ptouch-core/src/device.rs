@@ -48,11 +48,17 @@ bitflags! {
         const USBPRINT_VERIFIED = 1 << 11;
         /// PT-P710BT raster page settings from Brother's command reference.
         const P710BT_RASTER = 1 << 12;
+        /// Send host-side cut-control commands (ESC i M auto-cut + ESC i K
+        /// advanced mode) with every page, per Brother's PT-E550W/P750W/
+        /// P710BT raster command reference. Without them the printer applies
+        /// its own Cut Option menu, which can conflict with the host's
+        /// end-of-job eject+cut (observed on PT-E560BT: cut fired mid-feed).
+        const HOST_CUT_MODE = 1 << 13;
     }
 }
 
 impl DeviceFlags {
-    pub(crate) fn uses_tze_page_settings(self) -> bool {
+    pub fn uses_tze_page_settings(self) -> bool {
         self.intersects(Self::E550W_RASTER | Self::P710BT_RASTER)
     }
 }
@@ -125,6 +131,28 @@ pub(crate) const PT_P710BT: DeviceInfo = DeviceInfo {
         .union(DeviceFlags::WAIT_FOR_RECEIVE_READY)
         .union(DeviceFlags::AUTO_STATUS_NOTIFICATION)
         .union(DeviceFlags::USBPRINT_VERIFIED),
+};
+
+pub(crate) const PT_E560BT: DeviceInfo = DeviceInfo {
+    vid: 0x04f9,
+    pid: 0x2203,
+    name: "PT-E560BT",
+    max_px: 128,
+    dpi: 180,
+    // NOTE: P710BT_RASTER (TZE page-settings path) was tested here 2026-12-19
+    // and REVERTED: the hybrid stream (D460BT magic + TZE info byte 0x84 +
+    // ESC i M/K/d commands) stalled the printer mid-raster (~3.9 KB in).
+    // 2026-12-19 follow-up: HOST_CUT_MODE adds ONLY the two documented mode
+    // commands (ESC i M 0x40 auto-cut on + ESC i K cut-at-end) to the proven
+    // stream — no TZE info byte, no page settings, no margin command.
+    // Pending hardware verification; revert by dropping the flag if the
+    // firmware rejects them. See Workstation_Changelog.md.
+    flags: DeviceFlags::P700_INIT
+        .union(DeviceFlags::USE_INFO_CMD)
+        .union(DeviceFlags::D460BT_MAGIC)
+        .union(DeviceFlags::WAIT_FOR_RECEIVE_READY)
+        .union(DeviceFlags::AUTO_STATUS_NOTIFICATION)
+        .union(DeviceFlags::HOST_CUT_MODE),
 };
 
 /// Static table of all supported P-Touch devices.
@@ -382,18 +410,7 @@ static DEVICE_TABLE: &[DeviceInfo] = &[
             .union(DeviceFlags::USE_INFO_CMD)
             .union(DeviceFlags::D460BT_MAGIC),
     },
-    DeviceInfo {
-        vid: 0x04f9,
-        pid: 0x2203,
-        name: "PT-E560BT",
-        max_px: 128,
-        dpi: 180,
-        flags: DeviceFlags::P700_INIT
-            .union(DeviceFlags::USE_INFO_CMD)
-            .union(DeviceFlags::D460BT_MAGIC)
-            .union(DeviceFlags::WAIT_FOR_RECEIVE_READY)
-            .union(DeviceFlags::AUTO_STATUS_NOTIFICATION),
-    },
+    PT_E560BT,
     // This model uses PackBits/P700 commands, without D460BT_MAGIC.
     DeviceInfo {
         vid: 0x04f9,

@@ -196,13 +196,19 @@ struct PrintArgs {
     #[arg(long)]
     precut: bool,
 
+    /// Half-cut between labels (keep backing intact) on PT-P900W Wi-Fi and
+    /// TZe page-settings printers (PT-E560BT / PT-P710BT / PT-E550W class).
+    /// Unavailable on fabric iron-on, heat shrink, and non-laminated tapes.
+    #[arg(long)]
+    half_cut: bool,
+
+    /// Special tape mode: disable all cutting (tapes that need scissors)
+    #[arg(long)]
+    special_tape: bool,
+
     /// Print quality (high and draft need a printer with quality modes)
     #[arg(long, value_enum, default_value = "standard")]
     quality: QualityArg,
-
-    /// Leave backing intact between labels (PT-P900W Wi-Fi only)
-    #[arg(long, requires = "network")]
-    half_cut: bool,
 
     /// Number of copies (1 to 100 on PT-P900W Wi-Fi)
     #[arg(long, default_value = "1")]
@@ -481,16 +487,25 @@ impl PrintDevice for CliDevice {
     ) -> Result<(), PtouchError> {
         let quality = args.quality.to_print_quality();
         let precut = args.precut;
+        let half_cut = args.half_cut;
+        let special_tape = args.special_tape;
         match self {
             Self::Network(device, timeout) => device.send_job(lines, args.network_job(), *timeout),
-            Self::Usb(device) if precut => {
+            Self::Usb(device) if precut && !half_cut && !special_tape => {
                 device.print_raster_with_precut(lines, chain_print, quality)
             }
-            Self::Usb(device) => device.print_raster(lines, chain_print, false, quality),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Bluetooth(device) => {
-                device.print_raster_with_options(lines, chain_print, precut, quality)
+            Self::Usb(device) => {
+                device.print_raster(lines, chain_print, precut, half_cut, special_tape, quality)
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Bluetooth(device) => device.print_raster_with_options(
+                lines,
+                chain_print,
+                precut,
+                half_cut,
+                special_tape,
+                quality,
+            ),
         }
     }
 }
@@ -2544,7 +2559,8 @@ mod tests {
             }
             assert!(Cli::try_parse_from(["ptouch", command, "--network", "bad"]).is_err());
         }
-        assert!(Cli::try_parse_from(["ptouch", "print", "--half-cut", "Test"]).is_err());
+        // `--half-cut` is also supported on USB/Bluetooth TZe models (e.g. PT-E560BT).
+        assert!(Cli::try_parse_from(["ptouch", "print", "--half-cut", "Test"]).is_ok());
         let args = batch_args(&[
             "--network",
             "192.0.2.10",
@@ -2804,6 +2820,8 @@ mod tests {
             args: &PrintArgs,
         ) -> Result<(), PtouchError> {
             let precut = args.precut;
+            let half_cut = args.half_cut;
+            let special_tape = args.special_tape;
             let quality = args.quality.to_print_quality();
             self.print_calls += 1;
             self.precuts.push(precut);
@@ -2815,7 +2833,10 @@ mod tests {
                 media_width: 12,
                 chain_print,
                 precut,
+                half_cut,
+                special_tape,
                 quality,
+                ..Default::default()
             };
             let flags = match self.model {
                 TestModel::P710Bt => {

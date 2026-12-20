@@ -340,6 +340,8 @@ fn preflight_rejects_a_wrong_model_busy_printer_unknown_tape_or_invalid_raster()
             &[vec![0; line_bytes]],
             true,
             true,
+            false,
+            false,
             PrintQuality::Standard,
         );
         assert!(matches!(
@@ -545,6 +547,8 @@ fn d610bt_sends_usb_page_bytes_and_waits_for_each_completion() {
                 &[vec![0; 16], marked.to_vec()],
                 chain,
                 precut,
+                false,
+                false,
                 PrintQuality::Standard,
             )
             .unwrap();
@@ -575,7 +579,7 @@ fn d610bt_lost_or_wrong_completion_stops_later_pages() {
         printer.init().unwrap();
         let lines = [vec![0; 16]];
         let error = printer
-            .print_raster_with_options(&lines, true, false, PrintQuality::Standard)
+            .print_raster_with_options(&lines, true, false, false, false, PrintQuality::Standard)
             .unwrap_err();
         if wrong_model {
             assert!(matches!(error, PtouchError::StatusError(_)));

@@ -436,7 +436,14 @@ fn print_usb(
     cancellation: ptouch_core::CancellationToken,
 ) -> Result<PrintOutcome, PrintFailure> {
     run_usb_job(target, cancellation, opts.media_width, |dev| {
-        dev.print_raster_outcome(raster_lines, opts.chain_print, opts.precut, opts.quality)
+        dev.print_raster_outcome(
+            raster_lines,
+            opts.chain_print,
+            opts.precut,
+            opts.half_cut,
+            opts.special_tape,
+            opts.quality,
+        )
     })
 }
 

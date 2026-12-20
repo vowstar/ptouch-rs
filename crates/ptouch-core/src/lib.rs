@@ -32,7 +32,7 @@ pub use bluetooth::BluetoothDevice;
 pub use control::CancellationToken;
 pub use device::{DeviceFlags, DeviceInfo, PrinterInfo};
 pub use error::{PtouchError, Result};
-pub use protocol::PrintQuality;
+pub use protocol::{CutMode, PrintQuality};
 pub use session::PrintOutcome;
 pub use status::PrinterStatus;
 pub use tape::TapeInfo;
