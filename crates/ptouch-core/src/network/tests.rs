@@ -207,40 +207,45 @@ fn network_copies_share_one_connection_and_use_the_documented_page_sequence() {
         );
         assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
-    for (copies, half_cut, chain, mode) in [
-        (1, false, true, 0),
-        (2, true, false, 12),
-        (3, false, false, 8),
-        (100, true, true, 4),
-    ] {
-        printer
-            .send_job(
-                &lines,
-                NetworkJob {
-                    copies,
-                    half_cut,
-                    chain,
-                },
-                TIMEOUT,
-            )
-            .unwrap();
-        let bytes = read_job(&listener);
-        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-        let mut expected = vec![0; 200];
-        expected.extend_from_slice(b"\x1b@");
-        for page in 1..=copies {
-            expected.extend_from_slice(b"\x1bia\x01\x1biz\x0e\x00\x0c\x00\x39\x00\x00\x00");
-            expected.push(match page {
-                n if n == copies => 2,
-                1 => 0,
-                _ => 1,
-            });
-            expected.extend_from_slice(b"\x00\x1biM\x40\x1biA\x01\x1biK");
-            expected.push(mode);
-            expected.extend_from_slice(b"\x1bid\x0e\x00M\x02");
-            expected.extend_from_slice(&[b'Z'; 57]);
-            expected.push(if page == copies { 0x1a } else { 0x0c });
+    for copies in [1, 2, 3, 100] {
+        for (half_cut, chain, cuts) in [
+            (false, false, b"\x1biM\x40\x1biA\x01\x1biK\x08".as_slice()),
+            (true, false, b"\x1biM\x00\x1biK\x0c"),
+            (false, true, b"\x1biM\x00\x1biK\x00"),
+            (true, true, b"\x1biM\x00\x1biK\x04"),
+        ] {
+            printer
+                .send_job(
+                    &lines,
+                    NetworkJob {
+                        copies,
+                        half_cut,
+                        chain,
+                    },
+                    TIMEOUT,
+                )
+                .unwrap();
+            let bytes = read_job(&listener);
+            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+            let mut expected = vec![0; 200];
+            expected.extend_from_slice(b"\x1b@");
+            for page in 1..=copies {
+                expected.extend_from_slice(b"\x1bia\x01\x1biz\x0e\x00\x0c\x00\x39\x00\x00\x00");
+                expected.push(match page {
+                    n if n == copies => 2,
+                    1 => 0,
+                    _ => 1,
+                });
+                expected.push(0);
+                expected.extend_from_slice(cuts);
+                expected.extend_from_slice(b"\x1bid\x0e\x00M\x02");
+                expected.extend_from_slice(&[b'Z'; 57]);
+                expected.push(if page == copies { 0x1a } else { 0x0c });
+            }
+            assert_eq!(
+                bytes, expected,
+                "copies={copies} half_cut={half_cut} chain={chain}"
+            );
         }
-        assert_eq!(bytes, expected);
     }
 }
