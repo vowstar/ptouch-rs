@@ -50,9 +50,7 @@ pub enum PtouchError {
     Network(String),
 
     /// Network transfer stopped after opening the print connection.
-    #[error(
-        "Transfer interrupted. Check the printer before retrying, as the label may already have printed."
-    )]
+    #[error("Transfer interrupted. Check how many labels printed before retrying.")]
     NetworkTransferInterrupted,
 
     /// Native Bluetooth communication or setup error.

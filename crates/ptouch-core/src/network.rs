@@ -54,7 +54,43 @@ fn tze_tape(width: u8) -> Option<crate::TapeInfo> {
     })
 }
 
-/// One printer and the cassette detected before rendering a single label.
+/// One PT-P900W job. All copies use the same raster and cassette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkJob {
+    /// Number of identical labels (1 through 100).
+    pub copies: u32,
+    /// Cut the label layer while leaving the backing intact between copies.
+    pub half_cut: bool,
+    /// Defer the final feed and cut until the next job or printer operation.
+    pub chain: bool,
+}
+
+impl Default for NetworkJob {
+    fn default() -> Self {
+        Self {
+            copies: 1,
+            half_cut: false,
+            chain: false,
+        }
+    }
+}
+
+impl NetworkJob {
+    /// Application limit on a single unacknowledged transfer.
+    pub const MAX_COPIES: u32 = 100;
+
+    /// Reject invalid batches before contacting the printer.
+    pub fn validate(self) -> Result<()> {
+        if !(1..=Self::MAX_COPIES).contains(&self.copies) {
+            return Err(PtouchError::UnsupportedOperation(
+                "PT-P900W Wi-Fi jobs require 1 to 100 copies",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One printer and the cassette detected before rendering a label.
 pub struct NetworkPrinter {
     destination: SocketAddr,
     info: PrinterInfo,
@@ -118,7 +154,7 @@ impl NetworkPrinter {
                 dpi: P900W.dpi,
                 raster_width_px: P900W.raster_width_px,
                 flags: P900W.flags,
-                supports_chain: false,
+                supports_chain: true,
                 supports_precut: false,
                 status: Some(status),
                 tape_width_px: tape.map(|t| t.pixels),
@@ -173,45 +209,75 @@ impl NetworkPrinter {
     /// Submit one label in centered, 560-dot raster lines. A successful
     /// write cannot confirm physical printing. Never retry a partial job.
     pub fn send_label(&self, lines: &[Vec<u8>], timeout: Duration) -> Result<()> {
+        self.send_job(lines, NetworkJob::default(), timeout)
+    }
+
+    /// Submit identical copies in one connection, under one deadline. A write
+    /// failure can leave some copies printed. Check the printer before retrying.
+    pub fn send_job(
+        &self,
+        lines: &[Vec<u8>],
+        options: NetworkJob,
+        timeout: Duration,
+    ) -> Result<()> {
+        options.validate()?;
         self.check_ready()?;
         let tape = self.info.tape.ok_or(PtouchError::NotInitialized)?;
-        let job = encode_label(lines, tape.width_mm)?;
+        let mut page = encode_page(lines, tape.width_mm, options)?;
         let start = Instant::now();
         let connect_limit = timeout.min(Duration::from_secs(5));
         let mut stream = TcpStream::connect_timeout(&self.destination, connect_limit)
             .map_err(|e| PtouchError::Network(format!(
                 "Status received, but could not open {} ({e}). Check that raw printing (TCP 9100) is enabled.", self.destination
             )))?;
-        let mut pending = job.as_slice();
-        while !pending.is_empty() {
-            let Some(remaining) = timeout
-                .checked_sub(start.elapsed())
-                .filter(|t| !t.is_zero())
-            else {
-                return Err(PtouchError::NetworkTransferInterrupted);
-            };
-            let sent = stream
-                .set_write_timeout(Some(remaining))
-                .and_then(|()| stream.write(pending));
-            match sent {
-                Ok(0) | Err(_) => return Err(PtouchError::NetworkTransferInterrupted),
-                Ok(n) => pending = &pending[n..],
-            }
+        // Section 2.1: initialize once, then repeat all control codes and
+        // data per page. Reuse one compressed raster even for 100 copies.
+        let mut init = [0; 202];
+        init[200..].copy_from_slice(b"\x1b@");
+        write_until(&mut stream, &init, start, timeout)?;
+        for index in 0..options.copies {
+            let last = index + 1 == options.copies;
+            // ESC i a (4 bytes), ESC i z (3 bytes), then n1..n8 precede n9.
+            page[4 + 3 + 8] = if last { 2 } else { u8::from(index != 0) };
+            *page.last_mut().unwrap() = if last { 0x1a } else { 0x0c };
+            write_until(&mut stream, &page, start, timeout)?;
         }
         Ok(())
     }
 }
 
-fn encode_label(lines: &[Vec<u8>], width: u8) -> Result<Vec<u8>> {
+fn write_until(
+    stream: &mut TcpStream,
+    mut pending: &[u8],
+    start: Instant,
+    timeout: Duration,
+) -> Result<()> {
+    while !pending.is_empty() {
+        let Some(remaining) = timeout
+            .checked_sub(start.elapsed())
+            .filter(|t| !t.is_zero())
+        else {
+            return Err(PtouchError::NetworkTransferInterrupted);
+        };
+        let sent = stream
+            .set_write_timeout(Some(remaining))
+            .and_then(|()| stream.write(pending));
+        match sent {
+            Ok(0) | Err(_) => return Err(PtouchError::NetworkTransferInterrupted),
+            Ok(n) => pending = &pending[n..],
+        }
+    }
+    Ok(())
+}
+
+fn encode_page(lines: &[Vec<u8>], width: u8, options: NetworkJob) -> Result<Vec<u8>> {
     if lines.is_empty() || lines.len() > MAX_LINES || lines.iter().any(|l| l.len() != LINE_BYTES) {
         return Err(PtouchError::UnsupportedOperation(
             "PT-P900W needs 1 to 14173 raster lines (up to 1 m), each 560 dots wide",
         ));
     }
     let count = lines.len().max(MIN_LINES);
-    let mut job = vec![0; 200];
-    job.extend_from_slice(b"\x1b@");
-    job.extend(protocol::cmd_raster_start(P900W.flags));
+    let mut job = protocol::cmd_raster_start(P900W.flags);
     // Validate TZe type, width and length. Omit PI_RECOVER because the
     // raw network port has no USB-style status handshake.
     // Page 2 denotes the last page, including a one-page job.
@@ -223,8 +289,8 @@ fn encode_label(lines: &[Vec<u8>], width: u8) -> Result<Vec<u8>> {
     job.extend(protocol::cmd_advanced_mode(
         PrintQuality::Standard,
         false,
-        true,
-        false,
+        !options.chain,
+        options.half_cut,
     ));
     job.extend_from_slice(b"\x1bid\x0e\x00"); // 1 mm at 360 dpi
     job.extend(protocol::cmd_enable_packbits());
