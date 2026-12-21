@@ -376,11 +376,24 @@ fn do_print(
         )),
     };
     let (response, poll, check) = job_response(result, false);
+    let network_sent = matches!(response, PrinterResponse::SubmissionUnconfirmed);
     let _ = tx.send(PrinterEvent {
         target: Some(target.clone()),
         response,
     });
     ctx.request_repaint();
+    if network_sent && let PrinterTarget::Network(address) = target {
+        // Never enter this path on an interrupted transfer. Only the
+        // successful TCP write gets an automatic status refresh.
+        let response =
+            network::after_send(address).unwrap_or_else(PrinterResponse::ConnectionError);
+        let _ = tx.send(PrinterEvent {
+            target: Some(target.clone()),
+            response,
+        });
+        ctx.request_repaint();
+        return (false, false);
+    }
     (poll, check)
 }
 

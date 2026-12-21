@@ -54,7 +54,7 @@ struct LaunchArgs {
     #[arg(long)]
     offline: bool,
 
-    /// Open the Wi-Fi editor with a PT-P900W address. Select Check printer to connect
+    /// Check the Wi-Fi PT-P900W at this address on startup without printing
     #[arg(long, value_name = "IP", conflicts_with_all = ["offline", "smoke_test"])]
     network: Option<std::net::IpAddr>,
 
@@ -193,7 +193,7 @@ fn run_gui(
 }
 
 #[test]
-fn network_prefill_requires_an_address_and_an_online_editor() {
+fn network_startup_requires_an_address_and_an_online_editor() {
     let args = LaunchArgs::try_parse_from(["ptouch-gui", "--network", "192.0.2.10"]).unwrap();
     assert_eq!(args.network.unwrap().to_string(), "192.0.2.10");
     for flag in ["--offline", "--smoke-test"] {
