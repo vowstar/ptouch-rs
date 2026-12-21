@@ -46,16 +46,7 @@ fn listener() -> TcpListener {
     listener
 }
 
-#[test]
-fn status_only_then_one_complete_print_job() {
-    let listener = listener();
-    let printer = probe(&listener, &status()).unwrap();
-    assert_eq!(printer.info().tape_width_px, Some(150));
-    assert_eq!(printer.info().tape.unwrap().margin_mm, 0.71);
-    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-    let mut lines = vec![vec![0; 70]; 2];
-    lines[0][34] = 0x80;
-    printer.send_label(&lines, TIMEOUT).unwrap();
+fn read_job(listener: &TcpListener) -> Vec<u8> {
     let start = Instant::now();
     let mut stream = loop {
         match listener.accept() {
@@ -70,6 +61,20 @@ fn status_only_then_one_complete_print_job() {
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     let mut bytes = Vec::new();
     stream.read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn status_only_then_one_complete_print_job() {
+    let listener = listener();
+    let printer = probe(&listener, &status()).unwrap();
+    assert_eq!(printer.info().tape_width_px, Some(150));
+    assert_eq!(printer.info().tape.unwrap().margin_mm, 0.71);
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    let mut lines = vec![vec![0; 70]; 2];
+    lines[0][34] = 0x80;
+    printer.send_label(&lines, TIMEOUT).unwrap();
+    let bytes = read_job(&listener);
     let mut expected = vec![0; 200];
     expected.extend_from_slice(b"\x1b@\x1bia\x01\x1biz\x0e\x00\x0c\x00\x39\x00\x00\x00\x02\x00");
     expected.extend_from_slice(b"\x1biM\x40\x1biA\x01\x1biK\x08\x1bid\x0e\x00M\x02G\x47\x00\x45");
@@ -134,7 +139,7 @@ fn tze_print_areas_match_the_pin_table_for_all_widths() {
         for pin in pad..560 - pad {
             centered[69 - pin / 8] |= 1 << (pin % 8);
         }
-        let job = encode_label(&[centered], width).unwrap();
+        let job = encode_page(&[centered], width, NetworkJob::default()).unwrap();
         let data = &job[job.len() - 57 - 70..job.len() - 57];
         for pin in 0..560 {
             assert_eq!(
@@ -148,12 +153,12 @@ fn tze_print_areas_match_the_pin_table_for_all_widths() {
 
 #[test]
 fn network_length_and_line_width_are_bounded() {
-    assert!(encode_label(&[], 12).is_err());
-    assert!(encode_label(&[vec![0; 16]], 12).is_err());
+    assert!(encode_page(&[], 12, NetworkJob::default()).is_err());
+    assert!(encode_page(&[vec![0; 16]], 12, NetworkJob::default()).is_err());
     let lines = vec![vec![0; 70]; 14174];
-    assert!(encode_label(&lines, 12).is_err());
-    let job = encode_label(&lines[..14173], 12).unwrap();
-    assert_eq!(&job[213..217], &14173u32.to_le_bytes());
+    assert!(encode_page(&lines, 12, NetworkJob::default()).is_err());
+    let job = encode_page(&lines[..14173], 12, NetworkJob::default()).unwrap();
+    assert_eq!(&job[11..15], &14173u32.to_le_bytes());
     assert_eq!(job.last(), Some(&0x1a));
 }
 
@@ -179,4 +184,63 @@ fn p900w_reports_overheating_and_missing_tape() {
             .to_string()
             .contains("Load standard TZe tape")
     );
+}
+
+#[test]
+fn network_copies_share_one_connection_and_use_the_documented_page_sequence() {
+    let listener = listener();
+    let printer = probe(&listener, &status()).unwrap();
+    assert!(printer.info().supports_chain);
+    let lines = [vec![0; 70]];
+    for copies in [0, 101, u32::MAX] {
+        assert!(
+            printer
+                .send_job(
+                    &lines,
+                    NetworkJob {
+                        copies,
+                        ..Default::default()
+                    },
+                    TIMEOUT
+                )
+                .is_err()
+        );
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+    for (copies, half_cut, chain, mode) in [
+        (1, false, true, 0),
+        (2, true, false, 12),
+        (3, false, false, 8),
+        (100, true, true, 4),
+    ] {
+        printer
+            .send_job(
+                &lines,
+                NetworkJob {
+                    copies,
+                    half_cut,
+                    chain,
+                },
+                TIMEOUT,
+            )
+            .unwrap();
+        let bytes = read_job(&listener);
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        let mut expected = vec![0; 200];
+        expected.extend_from_slice(b"\x1b@");
+        for page in 1..=copies {
+            expected.extend_from_slice(b"\x1bia\x01\x1biz\x0e\x00\x0c\x00\x39\x00\x00\x00");
+            expected.push(match page {
+                n if n == copies => 2,
+                1 => 0,
+                _ => 1,
+            });
+            expected.extend_from_slice(b"\x00\x1biM\x40\x1biA\x01\x1biK");
+            expected.push(mode);
+            expected.extend_from_slice(b"\x1bid\x0e\x00M\x02");
+            expected.extend_from_slice(&[b'Z'; 57]);
+            expected.push(if page == copies { 0x1a } else { 0x0c });
+        }
+        assert_eq!(bytes, expected);
+    }
 }
