@@ -61,7 +61,8 @@ pub struct NetworkJob {
     pub copies: u32,
     /// Cut the label layer while leaving the backing intact between copies.
     pub half_cut: bool,
-    /// Defer the final feed and cut until the next job or printer operation.
+    /// Keep the strip together and defer the final feed and cut.
+    /// With half_cut disabled the strip has no cuts between labels.
     pub chain: bool,
 }
 
@@ -284,8 +285,14 @@ fn encode_page(lines: &[Vec<u8>], width: u8, options: NetworkJob) -> Result<Vec<
     job.extend_from_slice(&[0x1b, b'i', b'z', 0x0e, 0, width, 0]);
     job.extend_from_slice(&(count as u32).to_le_bytes());
     job.extend_from_slice(&[2, 0]);
-    job.extend(protocol::cmd_precut(true)); // ESC i M selects automatic cutting.
-    job.extend_from_slice(b"\x1biA\x01");
+    // ESC i M and ESC i A control full cuts between copies. Asking for a
+    // full cut every page overrides half cuts on the PT-P900W (#91).
+    // ESC i K independently controls half cuts and the final feed/cut.
+    let cut_each = !options.half_cut && !options.chain;
+    job.extend(protocol::cmd_precut(cut_each));
+    if cut_each {
+        job.extend_from_slice(b"\x1biA\x01");
+    }
     job.extend(protocol::cmd_advanced_mode(
         PrintQuality::Standard,
         false,
