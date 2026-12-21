@@ -24,7 +24,10 @@ Call `check_ready()` before rendering a single label at 360 dpi. Use
 `info().tape_width_px` for the printable height and `info().raster_width_px`
 for the centered raster lines. `send_label` applies the print head offset and
 submits the job over TCP. A successful write cannot confirm physical printing.
-Probe again for each label. See [Wi-Fi setup and limits](cli.md#pt-p900w-over-wi-fi).
+Use `send_job` with `ptouch_core::network::NetworkJob` to set `copies` (1 to 100),
+`half_cut` and `chain`. The default matches `send_label`. A batch reuses one
+compressed raster and one TCP connection under a single transfer deadline.
+Probe again for each job. See [Wi-Fi setup and limits](cli.md#pt-p900w-over-wi-fi).
 
 ## Bluetooth
 
