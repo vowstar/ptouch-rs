@@ -16,7 +16,7 @@ use std::process;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use log::debug;
-use ptouch_core::network::NetworkPrinter;
+use ptouch_core::network::{NetworkJob, NetworkPrinter};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ptouch_core::BluetoothDevice;
@@ -89,8 +89,8 @@ struct PrintArgs {
     #[arg(long, value_name = "ADDRESS")]
     bluetooth: Option<String>,
 
-    /// Send one label to a PT-P900W over Wi-Fi (experimental). Check with ptouch info --network IP first
-    #[arg(long, value_name = "IP", conflicts_with_all = ["usb", "usbprint", "bluetooth", "media_width", "tape_width", "output", "csv", "list_vars", "chain", "precut"])]
+    /// Send a job to a PT-P900W over Wi-Fi (experimental). Check with ptouch info --network IP first
+    #[arg(long, value_name = "IP", conflicts_with_all = ["usb", "usbprint", "bluetooth", "media_width", "tape_width", "output", "csv", "list_vars", "precut"])]
     network: Option<IpAddr>,
 
     /// Text lines to print (each argument = one line, max 4)
@@ -200,7 +200,11 @@ struct PrintArgs {
     #[arg(long, value_enum, default_value = "standard")]
     quality: QualityArg,
 
-    /// Number of copies
+    /// Leave backing intact between labels (PT-P900W Wi-Fi only)
+    #[arg(long, requires = "network")]
+    half_cut: bool,
+
+    /// Number of copies (1 to 100 on PT-P900W Wi-Fi)
     #[arg(long, default_value = "1")]
     copies: u32,
 
@@ -428,6 +432,16 @@ impl CliDevice {
     }
 }
 
+impl PrintArgs {
+    fn network_job(&self) -> NetworkJob {
+        NetworkJob {
+            copies: self.copies,
+            half_cut: self.half_cut,
+            chain: self.chain,
+        }
+    }
+}
+
 /// Operations used by label output, separate from discovery and connection setup.
 trait PrintDevice {
     fn dpi(&self) -> u16;
@@ -436,8 +450,7 @@ trait PrintDevice {
         &mut self,
         lines: &[Vec<u8>],
         chain_print: bool,
-        precut: bool,
-        quality: PrintQuality,
+        args: &PrintArgs,
     ) -> Result<(), PtouchError>;
 }
 
@@ -453,7 +466,7 @@ impl PrintDevice for CliDevice {
 
     fn supports_chain(&self) -> bool {
         match self {
-            Self::Network(..) => false,
+            Self::Network(..) => true,
             Self::Usb(_) => true,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Bluetooth(device) => device.supports_chain(),
@@ -464,11 +477,12 @@ impl PrintDevice for CliDevice {
         &mut self,
         lines: &[Vec<u8>],
         chain_print: bool,
-        precut: bool,
-        quality: PrintQuality,
+        args: &PrintArgs,
     ) -> Result<(), PtouchError> {
+        let quality = args.quality.to_print_quality();
+        let precut = args.precut;
         match self {
-            Self::Network(device, timeout) => device.send_label(lines, *timeout),
+            Self::Network(device, timeout) => device.send_job(lines, args.network_job(), *timeout),
             Self::Usb(device) if precut => {
                 device.print_raster_with_precut(lines, chain_print, quality)
             }
@@ -978,8 +992,11 @@ fn write_info(
 
 /// Build a label from a layout file or ad-hoc text/images, then print or save.
 fn execute_print(args: &PrintArgs, ignored: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    if args.network.is_some() && (args.copies != 1 || args.quality != QualityArg::Standard) {
-        return Err("PT-P900W Wi-Fi currently supports one label at standard quality. Omit --copies and --quality.".into());
+    if args.network.is_some() {
+        args.network_job().validate()?;
+        if args.quality != QualityArg::Standard {
+            return Err("PT-P900W Wi-Fi supports standard quality only. Omit --quality.".into());
+        }
     }
     // Reject an invalid interval before loading profiles or opening a device.
     resolve_output_range(args)?;
@@ -1528,6 +1545,25 @@ fn print_to_device(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let raster_lines = raster::bitmap_to_raster_lines(bitmap, max_px);
 
+    // The network driver streams every page in a single job. Never run
+    // that job inside the per-copy loop used by USB and Bluetooth.
+    if let Some(ip) = args.network {
+        dev.print_raster(&raster_lines, args.chain, args)?;
+        let labels = if args.copies == 1 {
+            "one label".into()
+        } else {
+            format!("{} labels", args.copies)
+        };
+        println!(
+            "Sent {labels} to PT-P900W at {ip}. Check the printer before sending another job."
+        );
+        if args.chain {
+            println!(
+                "Chain printing defers the final feed and cut. Use the printer’s Feed & Cut button to finish."
+            );
+        }
+        return Ok(());
+    }
     let total_copies = args.copies.max(1);
     for copy_idx in 0..total_copies {
         let is_last = is_last_row && copy_idx == total_copies - 1;
@@ -1543,20 +1579,9 @@ fn print_to_device(
             chain_print
         );
 
-        dev.print_raster(
-            &raster_lines,
-            chain_print,
-            args.precut,
-            args.quality.to_print_quality(),
-        )?;
+        dev.print_raster(&raster_lines, chain_print, args)?;
     }
 
-    if let Some(ip) = args.network {
-        println!(
-            "Sent one label to PT-P900W at {ip}. Check the printer for the result before sending another label."
-        );
-        return Ok(());
-    }
     let tape_mm = bitmap.width() as f64 / f64::from(dev.dpi()) * 25.4;
     println!(
         "Printed {} cop{} ({:.1} mm of tape each)",
@@ -2519,8 +2544,24 @@ mod tests {
             }
             assert!(Cli::try_parse_from(["ptouch", command, "--network", "bad"]).is_err());
         }
-        for extra in [
+        assert!(Cli::try_parse_from(["ptouch", "print", "--half-cut", "Test"]).is_err());
+        let args = batch_args(&[
+            "--network",
+            "192.0.2.10",
+            "--half-cut",
             "--chain",
+            "--copies=100",
+            "Test",
+        ]);
+        assert_eq!(
+            args.network_job(),
+            NetworkJob {
+                copies: 100,
+                half_cut: true,
+                chain: true
+            }
+        );
+        for extra in [
             "--precut",
             "--list-vars",
             "--output=x",
@@ -2536,10 +2577,15 @@ mod tests {
 
     #[test]
     fn unsupported_network_settings_fail_before_connecting() {
-        for extra in ["--copies=2", "--quality=high", "--quality=draft"] {
+        for extra in [
+            "--copies=0",
+            "--copies=101",
+            "--quality=high",
+            "--quality=draft",
+        ] {
             let args = batch_args(&["--network", "0.0.0.0", extra, "Test"]);
             let error = execute_print(&args, &[]).unwrap_err();
-            assert!(error.to_string().contains("one label at standard quality"));
+            assert!(error.to_string().contains("PT-P900W Wi-Fi"));
         }
     }
 
@@ -2755,9 +2801,10 @@ mod tests {
             &mut self,
             lines: &[Vec<u8>],
             chain_print: bool,
-            precut: bool,
-            quality: PrintQuality,
+            args: &PrintArgs,
         ) -> Result<(), PtouchError> {
+            let precut = args.precut;
+            let quality = args.quality.to_print_quality();
             self.print_calls += 1;
             self.precuts.push(precut);
             self.raster_lengths.push(lines.len());
