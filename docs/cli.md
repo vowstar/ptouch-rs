@@ -63,7 +63,7 @@ Experimental since v0.18.0. To print from the editor instead, see
 [Wi-Fi in the label editor](gui.md#pt-p900w-over-wi-fi).
 
 Connect the printer to your network first. Find its IP address in your router's
-device list. Replace `192.0.2.10` in both commands below with that address.
+device list. Replace `192.0.2.10` in the examples below with that address.
 
 **Check the printer first.** This reads the model and cassette without feeding
 or cutting tape.
@@ -80,9 +80,21 @@ cuts the label at the end.
 ptouch print --network 192.0.2.10 "Wi-Fi test"
 ```
 
-“Sent” means the computer finished sending the label. Check the printer
-before retrying to avoid duplicates. For a saved layout, replace the text
-with `--layout label.ptl`.
+**Try two copies before a long run.** Half cut leaves the backing intact
+between labels. The printer should cut through the backing at the end.
+
+```sh
+ptouch print --network 192.0.2.10 --copies 2 --half-cut "Asset tag"
+```
+
+Increase `--copies` to 100 for a longer run. Add `--chain` only if you want
+the last label to stay attached for another job. Omit it on the final job
+or press **Feed & Cut** on the printer to release the strip.
+
+For a saved layout, replace the text with `--layout label.ptl`. All copies
+travel in one job. `--job-timeout` covers the whole transfer. “Sent” means
+the computer finished writing the job. Count the labels before retrying
+an interrupted transfer to avoid duplicates.
 
 | What happened | What to check |
 | --- | --- |
@@ -92,9 +104,9 @@ with `--layout label.ptl`.
 | Wrong model or unexpected status | Run `ptouch info --network 192.0.2.10 --debug` with your printer's IP and share the model code and error in [#91](https://github.com/vowstar/ptouch-rs/issues/91). Omit your IP address. |
 
 Use a trusted local network. Status and print data travel unencrypted.
-The CLI supports one standard-quality label per command on 3.5, 6, 9, 12,
-18, 24 or 36 mm TZe tape. Batch printing, chaining, precut and special
-media are unavailable on this connection.
+The CLI supports 1 to 100 identical copies at standard quality on 3.5, 6,
+9, 12, 18, 24 or 36 mm TZe tape. CSV, precut and special media are unavailable
+on this connection.
 
 ## Print or export a range
 
@@ -210,7 +222,8 @@ The printer can cut off a short blank strip before the first label.
 | | `--chain` | Skip final feed/cut (chained labels) |
 | | `--precut` | [Request a cut before each label](#cutting-chained-labels) |
 | | `--binarize` | Choose `auto`, `threshold` or `dither` |
-| | `--copies` | Number of copies |
+| | `--copies` | Number of copies (1 to 100 over Wi-Fi) |
+| | `--half-cut` | Keep the backing intact between copies (PT-P900W Wi-Fi only) |
 | | `--quality` | `standard`, `high` or `draft` on supported models |
 | | `--range START_MM END_MM` | Print or export a ruler interval |
 | | `--calibration FILE` | Apply a saved TOML calibration profile |
@@ -218,7 +231,7 @@ The printer can cut off a short blank strip before the first label.
 | | `--media-width MM` | Select the installed TZe width if a USB PT-E550W does not report it |
 | | `--usb BUS:ADDRESS` | Select a USB device from `ptouch doctor` |
 | | `--usbprint INSTANCE_ID` | Select a Windows USBPRINT device |
-| | `--network IP` | Send one label to a [PT-P900W over Wi-Fi](#pt-p900w-over-wi-fi) |
+| | `--network IP` | Send a job to a [PT-P900W over Wi-Fi](#pt-p900w-over-wi-fi) |
 | | `--bluetooth ADDRESS` | Select a [paired Bluetooth printer](bluetooth.md) |
-| | `--job-timeout` | Maximum seconds to send one label and wait for confirmation where available (alias `--timeout`) |
+| | `--job-timeout` | Maximum seconds to send a job and wait for confirmation where available (alias `--timeout`) |
 | | `--debug` | Enable debug output |

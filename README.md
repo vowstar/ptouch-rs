@@ -72,8 +72,9 @@ For the PT-E550W, see
 ### PT-P900W over Wi-Fi
 
 In the [editor](docs/gui.md#pt-p900w-over-wi-fi), select **Wi-Fi (PT-P900W)**,
-enter the printer’s IP address and select **Check printer**. The
-[CLI](docs/cli.md#pt-p900w-over-wi-fi) uses `--network IP`. Both are experimental.
+enter the IP address and select **Check printer**. Choose **Save IP** to remember it.
+The editor and [CLI](docs/cli.md#pt-p900w-over-wi-fi) both accept `--network IP`
+and support up to 100 copies, half cut and chain printing. Wi-Fi is experimental.
 
 ### Bluetooth
 

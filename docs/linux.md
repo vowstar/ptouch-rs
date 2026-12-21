@@ -10,6 +10,11 @@ Open **P-Touch** in your application menu or run `ptouch-gui`.
 For the PT-P900W, use Wi-Fi in the [editor](gui.md#pt-p900w-over-wi-fi) or [CLI](cli.md#pt-p900w-over-wi-fi).
 You can skip USB permissions when using Wi-Fi.
 
+In the editor, **Find IP** uses `avahi-browse` and a running `avahi-daemon`
+to list local IPv4 addresses advertising `_pdl-datastream._tcp` on port 9100.
+Other printer models may appear. Pick your printer’s IP and select **Check printer**
+to verify it. If the list is empty or Avahi is unavailable, enter the IP manually.
+
 For Bluetooth, use version 0.17.0 or later and follow the [BlueZ pairing instructions](bluetooth.md#linux).
 For NixOS, use the [system package set](building.md#nix-and-nixos).
 

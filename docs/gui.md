@@ -23,12 +23,21 @@ Experimental since v0.18.0. Connect the printer to a trusted local network
 first. Use standard TZe tape suitable for automatic cutting.
 
 1. In **Printer and tape**, open **Connection** and choose **Wi-Fi (PT-P900W)**.
-2. Enter the printer’s IP address, then select **Check printer**. This reads the cassette without feeding or cutting tape.
-3. Check the width and preview. The editor uses the printer’s 360 dpi resolution.
-4. Select **Print** once. The editor checks the tape again before sending one label. If you changed the cassette, select **Check printer** and review the updated preview first.
+2. Enter the printer’s IP address or use **Find IP** on [Linux](linux.md). Select **Check printer** to read the model and cassette without printing.
+3. Check the tape width and preview at 360 dpi. Select **Save IP** to remember this address on this computer. **Forget saved IP** removes it from preferences.
+4. Select **Print…** and review the address, tape and quantity. Start with two copies to test **Half cut**. The backing should stay intact between labels.
+5. Leave **Chain printing** off to cut the strip at the end. To continue with another job, turn it on. Press **Feed & Cut** on the printer when you want to release the strip.
+6. Select **Print 2 labels**. The editor checks the cassette again. If you changed the tape, select **Check printer** and review the updated preview.
 
-“Label sent” means the transfer finished. Check the printed label before
-sending another. Select **Check printer** to prepare the next label.
+Each dialog starts with one copy and both options off. You can send up to 100
+identical labels per job. A successful transfer does not confirm that all the
+labels printed. Count them before retrying. Select **Check printer** for the next job.
+
+When you reopen the editor with Wi-Fi selected, the saved IP fills the address
+field. You can also launch `ptouch-gui --network 192.0.2.10` with your printer’s
+IP. This overrides the saved address for this session. Neither method contacts
+the printer until you select **Check printer**. Addresses stay out of label files.
+
 If the printer does not respond, see [Wi-Fi troubleshooting](cli.md#pt-p900w-over-wi-fi).
 
 ## Files and shortcuts
