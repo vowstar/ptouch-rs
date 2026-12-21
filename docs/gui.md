@@ -29,14 +29,25 @@ first. Use standard TZe tape suitable for automatic cutting.
 5. Leave **Chain printing** off to cut the strip at the end. To continue with another job, turn it on. Press **Feed & Cut** on the printer when you want to release the strip.
 6. Select **Print 2 labels**. The editor checks the cassette again. If you changed the tape, select **Check printer** and review the updated preview.
 
-Each dialog starts with one copy and both options off. You can send up to 100
-identical labels per job. A successful transfer does not confirm that all the
-labels printed. Count them before retrying. Select **Check printer** for the next job.
+The print dialog starts with one copy and both options off. You can send up to
+100 identical labels. The diagram shows the intended cuts between copies.
 
-When you reopen the editor with Wi-Fi selected, the saved IP fills the address
-field. You can also launch `ptouch-gui --network 192.0.2.10` with your printer’s
-IP. This overrides the saved address for this session. Neither method contacts
-the printer until you select **Check printer**. Addresses stay out of label files.
+| Half cut | Chain printing | Expected result |
+| --- | --- | --- |
+| Off | Off | Separate labels, each cut all the way through |
+| On | Off | Labels on one backing, cut free at the end |
+| Off | On | An uncut strip that stays attached |
+| On | On | Labels on one backing that stays attached |
+
+After sending, the editor checks the printer automatically. **Print…** becomes
+available again when the printer reports that it is ready. If a problem persists,
+check the output and select **Check printer**. The editor never resends a job.
+Count the labels before retrying a transfer.
+
+When Wi-Fi was selected at exit, the editor checks the saved IP once at startup.
+You can also launch `ptouch-gui --network 192.0.2.10` with your printer’s IP
+to check a different address for this session. Use `--offline` to edit without
+connecting. Addresses stay out of label files.
 
 If the printer does not respond, see [Wi-Fi troubleshooting](cli.md#pt-p900w-over-wi-fi).
 

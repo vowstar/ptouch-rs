@@ -87,9 +87,11 @@ between labels. The printer should cut through the backing at the end.
 ptouch print --network 192.0.2.10 --copies 2 --half-cut "Asset tag"
 ```
 
-Increase `--copies` to 100 for a longer run. Add `--chain` only if you want
-the last label to stay attached for another job. Omit it on the final job
-or press **Feed & Cut** on the printer to release the strip.
+Use up to 100 copies per job. On Wi-Fi, `--chain` keeps the strip attached
+for another job. On its own it leaves the strip uncut. Add `--half-cut` to
+cut the label layer between copies while keeping the backing intact. Omit
+`--chain` on the final job or press **Feed & Cut** on the printer to release
+the strip. See the [cutting options](gui.md#pt-p900w-over-wi-fi).
 
 For a saved layout, replace the text with `--layout label.ptl`. All copies
 travel in one job. `--job-timeout` covers the whole transfer. “Sent” means

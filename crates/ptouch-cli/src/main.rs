@@ -180,7 +180,7 @@ struct PrintArgs {
     #[arg(long)]
     flip_v: bool,
 
-    /// Skip final feed and cut (for chained labels)
+    /// Skip final feed and cut. On Wi-Fi, keep copies on one strip (add --half-cut for peelable labels)
     #[arg(long)]
     chain: bool,
 
@@ -878,7 +878,7 @@ fn execute_info(args: &InfoArgs) -> Result<(), Box<dyn std::error::Error>> {
     let info = dev.query_info()?;
     if let CliDevice::Network(printer, _) = &dev {
         match printer.check_ready() {
-            Ok(()) => println!("PT-P900W ready for one label over Wi-Fi. No label sent."),
+            Ok(()) => println!("PT-P900W ready over Wi-Fi. No label sent."),
             Err(e) => println!("Cannot print yet. {e}"),
         }
     }
