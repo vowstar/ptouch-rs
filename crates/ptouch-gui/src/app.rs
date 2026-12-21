@@ -58,12 +58,11 @@ impl PtouchApp {
             .unwrap_or(false);
         let printer_target =
             if enable_printer && let Some(ip) = network.or(saved_ip.filter(|_| restore)) {
-                let _ = cmd_tx.send(crate::state::PrinterCommand::PausePolling);
                 crate::state::PrinterTarget::Network(ip.to_string())
             } else {
                 crate::state::PrinterTarget::Usb
             };
-        Self {
+        let mut app = Self {
             state: AppState {
                 printer_target,
                 saved_ip,
@@ -80,7 +79,11 @@ impl PtouchApp {
             renderer: TextRenderer::new(),
             resp_rx,
             smoke_frames: smoke_test.then_some(0),
+        };
+        if app.state.printer_target.is_network() {
+            app.state.request_printer_status();
         }
+        app
     }
 
     /// Re-render the preview bitmap from the current element list.
@@ -320,6 +323,9 @@ impl PtouchApp {
                     self.state.cancellation = None;
                     self.state.printer_connected = false;
                     self.state.preview_status = None;
+                    // The worker follows a successful write with a read-only
+                    // readiness check. Keep Print disabled until that reply.
+                    self.state.connecting = true;
                     let job = self.state.last_network_job;
                     let sent = if job.copies == 1 {
                         "Label sent".into()
@@ -332,7 +338,7 @@ impl PtouchApp {
                         "Check the result before sending another job."
                     };
                     self.state.status_message = format!("{sent}. {next}");
-                    self.state.printer_status = Some(self.state.status_message.clone());
+                    self.state.printer_status = None;
                 }
                 PrinterResponse::SubmissionUnconfirmed => {
                     self.state.operation_in_progress = false;
@@ -1184,14 +1190,14 @@ mod tests {
         };
         assert_eq!(chosen, target);
         assert_eq!(network_job, form.job().unwrap());
-        assert_eq!(preview_status, Some(status));
+        assert_eq!(preview_status.as_ref(), Some(&status));
         assert!(!options.precut && !options.chain_print);
         assert_eq!(raster_lines.len(), 100);
         assert!(raster_lines.iter().all(|l| l.len() == 70));
         assert!(rx.try_recv().is_err());
         events
             .send(PrinterEvent {
-                target: Some(target),
+                target: Some(target.clone()),
                 response: PrinterResponse::SubmissionUnconfirmed,
             })
             .unwrap();
@@ -1199,11 +1205,13 @@ mod tests {
         assert!(editor.state.status_message.contains("100 labels sent"));
         assert!(editor.state.status_message.contains("Feed & Cut"));
         assert!(!editor.state.printer_ready_for_output());
+        assert!(editor.state.connecting);
         editor.state.request_printer_status();
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(PrinterCommand::Poll(PrinterTarget::Network(_)))
-        ));
+        assert!(rx.try_recv().is_err());
+        events.send(connected(target)).unwrap();
+        editor.drain_printer_responses();
+        assert!(editor.state.printer_ready_for_output());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

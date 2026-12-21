@@ -1,24 +1,75 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 
-//! PT-P900W jobs run on the existing printer worker. No timer polls.
+//! PT-P900W jobs run on the existing printer worker. No continuous polling.
 
 use super::{PrintFailure, PrinterResponse};
 use ptouch_core::{PrintOutcome, PrinterStatus, PtouchError, network::NetworkPrinter};
 use std::time::Duration;
 
-fn check(address: &str) -> Result<NetworkPrinter, String> {
+fn probe(address: &str) -> Result<NetworkPrinter, String> {
     let ip = address
         .trim()
         .parse()
         .map_err(|_| "Enter the printer's IP address.")?;
-    let printer = NetworkPrinter::probe(ip, Duration::from_secs(3)).map_err(|e| e.to_string())?;
+    NetworkPrinter::probe(ip, Duration::from_secs(3)).map_err(|e| e.to_string())
+}
+
+fn check(address: &str) -> Result<NetworkPrinter, String> {
+    let printer = probe(address)?;
     printer.check_ready().map_err(|e| e.to_string())?;
     Ok(printer)
 }
 
 pub(super) fn poll(address: &str) -> Result<PrinterResponse, String> {
-    let printer = check(address)?;
+    connected(&check(address)?)
+}
+
+// A PT-P900W can report a communication error on the first status read
+// after a job (#91). Recheck this bit alone once, only after submission.
+// A failed read, a persistent error or another fault needs user attention.
+fn retry_status(status: &PrinterStatus, retried_communication: &mut bool) -> bool {
+    if status.status_type == 4 {
+        return false;
+    }
+    if status.has_error() {
+        if status.error_info_1 == 0 && status.error_info_2 == 0x04 && !*retried_communication {
+            *retried_communication = true;
+            return true;
+        }
+        return false;
+    }
+    status.status_type != 2 && (status.phase_type == 1 || matches!(status.status_type, 1 | 6))
+}
+
+pub(super) fn after_send(address: &str) -> Result<PrinterResponse, String> {
+    let mut retried_communication = false;
+    let mut delays = [1, 2, 3, 4, 5].into_iter();
+    std::thread::sleep(Duration::from_secs(1));
+    loop {
+        let printer = probe(address)?;
+        let Err(error) = printer.check_ready() else {
+            return connected(&printer);
+        };
+        let status = printer
+            .info()
+            .status
+            .as_ref()
+            .ok_or("Check the printer again.")?;
+        if let Some(seconds) = delays.next()
+            && retry_status(status, &mut retried_communication)
+        {
+            log::info!("Rechecking printer status after submission: {error}");
+            std::thread::sleep(Duration::from_secs(seconds));
+        } else {
+            return Err(format!(
+                "{error} Check the output, then select Check printer."
+            ));
+        }
+    }
+}
+
+fn connected(printer: &NetworkPrinter) -> Result<PrinterResponse, String> {
     let info = printer.info();
     let status = info.status.as_ref().ok_or("Check the printer again.")?;
     Ok(PrinterResponse::Connected {
@@ -75,6 +126,35 @@ pub(super) fn print(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_job_retry_is_limited_to_busy_and_one_isolated_communication_error() {
+        let mut status = PrinterStatus::from_bytes(&[0; 32]).unwrap();
+        let mut retried = false;
+        assert!(!retry_status(&status, &mut retried));
+        status.phase_type = 1;
+        assert!(retry_status(&status, &mut retried));
+        status.status_type = 2;
+        for (first, second) in [
+            (0, 0),
+            (1, 0),
+            (4, 0),
+            (0, 0x10),
+            (0, 0x20),
+            (1, 4),
+            (0, 0x14),
+        ] {
+            status.error_info_1 = first;
+            status.error_info_2 = second;
+            assert!(!retry_status(&status, &mut retried));
+        }
+        status.error_info_1 = 0;
+        status.error_info_2 = 4;
+        assert!(retry_status(&status, &mut retried));
+        assert!(!retry_status(&status, &mut retried));
+        status.status_type = 4;
+        assert!(!retry_status(&status, &mut false));
+    }
 
     #[test]
     fn changes_after_network_preview_require_review() {
