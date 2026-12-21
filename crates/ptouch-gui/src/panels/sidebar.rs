@@ -240,7 +240,7 @@ fn show_network(ui: &mut egui::Ui, state: &mut AppState) {
             } else {
                 "Save IP"
             };
-            if ui.button(label).on_hover_text("Remember this address on this computer. Connecting still requires Check printer.").clicked() {
+            if ui.button(label).on_hover_text("Remember this IP here and check the printer on startup when Wi-Fi is selected.").clicked() {
                 state.saved_ip = ip;
             }
         } else if let Some(saved) = state.saved_ip
@@ -255,7 +255,11 @@ fn show_network(ui: &mut egui::Ui, state: &mut AppState) {
         }
     }
     if state.connecting {
-        ui.label("Checking printer and tape…");
+        ui.label(if state.printer_model.is_some() {
+            "Waiting for the printer…"
+        } else {
+            "Checking printer and tape…"
+        });
     } else if state.operation_in_progress {
         ui.label("Sending print job…");
     } else if let Some(message) = &state.printer_status {
