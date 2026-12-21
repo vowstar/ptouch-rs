@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: 2026 Huang Rui <vowstar@gmail.com>
 
-//! PT-P900W jobs run on the existing printer worker. No discovery or timer polls.
+//! PT-P900W jobs run on the existing printer worker. No timer polls.
 
 use super::{PrintFailure, PrinterResponse};
 use ptouch_core::{PrintOutcome, PrinterStatus, PtouchError, network::NetworkPrinter};
@@ -44,6 +44,7 @@ pub(super) fn print(
     address: &str,
     lines: &[Vec<u8>],
     expected: Option<&PrinterStatus>,
+    job: ptouch_core::network::NetworkJob,
 ) -> Result<PrintOutcome, PrintFailure> {
     let expected =
         expected.ok_or_else(|| PrintFailure::before_print("Select Check printer first."))?;
@@ -59,7 +60,11 @@ pub(super) fn print(
         ));
     }
     printer
-        .send_label(lines, Duration::from_secs(20))
+        .send_job(
+            lines,
+            job,
+            Duration::from_secs((20 * u64::from(job.copies)).min(600)),
+        )
         .map(|()| PrintOutcome::SubmittedUnconfirmed)
         .map_err(|error| PrintFailure {
             needs_check: matches!(error, PtouchError::NetworkTransferInterrupted),
@@ -86,4 +91,76 @@ mod tests {
             ));
         }
     }
+}
+
+/// Only offer resolved IPv4 addresses on the supported raw print service.
+/// Choosing a result fills the field. It never authorizes a status or print job.
+#[cfg(target_os = "linux")]
+pub(super) fn discover() -> Result<Vec<std::net::Ipv4Addr>, String> {
+    let mut command = std::process::Command::new("avahi-browse");
+    command
+        .args(["-krtp", "_pdl-datastream._tcp"])
+        .env("LC_ALL", "C");
+    let output = crate::query_process::run(command, Duration::from_secs(6)).map_err(|_| {
+        "Avahi unavailable. Check avahi-browse and avahi-daemon or enter the IP address."
+            .to_string()
+    })?;
+    let addresses = parse_services(&output);
+    if addresses.is_empty() {
+        return Err("No IPv4 printers found. Enter the printer IP address.".into());
+    }
+    Ok(addresses)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_services(output: &str) -> Vec<std::net::Ipv4Addr> {
+    use std::net::Ipv4Addr;
+    let mut addresses = std::collections::BTreeSet::new();
+    for line in output.lines() {
+        // Avahi escapes service names. Ignore names and TXT records entirely.
+        let fields: Vec<_> = line.splitn(10, ';').collect();
+        if let [
+            "=",
+            _,
+            "IPv4",
+            _,
+            "_pdl-datastream._tcp",
+            "local",
+            _,
+            address,
+            "9100",
+            ..,
+        ] = fields.as_slice()
+            && let Ok(ip) = address.parse::<Ipv4Addr>()
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !ip.is_broadcast()
+        {
+            addresses.insert(ip);
+        }
+    }
+    addresses.into_iter().collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn discovery_only_offers_distinct_resolved_raw_printers() {
+    let record = r"=;eth0;IPv4;Brother\032label;_pdl-datastream._tcp;local;printer.local;192.0.2.10;9100;txt";
+    let mut entries = vec![record.to_owned(), record.replace("eth0", "wlan0")];
+    for (field, value) in [
+        ("=;", "+;"),
+        ("9100", "631"),
+        ("IPv4", "IPv6"),
+        ("192.0.2.10", "bad"),
+        ("192.0.2.10", "224.0.0.2"),
+        ("_pdl-datastream", "_http"),
+    ] {
+        let invalid = record.replace(field, value);
+        assert!(parse_services(&invalid).is_empty());
+        entries.push(invalid);
+    }
+    assert_eq!(
+        parse_services(&entries.join("\n")),
+        vec![std::net::Ipv4Addr::new(192, 0, 2, 10)]
+    );
 }

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use log::{error, info};
 
+use ptouch_core::network::NetworkJob;
 use ptouch_render::document::LabelDocument;
 use ptouch_render::raster;
 
@@ -246,7 +247,14 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
         let ready = state.printer_ready_for_output();
         let bitmap = crate::output_tools::preview_ready(state);
         if ui
-            .add_enabled(ready && bitmap, egui::Button::new("Print"))
+            .add_enabled(
+                ready && bitmap,
+                egui::Button::new(if state.printer_target.is_network() {
+                    "Print…"
+                } else {
+                    "Print"
+                }),
+            )
             .clicked()
         {
             action = Some(ToolbarAction::Print);
@@ -272,6 +280,162 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
         }
     });
     action
+}
+
+pub struct NetworkForm {
+    pub copies: String,
+    pub half_cut: bool,
+    pub chain: bool,
+}
+
+impl Default for NetworkForm {
+    fn default() -> Self {
+        Self {
+            copies: "1".into(),
+            half_cut: false,
+            chain: false,
+        }
+    }
+}
+
+impl NetworkForm {
+    pub fn job(&self) -> Option<NetworkJob> {
+        let job = NetworkJob {
+            copies: self.copies.trim().parse().ok()?,
+            half_cut: self.half_cut,
+            chain: self.chain,
+        };
+        job.validate().ok().map(|()| job)
+    }
+}
+
+/// A fresh form for every submission. Never carry a large count into the next job.
+pub fn network_dialog(ctx: &egui::Context, state: &mut AppState) {
+    let Some(mut form) = state.network_dialog.take() else {
+        return;
+    };
+    let crate::state::PrinterTarget::Network(address) = &state.printer_target else {
+        return;
+    };
+    if !state.printer_ready_for_output() || state.pending_file_action.is_some() {
+        return;
+    }
+    let mut cancel = false;
+    let mut send = None;
+    let response = egui::Modal::new(egui::Id::new("network_print")).show(ctx, |ui| {
+        ui.set_width(396.0);
+        ui.spacing_mut().item_spacing.y = 7.0;
+        ui.heading("Print over Wi-Fi");
+        ui.label(format!(
+            "{} · {}",
+            state.printer_model.as_deref().unwrap_or("PT-P900W"),
+            address.trim()
+        ));
+        ui.separator();
+        ui.horizontal(|ui| {
+            let label = ui.label("Copies");
+            ui.add(egui::TextEdit::singleline(&mut form.copies).desired_width(54.0))
+                .labelled_by(label.id);
+            ui.label("1 to 100 identical labels");
+        });
+        ui.checkbox(&mut form.half_cut, "Half cut");
+        ui.label(if form.half_cut {
+            "Keep the backing intact between copies."
+        } else {
+            "Cut through the backing between copies."
+        });
+        ui.checkbox(&mut form.chain, "Chain printing");
+        ui.label(if form.chain {
+            "Leave the last label attached for the next job."
+        } else {
+            "Feed the last label out when the job ends."
+        });
+        ui.strong(if form.chain {
+            "Finish with Feed & Cut on the printer."
+        } else {
+            "The printer will cut after the last label."
+        });
+        ui.separator();
+        let job = form.job();
+        if job.is_none() {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                "Enter a whole number from 1 to 100.",
+            );
+        } else {
+            ui.label("Use standard TZe tape. Try two copies before a long run.");
+        }
+        ui.horizontal(|ui| {
+            cancel = ui
+                .add_sized([82.0, 28.0], egui::Button::new("Cancel"))
+                .clicked();
+            let label = match job {
+                Some(job) if job.copies == 1 => "Print 1 label".into(),
+                Some(job) => format!("Print {} labels", job.copies),
+                None => "Print".into(),
+            };
+            if ui
+                .add_enabled(
+                    job.is_some(),
+                    egui::Button::new(label).min_size(egui::vec2(136.0, 28.0)),
+                )
+                .clicked()
+            {
+                send = job;
+            }
+        });
+    });
+    if cancel || response.should_close() {
+        return;
+    }
+    if let Some(job) = send {
+        submit(state, job);
+    } else {
+        state.network_dialog = Some(form);
+    }
+}
+
+pub(crate) fn submit(state: &mut AppState, network_job: NetworkJob) {
+    if !state.printer_ready_for_output() || state.needs_rerender {
+        return;
+    }
+    if let Some(tx) = &state.printer_cmd_tx {
+        let raster_lines = match crate::output_tools::prepare(state, true) {
+            Ok(output) => raster::bitmap_to_raster_lines(&output, state.printer_max_px),
+            Err(error) => {
+                state.status_message = error.to_string();
+                return;
+            }
+        };
+        let cancellation = ptouch_core::CancellationToken::default();
+        state.cancellation = Some(cancellation.clone());
+        let usb = state.printer_target.is_usb();
+        let options = ptouch_core::protocol::JobOptions {
+            media_width: state.tape_width_mm,
+            chain_print: usb && !state.auto_cut,
+            precut: usb && state.auto_cut,
+            quality: state.print_quality,
+        };
+        if tx
+            .send(PrinterCommand::Print {
+                raster_lines,
+                options,
+                network_job,
+                preview_status: state.preview_status.clone(),
+                target: state.printer_target.clone(),
+                cancellation,
+            })
+            .is_err()
+        {
+            state.cancellation = None;
+            state.printer_connected = false;
+            state.status_message = "Printer connection is unavailable. Restart the program.".into();
+            return;
+        }
+        state.last_network_job = network_job;
+        state.operation_in_progress = true;
+        state.status_message = "Printing...".into();
+    }
 }
 
 pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
@@ -334,44 +498,14 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
             state.mark_dirty();
         }
         ToolbarAction::Print => {
-            if !state.printer_ready_for_output() || state.needs_rerender {
-                return;
-            }
-            if let Some(tx) = &state.printer_cmd_tx {
-                let raster_lines = match crate::output_tools::prepare(state, true) {
-                    Ok(output) => raster::bitmap_to_raster_lines(&output, state.printer_max_px),
-                    Err(error) => {
-                        state.status_message = error.to_string();
-                        return;
-                    }
-                };
-                let cancellation = ptouch_core::CancellationToken::default();
-                state.cancellation = Some(cancellation.clone());
-                let usb = state.printer_target.is_usb();
-                let options = ptouch_core::protocol::JobOptions {
-                    media_width: state.tape_width_mm,
-                    chain_print: usb && !state.auto_cut,
-                    precut: usb && state.auto_cut,
-                    quality: state.print_quality,
-                };
-                if tx
-                    .send(PrinterCommand::Print {
-                        raster_lines,
-                        options,
-                        preview_status: state.preview_status.clone(),
-                        target: state.printer_target.clone(),
-                        cancellation,
-                    })
-                    .is_err()
-                {
-                    state.cancellation = None;
-                    state.printer_connected = false;
-                    state.status_message =
-                        "Printer connection is unavailable. Restart the program.".into();
-                    return;
+            if state.printer_target.is_network() {
+                if state.printer_ready_for_output() && !state.needs_rerender {
+                    state
+                        .network_dialog
+                        .get_or_insert_with(NetworkForm::default);
                 }
-                state.operation_in_progress = true;
-                state.status_message = "Printing...".into();
+            } else {
+                submit(state, NetworkJob::default());
             }
         }
         ToolbarAction::Feed => {
@@ -807,5 +941,14 @@ mod tests {
         apply_layout(&mut state, document).unwrap();
         assert_eq!(state.target_dpi(), 360);
         assert_eq!((state.tape_width_mm, state.tape_width_px), (24, 320));
+    }
+}
+
+#[test]
+fn network_quantity_is_never_silently_clamped() {
+    let mut form = NetworkForm::default();
+    for invalid in ["", "0", "-1", "2.5", "101", "1000", "4294967296"] {
+        form.copies = invalid.to_owned();
+        assert!(form.job().is_none());
     }
 }

@@ -56,7 +56,9 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
                     crate::state::PrinterTarget::Usb,
                     "USB (automatic)",
                 );
-                let wifi = PrinterTarget::Network(String::new());
+                let wifi = PrinterTarget::Network(
+                    state.saved_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+                );
                 if ui
                     .selectable_label(state.printer_target.is_network(), wifi.label())
                     .clicked()
@@ -85,6 +87,8 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
         state.printer_device = None;
         state.printer_manual_tape = false;
         state.printer_media_error = None;
+        #[cfg(target_os = "linux")]
+        state.network_choices.clear();
         state.auto_cut = !state.printer_target.is_bluetooth();
         if state.printer_target.is_network() {
             state.printer_status = None;
@@ -154,7 +158,7 @@ fn show_network(ui: &mut egui::Ui, state: &mut AppState) {
         ui.label("Offline mode. Reopen the editor without --offline to connect.");
         return;
     }
-    ui.small("Experimental · Use a trusted local network.");
+    ui.small("Experimental · Trusted LAN only");
     let enabled = !state.is_printer_busy();
     let PrinterTarget::Network(address) = &mut state.printer_target else {
         return;
@@ -169,7 +173,25 @@ fn show_network(ui: &mut egui::Ui, state: &mut AppState) {
                 .desired_width(ui.available_width()),
         )
         .labelled_by(label.id);
-    if edit.changed() {
+    let changed = edit.changed();
+    #[cfg(target_os = "linux")]
+    let mut changed = changed;
+    #[cfg(target_os = "linux")]
+    if enabled && !state.network_choices.is_empty() {
+        egui::ComboBox::from_id_salt("avahi_results")
+            .selected_text("Choose printer IP")
+            .show_ui(ui, |ui| {
+                for ip in &state.network_choices {
+                    if ui.selectable_label(false, ip.to_string()).clicked() {
+                        *address = ip.to_string();
+                        changed = true;
+                    }
+                }
+            });
+    }
+    if changed {
+        #[cfg(target_os = "linux")]
+        state.network_choices.clear();
         state.printer_connected = false;
         state.printer_model = None;
         state.printer_status = None;
@@ -177,7 +199,7 @@ fn show_network(ui: &mut egui::Ui, state: &mut AppState) {
         state.calibration_enabled = false;
     }
     if state.printer_needs_check {
-        ui.label("Transfer interrupted. Check for a printed label before retrying.");
+        ui.label("Transfer interrupted. Count the printed labels before retrying.");
         if ui.button("I checked the printer").clicked() {
             state.printer_needs_check = false;
             state.request_printer_status();
@@ -185,24 +207,57 @@ fn show_network(ui: &mut egui::Ui, state: &mut AppState) {
         return;
     }
     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let valid = address.trim().parse::<std::net::IpAddr>().is_ok();
-    let check = ui
-        .add_enabled(
-            enabled && !address.trim().is_empty(),
-            egui::Button::new("Check printer"),
-        )
-        .on_hover_text("Read the model and tape width without feeding or cutting tape.");
-    if enabled && (enter || check.clicked()) {
-        if valid {
+    let ip = address.trim().parse::<std::net::IpAddr>().ok();
+    let empty = address.trim().is_empty();
+    let check = ui.horizontal_wrapped(|ui| {
+        let check = ui.add_enabled(enabled && !empty, egui::Button::new("Check printer"))
+            .on_hover_text("Read the model and tape width without feeding or cutting tape.");
+        #[cfg(target_os = "linux")]
+        if ui.add_enabled(enabled, egui::Button::new("Find IP"))
+            .on_hover_text("Find IPv4 printers with Avahi on this network. Check the model before printing.")
+            .clicked()
+            && let Some(tx) = &state.printer_cmd_tx
+        {
+            state.network_choices.clear();
+            state.network_discovering = tx.send(crate::state::PrinterCommand::DiscoverNetwork).is_ok();
+            state.printer_status = Some(if state.network_discovering { "Looking for printers…" } else { "Restart the editor to reconnect." }.into());
+        }
+        check.clicked()
+    }).inner;
+    if enabled && (enter || check) {
+        #[cfg(target_os = "linux")]
+        state.network_choices.clear();
+        if ip.is_some() {
             state.request_printer_status();
         } else {
             state.printer_status = Some("Enter an IP address without a port or URL.".into());
         }
     }
+    if enabled {
+        if state.printer_connected && ip.is_some() && ip != state.saved_ip {
+            let label = if state.saved_ip.is_some() {
+                "Replace saved IP"
+            } else {
+                "Save IP"
+            };
+            if ui.button(label).on_hover_text("Remember this address on this computer. Connecting still requires Check printer.").clicked() {
+                state.saved_ip = ip;
+            }
+        } else if let Some(saved) = state.saved_ip
+            && ui
+                .button("Forget saved IP")
+                .on_hover_text(format!(
+                    "Stop remembering {saved} after closing the editor."
+                ))
+                .clicked()
+        {
+            state.saved_ip = None;
+        }
+    }
     if state.connecting {
         ui.label("Checking printer and tape…");
     } else if state.operation_in_progress {
-        ui.label("Sending label…");
+        ui.label("Sending print job…");
     } else if let Some(message) = &state.printer_status {
         ui.label(message);
     } else {
@@ -292,8 +347,7 @@ fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
     ui.heading("Print Options");
     ui.add_space(4.0);
     if state.printer_target.is_network() {
-        ui.label("Automatic final cut");
-        ui.small("Use standard TZe tape suitable for cutting.");
+        ui.label("Select Print… for copies, half cut and chain printing.");
     } else if state.printer_target.is_bluetooth() {
         if cfg!(target_os = "linux") {
             ui.label("Automatic final cut");
