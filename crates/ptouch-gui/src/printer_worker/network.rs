@@ -63,7 +63,7 @@ pub(super) fn after_send(address: &str) -> Result<PrinterResponse, String> {
             std::thread::sleep(Duration::from_secs(seconds));
         } else {
             return Err(format!(
-                "{error} Check the output, then select Check printer."
+                "{error}\nCheck the output, then select “Check printer”."
             ));
         }
     }

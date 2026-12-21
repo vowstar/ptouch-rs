@@ -309,6 +309,58 @@ impl NetworkForm {
     }
 }
 
+/// Gaps are full cuts, dashed lines are half cuts, a tail stays attached.
+/// Keep the accompanying text visible for users who cannot see the diagram.
+fn cut_preview(ui: &mut egui::Ui, job: Option<NetworkJob>) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::hover());
+    let Some(job) = job else { return };
+    let ink = egui::Color32::from_gray(38);
+    let paper = egui::Color32::from_gray(230);
+    let count = job.copies.min(3);
+    let width = 68.0;
+    let gap = if job.half_cut || job.chain { 0.0 } else { 7.0 };
+    let painter = ui.painter();
+    for i in 0..count {
+        let left = rect.left() + i as f32 * (width + gap);
+        let label = egui::Rect::from_min_size(
+            egui::pos2(left, rect.top()),
+            egui::vec2(width, rect.height()),
+        );
+        painter.rect_filled(label, 0.0, paper);
+        let text = if i == count - 1 {
+            job.copies.to_string()
+        } else if i == 1 && job.copies > 3 {
+            "…".into()
+        } else {
+            (i + 1).to_string()
+        };
+        painter.text(
+            label.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(13.0),
+            ink,
+        );
+        if job.half_cut && i > 0 {
+            for offset in (2..24).step_by(5) {
+                let top = egui::pos2(left, rect.top() + offset as f32);
+                painter.line_segment([top, top + egui::vec2(0.0, 3.0)], (1.5, ink));
+            }
+        }
+        if job.chain && i == count - 1 {
+            let tail =
+                egui::Rect::from_min_size(label.right_top(), egui::vec2(36.0, rect.height()));
+            painter.rect_filled(tail, 0.0, paper);
+            painter.arrow(
+                tail.left_center() + egui::vec2(4.0, 0.0),
+                egui::vec2(24.0, 0.0),
+                (1.6, ink),
+            );
+        }
+    }
+}
+
 /// A fresh form for every submission. Never carry a large count into the next job.
 pub fn network_dialog(ctx: &egui::Context, state: &mut AppState) {
     let Some(mut form) = state.network_dialog.take() else {
@@ -338,17 +390,20 @@ pub fn network_dialog(ctx: &egui::Context, state: &mut AppState) {
                 .labelled_by(label.id);
             ui.label("1 to 100 identical labels");
         });
-        ui.checkbox(&mut form.half_cut, "Half cut");
-        ui.label(if form.half_cut {
-            "Keep the backing intact between copies."
-        } else {
-            "Cut through the backing between copies."
-        });
-        ui.checkbox(&mut form.chain, "Chain printing");
-        ui.label(if form.chain {
-            "Leave the last label attached for the next job."
-        } else {
-            "Feed the last label out when the job ends."
+        ui.checkbox(
+            &mut form.half_cut,
+            "Half cut · keep the backing intact between copies",
+        );
+        ui.checkbox(&mut form.chain, "Chain printing · leave the strip attached");
+        ui.separator();
+        let job = form.job();
+        cut_preview(ui, job);
+        ui.label(match job {
+            None => "Check the quantity to preview the cuts.",
+            Some(job) if job.copies == 1 => "One label. Half cut only applies between copies.",
+            Some(job) if job.half_cut => "Dashed lines show half cuts on a single backing.",
+            Some(job) if job.chain => "One continuous strip without cuts between copies.",
+            Some(_) => "Each label is cut off separately.",
         });
         ui.strong(if form.chain {
             "Finish with Feed & Cut on the printer."
@@ -356,7 +411,6 @@ pub fn network_dialog(ctx: &egui::Context, state: &mut AppState) {
             "The printer will cut after the last label."
         });
         ui.separator();
-        let job = form.job();
         if job.is_none() {
             ui.colored_label(
                 ui.visuals().error_fg_color,
