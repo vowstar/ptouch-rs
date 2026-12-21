@@ -26,7 +26,12 @@ pub struct PtouchApp {
 
 impl PtouchApp {
     /// Create a new application instance.
-    pub fn new(cc: &eframe::CreationContext<'_>, smoke_test: bool, offline: bool) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        smoke_test: bool,
+        offline: bool,
+        network: Option<std::net::IpAddr>,
+    ) -> Self {
         setup_fallback_fonts(&cc.egui_ctx);
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -43,8 +48,25 @@ impl PtouchApp {
                 .expect("failed to spawn printer worker thread");
         }
 
+        let saved_ip: Option<std::net::IpAddr> = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, "wifi_address"))
+            .flatten();
+        let restore = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, "wifi_selected"))
+            .unwrap_or(false);
+        let printer_target =
+            if enable_printer && let Some(ip) = network.or(saved_ip.filter(|_| restore)) {
+                let _ = cmd_tx.send(crate::state::PrinterCommand::PausePolling);
+                crate::state::PrinterTarget::Network(ip.to_string())
+            } else {
+                crate::state::PrinterTarget::Usb
+            };
         Self {
             state: AppState {
+                printer_target,
+                saved_ip,
                 recent_files: crate::recent_files::RecentFiles::load(cc.storage),
                 calibration_profiles: cc
                     .storage
@@ -154,6 +176,18 @@ impl PtouchApp {
                 continue;
             }
             match event.response {
+                #[cfg(target_os = "linux")]
+                PrinterResponse::NetworkDevices(result) => {
+                    self.state.network_discovering = false;
+                    match result {
+                        Ok(choices) => {
+                            self.state.network_choices = choices;
+                            self.state.printer_status =
+                                Some("Choose an address, then check the printer.".into());
+                        }
+                        Err(message) => self.state.printer_status = Some(message),
+                    }
+                }
                 PrinterResponse::UsbDevices(devices) => {
                     self.state.usb_targets = devices;
                 }
@@ -224,9 +258,7 @@ impl PtouchApp {
                     self.state.printer_model =
                         Some(format!("{model_name}: {width} mm {media_type}"));
                     self.state.printer_status = Some(if self.state.printer_target.is_network() {
-                        format!(
-                            "{model_name} ready · {width} mm {media_type}. Check the preview before printing."
-                        )
+                        format!("{model_name} ready · {width} mm {media_type}")
                     } else {
                         "Connected".to_string()
                     });
@@ -288,10 +320,19 @@ impl PtouchApp {
                     self.state.cancellation = None;
                     self.state.printer_connected = false;
                     self.state.preview_status = None;
-                    self.state.printer_status = Some(
-                        "Label sent. Check the result before sending another. Select “Check printer” to continue.".into()
-                    );
-                    self.state.status_message = "Label sent. Check the printer.".into();
+                    let job = self.state.last_network_job;
+                    let sent = if job.copies == 1 {
+                        "Label sent".into()
+                    } else {
+                        format!("{} labels sent", job.copies)
+                    };
+                    let next = if job.chain {
+                        "Final cut deferred. Finish with Feed & Cut on the printer."
+                    } else {
+                        "Check the result before sending another job."
+                    };
+                    self.state.status_message = format!("{sent}. {next}");
+                    self.state.printer_status = Some(self.state.status_message.clone());
                 }
                 PrinterResponse::SubmissionUnconfirmed => {
                     self.state.operation_in_progress = false;
@@ -333,6 +374,7 @@ impl PtouchApp {
             .set_selection(self.state.selected_element);
         if ctx.input(|input| input.viewport().close_requested()) && !self.state.close_approved {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.state.network_dialog = None;
             panels::repeat_tools::close(&ctx);
             crate::file_workflow::request(&mut self.state, crate::file_workflow::FileAction::Close);
             commit_focus(&ctx);
@@ -347,7 +389,8 @@ impl PtouchApp {
         ));
         let mut replayed = false;
         let rich_focused = ctx.memory(|m| m.has_focus(rich_id));
-        let file_action = if self.state.pending_file_action.is_none()
+        let file_action = if self.state.network_dialog.is_none()
+            && self.state.pending_file_action.is_none()
             && self.state.file_open_error.is_none()
             && !crate::rich_text_editor::is_composing(&ctx, rich_id)
         {
@@ -357,6 +400,7 @@ impl PtouchApp {
         };
         if self.state.pending_file_action.is_none()
             && self.state.file_open_error.is_none()
+            && self.state.network_dialog.is_none()
             && !panels::repeat_tools::is_open(&ctx)
             && (!ctx.text_edit_focused() || rich_focused)
             && !crate::rich_text_editor::is_composing(&ctx, rich_id)
@@ -446,8 +490,10 @@ impl PtouchApp {
                 });
             });
 
-        duplicate_shortcut(&ctx, &mut self.state);
-        crate::selection_canvas::shortcuts(&ctx, &mut self.state);
+        if self.state.network_dialog.is_none() {
+            duplicate_shortcut(&ctx, &mut self.state);
+            crate::selection_canvas::shortcuts(&ctx, &mut self.state);
+        }
 
         // Commit the old selection's numeric input before selecting/reordering
         // another element. The panels keep their usual visual positions.
@@ -512,6 +558,7 @@ impl PtouchApp {
 
         crate::file_workflow::finish_open(&mut self.state);
         panels::repeat_tools::show(&ctx, &mut self.state);
+        panels::toolbar::network_dialog(&ctx, &mut self.state);
         if self.state.needs_rerender {
             self.update_preview(&ctx);
         }
@@ -562,6 +609,14 @@ impl PtouchApp {
 impl eframe::App for PtouchApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.state.recent_files.save(storage);
+        if self.state.printer_cmd_tx.is_some() {
+            eframe::set_value(storage, "wifi_address", &self.state.saved_ip);
+            eframe::set_value(
+                storage,
+                "wifi_selected",
+                &self.state.printer_target.is_network(),
+            );
+        }
         eframe::set_value(
             storage,
             "calibration_profiles",
@@ -1058,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn network_preview_and_single_submission_follow_the_checked_address() {
+    fn network_batch_requires_confirmation_and_follows_the_checked_address() {
         use crate::panels::toolbar::{ToolbarAction, execute_action};
         use crate::state::PrinterCommand;
         let (commands, rx) = mpsc::channel();
@@ -1108,7 +1163,16 @@ mod tests {
         assert!(rx.try_recv().is_err());
         execute_action(s, ToolbarAction::Print);
         execute_action(s, ToolbarAction::Print);
+        assert!(rx.try_recv().is_err());
+        let mut form = s.network_dialog.take().unwrap();
+        assert_eq!(form.job().unwrap(), Default::default());
+        form.copies = "100".into();
+        form.half_cut = true;
+        form.chain = true;
+        crate::panels::toolbar::submit(s, form.job().unwrap());
+        crate::panels::toolbar::submit(s, form.job().unwrap());
         let PrinterCommand::Print {
+            network_job,
             target: chosen,
             raster_lines,
             preview_status,
@@ -1119,6 +1183,7 @@ mod tests {
             panic!("expected network label")
         };
         assert_eq!(chosen, target);
+        assert_eq!(network_job, form.job().unwrap());
         assert_eq!(preview_status, Some(status));
         assert!(!options.precut && !options.chain_print);
         assert_eq!(raster_lines.len(), 100);
@@ -1131,7 +1196,8 @@ mod tests {
             })
             .unwrap();
         editor.drain_printer_responses();
-        assert!(editor.state.status_message.contains("Label sent"));
+        assert!(editor.state.status_message.contains("100 labels sent"));
+        assert!(editor.state.status_message.contains("Feed & Cut"));
         assert!(!editor.state.printer_ready_for_output());
         editor.state.request_printer_status();
         assert!(matches!(

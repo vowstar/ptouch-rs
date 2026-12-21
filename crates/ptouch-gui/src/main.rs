@@ -27,7 +27,7 @@ mod positioning;
 #[cfg(test)]
 mod positioning_tests;
 mod printer_worker;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod query_process;
 mod recent_files;
 mod repeat_edit;
@@ -53,6 +53,10 @@ struct LaunchArgs {
     /// Edit and export labels without connecting to a printer
     #[arg(long)]
     offline: bool,
+
+    /// Open the Wi-Fi editor with a PT-P900W address. Select Check printer to connect
+    #[arg(long, value_name = "IP", conflicts_with_all = ["offline", "smoke_test"])]
+    network: Option<std::net::IpAddr>,
 
     /// Render three frames and exit without connecting to a printer (requires a display)
     #[arg(long)]
@@ -141,6 +145,7 @@ fn run_gui(
 ) -> eframe::Result<()> {
     let LaunchArgs {
         offline,
+        network,
         smoke_test,
     } = args;
 
@@ -174,7 +179,7 @@ fn run_gui(
                 ));
             }
             report.record("Initializing editor");
-            let app = app::PtouchApp::new(cc, smoke_test, offline);
+            let app = app::PtouchApp::new(cc, smoke_test, offline, network);
             report.editor_ready();
             #[cfg(windows)]
             {
@@ -185,4 +190,16 @@ fn run_gui(
             Ok(Box::new(app))
         }),
     )
+}
+
+#[test]
+fn network_prefill_requires_an_address_and_an_online_editor() {
+    let args = LaunchArgs::try_parse_from(["ptouch-gui", "--network", "192.0.2.10"]).unwrap();
+    assert_eq!(args.network.unwrap().to_string(), "192.0.2.10");
+    for flag in ["--offline", "--smoke-test"] {
+        assert!(
+            LaunchArgs::try_parse_from(["ptouch-gui", flag, "--network", "192.0.2.10"]).is_err()
+        );
+    }
+    assert!(LaunchArgs::try_parse_from(["ptouch-gui", "--network", "printer:9100"]).is_err());
 }

@@ -44,6 +44,14 @@ pub fn printer_worker(
         match cmd_rx.recv_timeout(POLL_INTERVAL) {
             #[cfg(any(target_os = "linux", target_os = "macos", test))]
             Ok(PrinterCommand::DiscoverBluetooth) => discover_bluetooth(&resp_tx, &ctx),
+            #[cfg(target_os = "linux")]
+            Ok(PrinterCommand::DiscoverNetwork) => {
+                let _ = resp_tx.send(PrinterEvent {
+                    target: None,
+                    response: PrinterResponse::NetworkDevices(network::discover()),
+                });
+                ctx.request_repaint();
+            }
             Ok(PrinterCommand::PausePolling) => poll_enabled = false,
             Ok(PrinterCommand::Poll(target)) => {
                 if target.is_usb() {
@@ -57,6 +65,7 @@ pub fn printer_worker(
             Ok(PrinterCommand::Print {
                 raster_lines,
                 options,
+                network_job,
                 preview_status,
                 target,
                 cancellation,
@@ -71,6 +80,7 @@ pub fn printer_worker(
                     (&resp_tx, &ctx),
                     &raster_lines,
                     options,
+                    network_job,
                     preview_status.as_ref(),
                     &cancellation,
                 );
@@ -336,12 +346,15 @@ fn do_print(
     response: (&mpsc::Sender<PrinterEvent>, &egui::Context),
     raster_lines: &[Vec<u8>],
     opts: JobOptions,
+    network_job: ptouch_core::network::NetworkJob,
     preview_status: Option<&ptouch_core::PrinterStatus>,
     cancellation: &ptouch_core::CancellationToken,
 ) -> (bool, bool) {
     let (tx, ctx) = response;
     let result = match target {
-        PrinterTarget::Network(address) => network::print(address, raster_lines, preview_status),
+        PrinterTarget::Network(address) => {
+            network::print(address, raster_lines, preview_status, network_job)
+        }
         PrinterTarget::Usb | PrinterTarget::UsbAt(_) => {
             print_usb(raster_lines, opts, target, cancellation.clone())
         }

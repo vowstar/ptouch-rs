@@ -33,7 +33,7 @@ pub struct CanvasTarget {
 /// Printer connection selected in the GUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrinterTarget {
-    /// The address is entered explicitly and stays in this editor session.
+    /// Only an explicitly saved, checked address persists between sessions.
     Network(String),
     Usb,
     UsbAt(ptouch_core::transport::UsbLocation),
@@ -104,6 +104,8 @@ impl PrinterTarget {
 pub enum PrinterCommand {
     /// Stop background USB polling while the network address is edited.
     PausePolling,
+    #[cfg(target_os = "linux")]
+    DiscoverNetwork,
     /// Find paired Bluetooth printers supported by this application.
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     DiscoverBluetooth,
@@ -113,6 +115,7 @@ pub enum PrinterCommand {
     Print {
         raster_lines: Vec<Vec<u8>>,
         options: ptouch_core::protocol::JobOptions,
+        network_job: ptouch_core::network::NetworkJob,
         preview_status: Option<ptouch_core::PrinterStatus>,
         target: PrinterTarget,
         cancellation: ptouch_core::CancellationToken,
@@ -133,6 +136,8 @@ pub struct PrinterEvent {
 
 /// Responses sent from the printer worker back to the UI thread.
 pub enum PrinterResponse {
+    #[cfg(target_os = "linux")]
+    NetworkDevices(Result<Vec<std::net::Ipv4Addr>, String>),
     /// Supported printers paired with this computer.
     #[cfg(any(target_os = "linux", target_os = "macos", test))]
     BluetoothDevices(Vec<PrinterTarget>),
@@ -271,6 +276,13 @@ pub struct AppState {
     pub printer_needs_check: bool,
     /// Target selected for polling and printing.
     pub printer_target: PrinterTarget,
+    pub saved_ip: Option<std::net::IpAddr>,
+    pub network_dialog: Option<crate::panels::toolbar::NetworkForm>,
+    pub last_network_job: ptouch_core::network::NetworkJob,
+    #[cfg(target_os = "linux")]
+    pub network_discovering: bool,
+    #[cfg(target_os = "linux")]
+    pub network_choices: Vec<std::net::Ipv4Addr>,
     /// The network or Linux Bluetooth reply used to size the current preview.
     pub preview_status: Option<ptouch_core::PrinterStatus>,
     pub bluetooth_targets: Vec<PrinterTarget>,
@@ -370,6 +382,13 @@ impl Default for AppState {
             printer_media_error: None,
             printer_needs_check: false,
             printer_target: PrinterTarget::Usb,
+            saved_ip: None,
+            network_dialog: None,
+            last_network_job: Default::default(),
+            #[cfg(target_os = "linux")]
+            network_discovering: false,
+            #[cfg(target_os = "linux")]
+            network_choices: vec![],
             preview_status: None,
             bluetooth_targets: Vec::new(),
             bluetooth_discovering: false,
@@ -1679,6 +1698,10 @@ impl AppState {
     }
 
     pub fn is_printer_busy(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.network_discovering {
+            return true;
+        }
         self.operation_in_progress
             || self.connecting
             || self.bluetooth_discovering
