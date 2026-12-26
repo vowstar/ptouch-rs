@@ -520,6 +520,7 @@ impl AppState {
             bitmap: Some(layer.ink),
             preserve_alpha: true,
             coverage: layer.coverage.map(Box::new),
+            tone: Default::default(),
         };
         self.append_scene_object(object, Some(host))
     }

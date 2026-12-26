@@ -811,6 +811,7 @@ impl<'a> ImportContext<'a> {
                 bitmap: None,
                 preserve_alpha: true,
                 coverage: None,
+                tone: Default::default(),
             },
         }))
     }

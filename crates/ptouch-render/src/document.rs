@@ -24,7 +24,7 @@ use crate::text::{TextAlign, TextRenderer};
 
 pub use crate::layout::{
     ContentBox, ContentGeometry, ElementBounds, PositionMode, RenderedLabel, TextBox,
-    VerticalAlign, render_document,
+    VerticalAlign, render_document, render_document_with_margins, render_document_with_width,
 };
 
 /// Newest supported on-disk layout format version.
@@ -192,20 +192,30 @@ impl LabelDocument {
                     ObjectContent::Image {
                         image_data,
                         bitmap,
-                        preserve_alpha: true,
+                        preserve_alpha,
                         coverage,
+                        tone,
                         ..
                     },
                 ..
             }) = element.as_object_mut()
             {
-                if coverage.is_none() {
-                    let layer = image_loader::load_layer_from_reader(
+                let opts = tone.to_load_options(None);
+                if *preserve_alpha {
+                    if coverage.is_none() || bitmap.is_none() {
+                        let layer = image_loader::load_layer_from_reader(
+                            Cursor::new(image_data.as_slice()),
+                            &opts,
+                        )?;
+                        *bitmap = Some(layer.ink);
+                        *coverage = layer.coverage.map(Box::new);
+                    }
+                } else if bitmap.is_none() && !image_data.is_empty() {
+                    let decoded = image_loader::load_image_from_reader(
                         Cursor::new(image_data.as_slice()),
-                        &ImageLoadOptions::default(),
+                        &opts,
                     )?;
-                    *bitmap = Some(layer.ink);
-                    *coverage = layer.coverage.map(Box::new);
+                    *bitmap = Some(decoded);
                 }
                 continue;
             }
@@ -544,6 +554,12 @@ pub enum ObjectContent {
         preserve_alpha: bool,
         #[serde(skip)]
         coverage: Option<Box<LabelBitmap>>,
+        /// Non-destructive binarization, blackpoint threshold, dither, and halftone controls.
+        #[serde(
+            default,
+            skip_serializing_if = "crate::image_loader::ImageToneOptions::is_default"
+        )]
+        tone: crate::image_loader::ImageToneOptions,
     },
     /// Printed horizontal stroke. Its content-box height is its physical width.
     Line {
@@ -735,6 +751,7 @@ impl LabelObject {
                 bitmap,
                 preserve_alpha: false,
                 coverage: None,
+                tone: Default::default(),
             },
         }
     }

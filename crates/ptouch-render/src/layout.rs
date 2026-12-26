@@ -12,7 +12,7 @@ use crate::bitmap::LabelBitmap;
 use crate::document::{
     DOCUMENT_VERSION, LabelDocument, LabelElement, LabelObject, ObjectContent, render_elements,
 };
-use crate::image_loader::{self, ImageLoadOptions};
+use crate::image_loader;
 use crate::surface::RasterLayer;
 use crate::text::{TextAlign, TextRenderer};
 use crate::{RenderError, Result};
@@ -190,6 +190,35 @@ pub fn render_document(
     tape_width_px: u32,
     target_dpi: u16,
     renderer: &mut TextRenderer,
+) -> Result<RenderedLabel> {
+    render_document_with_width(doc, tape_width_px, target_dpi, renderer, None)
+}
+
+/// Render a document with an optional explicit manual label width in millimeters.
+///
+/// When `manual_width_mm` is `Some(mm)`, the output bitmap uses that exact
+/// width (at `target_dpi`), even when the label is empty or narrower than the
+/// manual width, disabling automatic content-driven width sizing.
+pub fn render_document_with_width(
+    doc: &LabelDocument,
+    tape_width_px: u32,
+    target_dpi: u16,
+    renderer: &mut TextRenderer,
+    manual_width_mm: Option<f64>,
+) -> Result<RenderedLabel> {
+    render_document_with_margins(doc, tape_width_px, target_dpi, renderer, manual_width_mm, 0.0, 0.0)
+}
+
+/// Render a document with optional manual label width and custom left/right
+/// margins (in millimeters).
+pub fn render_document_with_margins(
+    doc: &LabelDocument,
+    tape_width_px: u32,
+    target_dpi: u16,
+    renderer: &mut TextRenderer,
+    manual_width_mm: Option<f64>,
+    margin_left_mm: f64,
+    margin_right_mm: f64,
 ) -> Result<RenderedLabel> {
     for object in doc.elements.iter().filter_map(LabelElement::as_object) {
         object.validate_features(doc.version)?;
@@ -476,13 +505,56 @@ pub fn render_document(
         segments.push((index, segment, left, top));
         bounds.push(rect);
     }
+    let left_margin_px = if margin_left_mm.is_finite() && margin_left_mm > 0.0 {
+        (margin_left_mm * ppm).round() as u32
+    } else {
+        0
+    };
+    let right_margin_px = if margin_right_mm.is_finite() && margin_right_mm > 0.0 {
+        (margin_right_mm * ppm).round() as u32
+    } else {
+        0
+    };
+    let manual_width_px = manual_width_mm
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| (w * ppm).round().max(1.0) as u32);
     if bounds.is_empty() {
+        if let Some(width_px) = manual_width_px {
+            let final_w = width_px.max(left_margin_px.saturating_add(right_margin_px).max(1));
+            check_size(final_w, tape_width_px)?;
+            let bitmap = LabelBitmap::new(final_w, tape_width_px);
+            return Ok(RenderedLabel {
+                bitmap: Some(bitmap),
+                bounds,
+                content_bounds,
+                diagnostics,
+            });
+        }
         return Ok(RenderedLabel {
             bitmap: None,
             bounds,
             content_bounds,
             diagnostics,
         });
+    }
+    if left_margin_px > 0 {
+        for (_, _, left, _) in &mut segments {
+            *left = left.saturating_add(i64::from(left_margin_px));
+        }
+        for rect in &mut bounds {
+            rect.x = rect.x.saturating_add(left_margin_px);
+        }
+        for geometry in &mut content_bounds {
+            for point in &mut geometry.corners {
+                point[0] += left_margin_px as f32;
+            }
+        }
+    }
+    total_width = total_width
+        .saturating_add(left_margin_px)
+        .saturating_add(right_margin_px);
+    if let Some(width_px) = manual_width_px {
+        total_width = width_px.max(left_margin_px.saturating_add(right_margin_px).max(1));
     }
     check_size(total_width, tape_width_px)?;
     let mut bitmap = LabelBitmap::new(total_width, tape_width_px);
@@ -503,12 +575,26 @@ pub fn render_document(
     for (_, segment, left, top) in &segments {
         segment.paint(&mut bitmap, *left, *top);
     }
+    // Strictly enforce protected left/right margin bands so ink never bleeds
+    // into custom margin zones on the preview or printed tape.
+    if left_margin_px > 0 || right_margin_px > 0 {
+        let safe_left = left_margin_px.min(total_width);
+        let safe_right = total_width.saturating_sub(right_margin_px).max(safe_left);
+        for y in 0..tape_width_px {
+            for x in 0..safe_left {
+                bitmap.set_pixel(x, y, false);
+            }
+            for x in safe_right..total_width {
+                bitmap.set_pixel(x, y, false);
+            }
+        }
+    }
     for rect in &mut bounds {
         if doc.flip_h {
-            rect.x = total_width - rect.x - rect.width;
+            rect.x = total_width.saturating_sub(rect.x).saturating_sub(rect.width);
         }
         if doc.flip_v {
-            rect.y = tape_width_px - rect.y - rect.height;
+            rect.y = tape_width_px.saturating_sub(rect.y).saturating_sub(rect.height);
         }
     }
     for geometry in &mut content_bounds {
@@ -705,6 +791,7 @@ pub fn convert_to_objects(
                         bitmap: bitmap.clone(),
                         preserve_alpha: false,
                         coverage: None,
+                        tone: Default::default(),
                     },
                 }
             }
@@ -995,15 +1082,34 @@ fn render_object_content(
             bitmap,
             coverage,
             preserve_alpha: true,
+            tone,
             ..
         } => {
-            let decoded = if bitmap.is_some() && coverage.is_some() {
-                None
+            // When custom shading / dithering / halftone is active, resample the
+            // source grayscale image to the target dot resolution FIRST and then
+            // dither/halftone directly on the thermal dot grid (avoiding Moiré /
+            // giant checkerboard artifacts from nearest-neighbor downscaling!).
+            let target_h = if !tone.is_default() && !image_data.is_empty() {
+                if let Some(bm) = bitmap.as_ref()
+                    && bm.width() > 0
+                    && bm.height() > 0
+                {
+                    let scale = (f64::from(width) / f64::from(bm.width()))
+                        .min(f64::from(height) / f64::from(bm.height()));
+                    Some(((f64::from(bm.height()) * scale).round() as u32).clamp(1, 2048))
+                } else {
+                    Some(height.clamp(1, 2048))
+                }
             } else {
+                None
+            };
+            let decoded = if target_h.is_some() || bitmap.is_none() || coverage.is_none() {
                 Some(image_loader::load_layer_from_reader(
                     Cursor::new(image_data),
-                    &ImageLoadOptions::default(),
+                    &tone.to_load_options(target_h),
                 )?)
+            } else {
+                None
             };
             let ink = decoded
                 .as_ref()
@@ -1026,15 +1132,41 @@ fn render_object_content(
             Ok((layer, false, geometry))
         }
         ObjectContent::Image {
-            image_data, bitmap, ..
+            image_data,
+            bitmap,
+            tone,
+            ..
         } => {
-            let source = match bitmap {
-                Some(bitmap) => Cow::Borrowed(bitmap),
-                None if !image_data.is_empty() => Cow::Owned(image_loader::load_image_from_reader(
+            let target_h = if !tone.is_default() && !image_data.is_empty() {
+                if let Some(bm) = bitmap.as_ref()
+                    && bm.width() > 0
+                    && bm.height() > 0
+                {
+                    let scale = (f64::from(width) / f64::from(bm.width()))
+                        .min(f64::from(height) / f64::from(bm.height()));
+                    Some(((f64::from(bm.height()) * scale).round() as u32).clamp(1, 2048))
+                } else {
+                    Some(height.clamp(1, 2048))
+                }
+            } else {
+                None
+            };
+            let source = if let Some(th) = target_h {
+                Cow::Owned(image_loader::load_image_from_reader(
                     Cursor::new(image_data),
-                    &ImageLoadOptions::default(),
-                )?),
-                None => return Err(RenderError::Layout("image object has no image data".into())),
+                    &tone.to_load_options(Some(th)),
+                )?)
+            } else {
+                match bitmap {
+                    Some(bitmap) => Cow::Borrowed(bitmap),
+                    None if !image_data.is_empty() => Cow::Owned(
+                        image_loader::load_image_from_reader(
+                            Cursor::new(image_data),
+                            &tone.to_load_options(None),
+                        )?,
+                    ),
+                    None => return Err(RenderError::Layout("image object has no image data".into())),
+                }
             };
             let (bitmap, geometry) = render_contained(
                 &source,
@@ -1955,6 +2087,7 @@ mod tests {
             bitmap: Some(bitmap),
             preserve_alpha: false,
             coverage: None,
+            tone: Default::default(),
         }
     }
 

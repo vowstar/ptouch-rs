@@ -1603,6 +1603,7 @@ impl AppState {
                 bitmap: Some(layer.ink),
                 preserve_alpha: true,
                 coverage: layer.coverage.map(Box::new),
+                tone: Default::default(),
             };
             let ObjectContent::Image {
                 bitmap: Some(bitmap),
@@ -3423,6 +3424,7 @@ mod tests {
             bitmap: None,
             preserve_alpha: true,
             coverage: None,
+            tone: Default::default(),
         };
         for element in &mut state.elements[..2] {
             element
