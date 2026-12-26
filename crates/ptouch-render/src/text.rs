@@ -157,6 +157,31 @@ impl TextRenderer {
         styles: &[crate::styled_text::StyleSpan],
         base_size_pt: f32,
     ) -> Result<LabelBitmap> {
+        self.render_with_line_box(
+            text,
+            font_name,
+            font_size_px,
+            align,
+            line_spacing,
+            styles,
+            base_size_pt,
+            None,
+        )
+    }
+
+    /// Keep a shared typographic line box for fixed-size, centered table labels.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_with_line_box(
+        &mut self,
+        text: &str,
+        font_name: &str,
+        font_size_px: f32,
+        align: TextAlign,
+        line_spacing: f32,
+        styles: &[crate::styled_text::StyleSpan],
+        base_size_pt: f32,
+        cell_height: Option<u32>,
+    ) -> Result<LabelBitmap> {
         validate_line_spacing(line_spacing)?;
         crate::styled_text::validate_spans(text, styles)?;
         if !font_size_px.is_finite() || font_size_px <= 0.0 || font_size_px > 4096.0 {
@@ -266,6 +291,18 @@ impl TextRenderer {
             return Err(RenderError::Text(
                 "no visible glyphs; select an installed font".into(),
             ));
+        };
+        // Ink bounds depend on descenders. Retain the line's original y origin
+        // whenever it fits. Never clip accents or change tight auto-sizing.
+        let (top, bottom) = if let Some(limit) = cell_height {
+            let line = height.ceil() as i32;
+            if line > 0 && line <= limit as i32 && top >= 0 && bottom <= line {
+                (0, line)
+            } else {
+                (top, bottom)
+            }
+        } else {
+            (top, bottom)
         };
         let width = (right - left) as u32;
         let height = (bottom - top) as u32;
