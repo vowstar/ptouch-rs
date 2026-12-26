@@ -1127,6 +1127,7 @@ fn show_object_properties(
             bitmap,
             preserve_alpha,
             coverage,
+            ..
         } => {
             ui.label("Image");
             let filename = path.as_ref().and_then(|path| path.file_name()).map_or_else(

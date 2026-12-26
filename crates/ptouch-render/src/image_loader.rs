@@ -13,6 +13,7 @@ use std::path::Path;
 
 use image::imageops::FilterType;
 use image::{DynamicImage, GrayImage};
+use serde::{Deserialize, Serialize};
 
 use crate::Result;
 use crate::bitmap::LabelBitmap;
@@ -21,29 +22,225 @@ use crate::bitmap::LabelBitmap;
 // Public types
 // ---------------------------------------------------------------------------
 
-/// Binarization algorithm selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Binarization / shading algorithm selection for converting images to 1-bit thermal ink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BinarizeMode {
     /// Automatically choose between threshold and dithering based on
     /// histogram analysis.
     #[default]
     Auto,
-    /// Otsu's threshold -- best for text, line art, barcodes.
+    /// Fixed or Otsu blackpoint threshold — best for logos, text, line art, barcodes.
     Threshold,
-    /// Floyd-Steinberg dithering -- best for photos and gradients.
+    /// Floyd-Steinberg error-diffusion dithering — smooth photos and gradients.
     Dither,
+    /// Atkinson error-diffusion dithering — high-contrast crisp thermal-printer look.
+    Atkinson,
+    /// 45° clustered-dot halftone screen — classic newspaper/print dot shading.
+    Halftone,
+    /// 4×4 Bayer ordered dither — crisp geometric crosshatch shading.
+    Bayer,
+    /// Hybrid dual-zone mode: locks dark high-contrast regions (outlines/stripes)
+    /// to solid black and light regions to pure white, while shading midtones
+    /// with a separately chosen dithering or halftone algorithm.
+    Hybrid,
+}
+
+impl BinarizeMode {
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::Threshold,
+        Self::Dither,
+        Self::Atkinson,
+        Self::Halftone,
+        Self::Bayer,
+        Self::Hybrid,
+    ];
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Threshold => "Threshold (Clip)",
+            Self::Dither => "Floyd-Steinberg",
+            Self::Atkinson => "Atkinson Dither",
+            Self::Halftone => "Halftone Dots",
+            Self::Bayer => "Bayer 4×4",
+            Self::Hybrid => "Hybrid (Clip + Shade)",
+        }
+    }
+}
+
+/// Secondary shading algorithm used for midtone interior regions in
+/// [`BinarizeMode::Hybrid`] mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MidtoneShadeMode {
+    Dither,
+    #[default]
+    Atkinson,
+    Halftone,
+    Bayer,
+}
+
+impl MidtoneShadeMode {
+    pub const ALL: &'static [Self] = &[
+        Self::Dither,
+        Self::Atkinson,
+        Self::Halftone,
+        Self::Bayer,
+    ];
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::Atkinson
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dither => "Floyd-Steinberg",
+            Self::Atkinson => "Atkinson Dither",
+            Self::Halftone => "Halftone Dots",
+            Self::Bayer => "Bayer 4×4",
+        }
+    }
+}
+
+pub const DEFAULT_HALFTONE_CELL: u8 = 4;
+pub const DEFAULT_BLACK_CLIP: u8 = 75;
+pub const DEFAULT_WHITE_CLIP: u8 = 230;
+
+pub(crate) fn default_halftone_cell() -> u8 {
+    DEFAULT_HALFTONE_CELL
+}
+
+pub(crate) fn is_default_halftone_cell(v: &u8) -> bool {
+    *v == DEFAULT_HALFTONE_CELL
+}
+
+fn default_black_clip() -> u8 {
+    DEFAULT_BLACK_CLIP
+}
+
+fn is_default_black_clip(v: &u8) -> bool {
+    *v == DEFAULT_BLACK_CLIP
+}
+
+fn default_white_clip() -> u8 {
+    DEFAULT_WHITE_CLIP
+}
+
+fn is_default_white_clip(v: &u8) -> bool {
+    *v == DEFAULT_WHITE_CLIP
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+/// Persistent per-image binarization / shading settings stored on `ObjectContent::Image`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageToneOptions {
+    #[serde(default, skip_serializing_if = "BinarizeMode::is_default")]
+    pub binarize: BinarizeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<u8>,
+    #[serde(
+        default = "default_halftone_cell",
+        skip_serializing_if = "is_default_halftone_cell"
+    )]
+    pub halftone_cell: u8,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert: bool,
+    /// Detect solid white or black backgrounds (and pure white/black regions)
+    /// and leave them completely unshaded in dithering/halftone modes.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub clean_background: bool,
+    /// Secondary dithering/halftone algorithm for midtones in `Hybrid` mode.
+    #[serde(default, skip_serializing_if = "MidtoneShadeMode::is_default")]
+    pub midtone_shade: MidtoneShadeMode,
+    /// Luma values `<= black_clip` lock to solid black ink in `Hybrid` mode.
+    #[serde(default = "default_black_clip", skip_serializing_if = "is_default_black_clip")]
+    pub black_clip: u8,
+    /// Luma values `>= white_clip` lock to pure white paper in `Hybrid` mode.
+    #[serde(default = "default_white_clip", skip_serializing_if = "is_default_white_clip")]
+    pub white_clip: u8,
+}
+
+impl Default for ImageToneOptions {
+    fn default() -> Self {
+        Self {
+            binarize: BinarizeMode::Auto,
+            threshold: None,
+            halftone_cell: DEFAULT_HALFTONE_CELL,
+            invert: false,
+            clean_background: true,
+            midtone_shade: MidtoneShadeMode::default(),
+            black_clip: DEFAULT_BLACK_CLIP,
+            white_clip: DEFAULT_WHITE_CLIP,
+        }
+    }
+}
+
+impl ImageToneOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn to_load_options(self, target_height: Option<u32>) -> ImageLoadOptions {
+        ImageLoadOptions {
+            binarize: self.binarize,
+            threshold: self.threshold,
+            halftone_cell: self.halftone_cell,
+            invert: self.invert,
+            clean_background: self.clean_background,
+            midtone_shade: self.midtone_shade,
+            black_clip: self.black_clip,
+            white_clip: self.white_clip,
+            target_height,
+            auto_invert: self.is_default(),
+        }
+    }
 }
 
 /// Options controlling how an image is loaded and converted to bitmap.
 #[derive(Debug, Clone)]
 pub struct ImageLoadOptions {
-    /// Binarization algorithm to use.
+    /// Binarization / shading algorithm to use.
     pub binarize: BinarizeMode,
+    /// Optional explicit blackpoint / clip threshold (`0..=255`).
+    /// In `Threshold` mode this directly sets the cutoff (overriding Otsu).
+    /// In dither / halftone / hybrid modes this shifts tonal exposure (`128` = neutral).
+    pub threshold: Option<u8>,
+    /// Dot cell size in pixels (`3..=10`) when using `Halftone`.
+    pub halftone_cell: u8,
+    /// Explicit black/white inversion toggle.
+    pub invert: bool,
+    /// Detect white or black backgrounds and keep them unshaded.
+    pub clean_background: bool,
+    /// Midtone shading mode used when `binarize == BinarizeMode::Hybrid`.
+    pub midtone_shade: MidtoneShadeMode,
+    /// Solid-black cutoff (`0..=255`) when `binarize == BinarizeMode::Hybrid`.
+    pub black_clip: u8,
+    /// Pure-white cutoff (`0..=255`) when `binarize == BinarizeMode::Hybrid`.
+    pub white_clip: u8,
     /// If set, scale the image so its height matches this value (maintaining
     /// aspect ratio). Scaling is done in grayscale before binarization.
     pub target_height: Option<u32>,
     /// Auto-invert images with dark backgrounds so the minority colour
-    /// becomes the foreground. Defaults to true.
+    /// becomes the foreground. Defaults to true when using pure `Auto` with no
+    /// manual threshold/invert override.
     pub auto_invert: bool,
 }
 
@@ -51,6 +248,13 @@ impl Default for ImageLoadOptions {
     fn default() -> Self {
         Self {
             binarize: BinarizeMode::default(),
+            threshold: None,
+            halftone_cell: DEFAULT_HALFTONE_CELL,
+            invert: false,
+            clean_background: true,
+            midtone_shade: MidtoneShadeMode::default(),
+            black_clip: DEFAULT_BLACK_CLIP,
+            white_clip: DEFAULT_WHITE_CLIP,
             target_height: None,
             auto_invert: true,
         }
@@ -323,43 +527,67 @@ fn convert_to_layer(
     options: &ImageLoadOptions,
 ) -> Result<crate::surface::RasterLayer> {
     check_layer_size(img.width(), img.height())?;
-    let mut pixels = img.into_luma_alpha8();
-    if let Some(target_height) = options.target_height
+    let pixels = img.into_luma_alpha8();
+    let (src_w, src_h) = pixels.dimensions();
+    let (gray, coverage) = if let Some(target_height) = options.target_height
         && target_height > 0
-        && target_height != pixels.height()
+        && target_height != src_h
     {
-        let width = (f64::from(pixels.width()) * f64::from(target_height)
-            / f64::from(pixels.height()))
-        .round()
-        .max(1.0);
+        let width = (f64::from(src_w) * f64::from(target_height) / f64::from(src_h))
+            .round()
+            .max(1.0);
         if width > f64::from(u32::MAX) {
             return Err(crate::RenderError::DimensionMismatch(
                 "image raster is too large".into(),
             ));
         }
-        check_layer_size(width as u32, target_height)?;
-        // Resize the source color and coverage together. Nearest sampling
-        // avoids mixing arbitrary hidden RGB into a visible icon edge.
-        pixels = image::imageops::resize(&pixels, width as u32, target_height, FilterType::Nearest);
-    }
-    let (width, height) = pixels.dimensions();
-    let mut gray = GrayImage::new(width, height);
-    let mut coverage = LabelBitmap::new(width, height);
-    for (x, y, pixel) in pixels.enumerate_pixels() {
-        let visible = pixel.0[1] >= 128;
-        gray.put_pixel(x, y, image::Luma([if visible { pixel.0[0] } else { 255 }]));
-        if visible {
-            coverage.set_pixel(x, y, true);
+        let target_w = width as u32;
+        check_layer_size(target_w, target_height)?;
+        // Premultiply visible luma onto white so smooth Triangle resampling never
+        // bleeds hidden transparent-black RGB into visible edges, while alpha stays crisp.
+        let mut matte = GrayImage::new(src_w, src_h);
+        for (x, y, p) in pixels.enumerate_pixels() {
+            let a = f32::from(p.0[1]) / 255.0;
+            let l = f32::from(p.0[0]) * a + 255.0 * (1.0 - a);
+            matte.put_pixel(x, y, image::Luma([l.round().clamp(0.0, 255.0) as u8]));
         }
-    }
+        let resized_gray = image::imageops::resize(&matte, target_w, target_height, FilterType::Triangle);
+        let resized_la = image::imageops::resize(&pixels, target_w, target_height, FilterType::Nearest);
+        let mut cov = LabelBitmap::new(target_w, target_height);
+        for (x, y, p) in resized_la.enumerate_pixels() {
+            if p.0[1] >= 128 {
+                cov.set_pixel(x, y, true);
+            }
+        }
+        (resized_gray, cov)
+    } else {
+        let mut gray = GrayImage::new(src_w, src_h);
+        let mut cov = LabelBitmap::new(src_w, src_h);
+        for (x, y, pixel) in pixels.enumerate_pixels() {
+            let visible = pixel.0[1] >= 128;
+            gray.put_pixel(x, y, image::Luma([if visible { pixel.0[0] } else { 255 }]));
+            if visible {
+                cov.set_pixel(x, y, true);
+            }
+        }
+        (gray, cov)
+    };
+    let (width, height) = gray.dimensions();
     let mode = match options.binarize {
         BinarizeMode::Auto => detect_binarize_mode(&gray),
         other => other,
     };
-    let mut ink = match mode {
-        BinarizeMode::Dither | BinarizeMode::Auto => floyd_steinberg_dither(&gray, false),
-        BinarizeMode::Threshold => threshold_binarize(&gray, otsu_threshold(&gray), false),
-    };
+    let mut ink = binarize_gray(
+        &gray,
+        mode,
+        options.threshold,
+        options.halftone_cell,
+        options.invert,
+        options.clean_background,
+        options.midtone_shade,
+        options.black_clip,
+        options.white_clip,
+    );
     for y in 0..height {
         for x in 0..width {
             if !coverage.get_pixel(x, y) {
@@ -395,7 +623,13 @@ fn convert_to_bitmap(img: DynamicImage, options: &ImageLoadOptions) -> LabelBitm
     }
 
     // Determine if the image should be inverted (dark background).
-    let inverted = if options.auto_invert {
+    // When the user explicitly sets a manual mode, threshold, or invert toggle,
+    // respect `options.invert` directly instead of surprise auto-inversion.
+    let manual_override =
+        options.binarize != BinarizeMode::Auto || options.threshold.is_some() || options.invert;
+    let inverted = if manual_override {
+        options.invert
+    } else if options.auto_invert {
         let total: u64 = gray.pixels().map(|p| p.0[0] as u64).sum();
         let count = (gray.width() as u64) * (gray.height() as u64);
         let mean = (total / count) as u8;
@@ -410,13 +644,243 @@ fn convert_to_bitmap(img: DynamicImage, options: &ImageLoadOptions) -> LabelBitm
         other => other,
     };
 
+    binarize_gray(
+        &gray,
+        mode,
+        options.threshold,
+        options.halftone_cell,
+        inverted,
+        options.clean_background,
+        options.midtone_shade,
+        options.black_clip,
+        options.white_clip,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn binarize_gray(
+    gray: &GrayImage,
+    mode: BinarizeMode,
+    threshold: Option<u8>,
+    halftone_cell: u8,
+    inverted: bool,
+    clean_background: bool,
+    midtone_shade: MidtoneShadeMode,
+    black_clip: u8,
+    white_clip: u8,
+) -> LabelBitmap {
+    if mode == BinarizeMode::Hybrid {
+        return hybrid_binarize(
+            gray,
+            black_clip,
+            white_clip,
+            threshold.unwrap_or(128),
+            midtone_shade,
+            halftone_cell,
+            inverted,
+            clean_background,
+        );
+    }
+    let bg_mask = if clean_background && mode != BinarizeMode::Threshold {
+        Some(detect_clean_background_mask(gray))
+    } else {
+        None
+    };
+    let mask_ref = bg_mask.as_deref();
     match mode {
-        BinarizeMode::Dither | BinarizeMode::Auto => floyd_steinberg_dither(&gray, inverted),
         BinarizeMode::Threshold => {
-            let thresh = otsu_threshold(&gray);
-            threshold_binarize(&gray, thresh, inverted)
+            let thresh = threshold.unwrap_or_else(|| otsu_threshold(gray));
+            threshold_binarize(gray, thresh, inverted)
+        }
+        BinarizeMode::Dither | BinarizeMode::Auto => {
+            floyd_steinberg_dither(gray, threshold.unwrap_or(128), inverted, mask_ref)
+        }
+        BinarizeMode::Atkinson => {
+            atkinson_dither(gray, threshold.unwrap_or(128), inverted, mask_ref)
+        }
+        BinarizeMode::Halftone => {
+            halftone_screen(gray, threshold.unwrap_or(128), halftone_cell, inverted, mask_ref)
+        }
+        BinarizeMode::Bayer => bayer_dither(gray, threshold.unwrap_or(128), inverted, mask_ref),
+        BinarizeMode::Hybrid => unreachable!(),
+    }
+}
+
+/// Dual-zone Hybrid shading:
+/// - Pixels `<= black_clip` lock strictly to solid black ink (preserving crisp
+///   stripes, eyes, and dark outlines).
+/// - Pixels `>= white_clip` (and detected clean backgrounds) lock strictly to
+///   pure white paper.
+/// - Interior midtones `(black_clip..white_clip)` are smoothly normalized and
+///   shaded using the user-selected `midtone_shade` algorithm.
+#[allow(clippy::too_many_arguments)]
+fn hybrid_binarize(
+    gray: &GrayImage,
+    black_clip: u8,
+    white_clip: u8,
+    exposure: u8,
+    midtone_shade: MidtoneShadeMode,
+    halftone_cell: u8,
+    inverted: bool,
+    clean_background: bool,
+) -> LabelBitmap {
+    let (w, h) = gray.dimensions();
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let lo = black_clip.min(white_clip.saturating_sub(1));
+    let hi = white_clip.max(lo.saturating_add(1));
+    let span = f32::from(hi - lo).max(1.0);
+
+    let mut mask = if clean_background {
+        detect_clean_background_mask(gray)
+    } else {
+        vec![None; w_us * h_us]
+    };
+    let mut mid_gray = GrayImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let l = gray.get_pixel(x, y).0[0];
+            let idx = y as usize * w_us + x as usize;
+            if l <= lo {
+                mask[idx] = Some(true);
+                mid_gray.put_pixel(x, y, image::Luma([0]));
+            } else if l >= hi {
+                mask[idx] = Some(false);
+                mid_gray.put_pixel(x, y, image::Luma([255]));
+            } else {
+                // Stretch midtone band smoothly across 20..235 so fur / shading
+                // detail retains clear tonal range between the solid clips.
+                let t = (f32::from(l - lo) / span).clamp(0.0, 1.0);
+                let stretched = (20.0 + t * 215.0).round().clamp(1.0, 254.0) as u8;
+                mid_gray.put_pixel(x, y, image::Luma([stretched]));
+            }
         }
     }
+
+    let mask_ref = Some(mask.as_slice());
+    match midtone_shade {
+        MidtoneShadeMode::Dither => floyd_steinberg_dither(&mid_gray, exposure, inverted, mask_ref),
+        MidtoneShadeMode::Atkinson => atkinson_dither(&mid_gray, exposure, inverted, mask_ref),
+        MidtoneShadeMode::Halftone => {
+            halftone_screen(&mid_gray, exposure, halftone_cell, inverted, mask_ref)
+        }
+        MidtoneShadeMode::Bayer => bayer_dither(&mid_gray, exposure, inverted, mask_ref),
+    }
+}
+
+/// Detect border-connected near-white or near-black backgrounds plus pure
+/// white (`>= 248`) and pure black (`<= 7`) regions so dithering and halftone
+/// screens leave solid white/black backgrounds completely spotless.
+///
+/// Returns one entry per pixel:
+/// - `Some(false)` = locked pure white (paper)
+/// - `Some(true)` = locked pure black (ink)
+/// - `None` = midtone pixel eligible for dithering / halftone shading
+fn detect_clean_background_mask(gray: &GrayImage) -> Vec<Option<bool>> {
+    let (w, h) = gray.dimensions();
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let mut mask = vec![None; w_us * h_us];
+    if w_us == 0 || h_us == 0 {
+        return mask;
+    }
+
+    // Lock extreme pure white and pure black everywhere so outlines & white
+    // interiors never pick up stray shading dots.
+    for y in 0..h_us {
+        for x in 0..w_us {
+            let l = gray.get_pixel(x as u32, y as u32).0[0];
+            if l >= 248 {
+                mask[y * w_us + x] = Some(false);
+            } else if l <= 7 {
+                mask[y * w_us + x] = Some(true);
+            }
+        }
+    }
+
+    // Inspect border pixels to detect a solid white or black backdrop (even
+    // with mild JPEG compression artifacts in the 225..255 or 0..30 range).
+    let mut border_total = 0usize;
+    let mut border_light = 0usize;
+    let mut border_dark = 0usize;
+    let mut border_coords = Vec::with_capacity(2 * (w_us + h_us));
+    for x in 0..w_us {
+        border_coords.push((x, 0));
+        if h_us > 1 {
+            border_coords.push((x, h_us - 1));
+        }
+    }
+    for y in 1..h_us.saturating_sub(1) {
+        border_coords.push((0, y));
+        if w_us > 1 {
+            border_coords.push((w_us - 1, y));
+        }
+    }
+    for &(x, y) in &border_coords {
+        let l = gray.get_pixel(x as u32, y as u32).0[0];
+        border_total += 1;
+        if l >= 225 {
+            border_light += 1;
+        } else if l <= 30 {
+            border_dark += 1;
+        }
+    }
+
+    let (flood_is_white, flood_match): (bool, fn(u8) -> bool) =
+        if border_light * 4 >= border_total.max(1) {
+            (true, |l| l >= 225)
+        } else if border_dark * 4 >= border_total.max(1) {
+            (false, |l| l <= 30)
+        } else {
+            return mask;
+        };
+
+    // Flood-fill border-connected background pixels so JPEG-noisy white/black
+    // margins never get speckled with halftone or dither dots.
+    let mut visited = vec![false; w_us * h_us];
+    let mut queue = std::collections::VecDeque::new();
+    let locked_val = Some(!flood_is_white);
+    for (x, y) in border_coords {
+        let idx = y * w_us + x;
+        if !visited[idx] && flood_match(gray.get_pixel(x as u32, y as u32).0[0]) {
+            visited[idx] = true;
+            mask[idx] = locked_val;
+            queue.push_back((x, y));
+        }
+    }
+    while let Some((cx, cy)) = queue.pop_front() {
+        for (nx, ny) in [
+            (cx.wrapping_sub(1), cy),
+            (cx + 1, cy),
+            (cx, cy.wrapping_sub(1)),
+            (cx, cy + 1),
+        ] {
+            if nx < w_us && ny < h_us {
+                let nidx = ny * w_us + nx;
+                if !visited[nidx] && flood_match(gray.get_pixel(nx as u32, ny as u32).0[0]) {
+                    visited[nidx] = true;
+                    mask[nidx] = locked_val;
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+    }
+
+    mask
+}
+
+/// Smooth gamma-based exposure mapping (`0..=255` -> `0.0..=255.0`) that keeps
+/// pure black (`0`) pinned at `0` and pure white (`255`) pinned at `255` for
+/// every threshold setting while darkening/lightening midtones naturally.
+fn apply_exposure(luma: u8, threshold: u8) -> f32 {
+    if threshold == 128 {
+        return f32::from(luma);
+    }
+    let norm = (f32::from(luma) / 255.0).clamp(0.0, 1.0);
+    // Map threshold 0..255 -> gamma 0.25..4.0 (128 -> 1.0).
+    let exp = (f32::from(threshold) - 128.0) / 64.0;
+    let gamma = 2.0_f32.powf(exp).clamp(0.2, 5.0);
+    (norm.powf(gamma) * 255.0).clamp(0.0, 255.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -497,33 +961,44 @@ fn threshold_binarize(gray: &GrayImage, thresh: u8, inverted: bool) -> LabelBitm
 
 /// Floyd-Steinberg error-diffusion dithering.
 ///
-/// Produces a bitmap where local dot density approximates the original
-/// grayscale intensity -- ideal for photos and smooth gradients.
-fn floyd_steinberg_dither(gray: &GrayImage, inverted: bool) -> LabelBitmap {
+/// `threshold` adjusts gamma exposure (`128` = neutral; higher values darken
+/// midtones, lower values lighten midtones) while preserving pure white/black.
+fn floyd_steinberg_dither(
+    gray: &GrayImage,
+    threshold: u8,
+    inverted: bool,
+    bg_mask: Option<&[Option<bool>]>,
+) -> LabelBitmap {
     let (w, h) = gray.dimensions();
     let w = w as usize;
     let h = h as usize;
 
-    // Work buffer in f32 to accumulate fractional errors.
-    let mut buf: Vec<f32> = gray.pixels().map(|p| p.0[0] as f32).collect();
+    let mut buf: Vec<f32> = gray
+        .pixels()
+        .map(|p| apply_exposure(p.0[0], threshold))
+        .collect();
 
     let mut bmp = LabelBitmap::new(w as u32, h as u32);
 
     for y in 0..h {
         for x in 0..w {
             let idx = y * w + x;
+            if let Some(Some(locked_black)) = bg_mask.and_then(|m| m.get(idx)).copied() {
+                let is_fg = if inverted { !locked_black } else { locked_black };
+                if is_fg {
+                    bmp.set_pixel(x as u32, y as u32, true);
+                }
+                continue;
+            }
             let old = buf[idx].clamp(0.0, 255.0);
             let new = if old < 128.0 { 0.0 } else { 255.0 };
             let err = old - new;
 
-            // Pixel is foreground if it quantized to black (0) for normal,
-            // or to white (255) for inverted images.
             let is_fg = if inverted { new == 255.0 } else { new == 0.0 };
             if is_fg {
                 bmp.set_pixel(x as u32, y as u32, true);
             }
 
-            // Distribute error to neighbors.
             if x + 1 < w {
                 buf[idx + 1] += err * (7.0 / 16.0);
             }
@@ -535,6 +1010,147 @@ fn floyd_steinberg_dither(gray: &GrayImage, inverted: bool) -> LabelBitmap {
                 if x + 1 < w {
                     buf[(y + 1) * w + (x + 1)] += err * (1.0 / 16.0);
                 }
+            }
+        }
+    }
+
+    bmp
+}
+
+/// Bill Atkinson error-diffusion dithering (diffuses 6/8 of quantization error
+/// across 6 neighbors — crisp highlights and deep blacks on thermal printers).
+fn atkinson_dither(
+    gray: &GrayImage,
+    threshold: u8,
+    inverted: bool,
+    bg_mask: Option<&[Option<bool>]>,
+) -> LabelBitmap {
+    let (w, h) = gray.dimensions();
+    let w = w as usize;
+    let h = h as usize;
+
+    let mut buf: Vec<f32> = gray
+        .pixels()
+        .map(|p| apply_exposure(p.0[0], threshold))
+        .collect();
+    let mut bmp = LabelBitmap::new(w as u32, h as u32);
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if let Some(Some(locked_black)) = bg_mask.and_then(|m| m.get(idx)).copied() {
+                let is_fg = if inverted { !locked_black } else { locked_black };
+                if is_fg {
+                    bmp.set_pixel(x as u32, y as u32, true);
+                }
+                continue;
+            }
+            let old = buf[idx].clamp(0.0, 255.0);
+            let new = if old < 128.0 { 0.0 } else { 255.0 };
+            let share = (old - new) / 8.0;
+
+            let is_fg = if inverted { new == 255.0 } else { new == 0.0 };
+            if is_fg {
+                bmp.set_pixel(x as u32, y as u32, true);
+            }
+
+            for (dx, dy) in [(1isize, 0isize), (2, 0), (-1, 1), (0, 1), (1, 1), (0, 2)] {
+                let nx = x as isize + dx;
+                let ny = y as isize + dy;
+                if nx >= 0 && (nx as usize) < w && ny >= 0 && (ny as usize) < h {
+                    buf[(ny as usize) * w + (nx as usize)] += share;
+                }
+            }
+        }
+    }
+
+    bmp
+}
+
+/// 45° clustered-dot halftone screen shading.
+///
+/// Darker pixels grow smooth circular dots centered inside rotated `cell_size`
+/// cells; lighter regions shrink to crisp pinpoint dots.
+fn halftone_screen(
+    gray: &GrayImage,
+    threshold: u8,
+    cell_size: u8,
+    inverted: bool,
+    bg_mask: Option<&[Option<bool>]>,
+) -> LabelBitmap {
+    let (w, h) = gray.dimensions();
+    let w_us = w as usize;
+    let mut bmp = LabelBitmap::new(w, h);
+    let cell = f32::from(cell_size.clamp(3, 12));
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y as usize * w_us + x as usize;
+            if let Some(Some(locked_black)) = bg_mask.and_then(|m| m.get(idx)).copied() {
+                let is_fg = if inverted { !locked_black } else { locked_black };
+                if is_fg {
+                    bmp.set_pixel(x, y, true);
+                }
+                continue;
+            }
+            let mut luma = apply_exposure(gray.get_pixel(x, y).0[0], threshold) / 255.0;
+            if inverted {
+                luma = 1.0 - luma;
+            }
+            let fx = x as f32;
+            let fy = y as f32;
+            let u = ((fx + fy) * inv_sqrt2 / cell).rem_euclid(1.0) * 2.0 - 1.0;
+            let v = ((fy - fx) * inv_sqrt2 / cell).rem_euclid(1.0) * 2.0 - 1.0;
+            // Classic PostScript Euclidean halftone spot function:
+            // circular black dots in highlights, exact 50% checkerboard at midtones,
+            // circular white holes in shadows.
+            let spot = 0.5
+                - 0.25
+                    * ((u * std::f32::consts::PI).cos() + (v * std::f32::consts::PI).cos());
+            let darkness = 1.0 - luma;
+            if darkness > spot && darkness > 0.02 {
+                bmp.set_pixel(x, y, true);
+            }
+        }
+    }
+
+    bmp
+}
+
+/// 4×4 Bayer ordered threshold matrix dithering.
+fn bayer_dither(
+    gray: &GrayImage,
+    threshold: u8,
+    inverted: bool,
+    bg_mask: Option<&[Option<bool>]>,
+) -> LabelBitmap {
+    const BAYER4: [[u8; 4]; 4] = [
+        [0, 8, 2, 10],
+        [12, 4, 14, 6],
+        [3, 11, 1, 9],
+        [15, 7, 13, 5],
+    ];
+    let (w, h) = gray.dimensions();
+    let w_us = w as usize;
+    let mut bmp = LabelBitmap::new(w, h);
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y as usize * w_us + x as usize;
+            if let Some(Some(locked_black)) = bg_mask.and_then(|m| m.get(idx)).copied() {
+                let is_fg = if inverted { !locked_black } else { locked_black };
+                if is_fg {
+                    bmp.set_pixel(x, y, true);
+                }
+                continue;
+            }
+            let luma = apply_exposure(gray.get_pixel(x, y).0[0], threshold);
+            let mat = (f32::from(BAYER4[(y & 3) as usize][(x & 3) as usize]) + 0.5) * (255.0 / 16.0);
+            let is_black = luma < mat;
+            let is_fg = if inverted { !is_black } else { is_black };
+            if is_fg {
+                bmp.set_pixel(x, y, true);
             }
         }
     }
@@ -1063,7 +1679,7 @@ mod tests {
     fn test_dither_density() {
         // Uniform gray(128) should produce roughly 50% black pixels.
         let img = GrayImage::from_pixel(100, 100, Luma([128u8]));
-        let bmp = floyd_steinberg_dither(&img, false);
+        let bmp = floyd_steinberg_dither(&img, 128, false, None);
         let total = (bmp.width() * bmp.height()) as usize;
         let black: usize = (0..bmp.height())
             .flat_map(|y| (0..bmp.width()).map(move |x| (x, y)))
@@ -1080,7 +1696,7 @@ mod tests {
     #[test]
     fn test_dither_black() {
         let img = GrayImage::from_pixel(20, 20, Luma([0u8]));
-        let bmp = floyd_steinberg_dither(&img, false);
+        let bmp = floyd_steinberg_dither(&img, 128, false, None);
         for y in 0..20 {
             for x in 0..20 {
                 assert!(bmp.get_pixel(x, y), "Pixel ({},{}) should be black", x, y);
@@ -1091,12 +1707,107 @@ mod tests {
     #[test]
     fn test_dither_white() {
         let img = GrayImage::from_pixel(20, 20, Luma([255u8]));
-        let bmp = floyd_steinberg_dither(&img, false);
+        let bmp = floyd_steinberg_dither(&img, 128, false, None);
         for y in 0..20 {
             for x in 0..20 {
                 assert!(!bmp.get_pixel(x, y), "Pixel ({},{}) should be white", x, y);
             }
         }
+    }
+
+    #[test]
+    fn test_atkinson_halftone_bayer_and_blackpoint_threshold() {
+        let mid = GrayImage::from_pixel(64, 64, Luma([128u8]));
+        let density = |bmp: &LabelBitmap| -> f64 {
+            let black = (0..bmp.height())
+                .flat_map(|y| (0..bmp.width()).map(move |x| (x, y)))
+                .filter(|&(x, y)| bmp.get_pixel(x, y))
+                .count();
+            black as f64 / (bmp.width() * bmp.height()) as f64
+        };
+        // All three shading modes produce balanced midtone ink on 50% gray.
+        for d in [
+            density(&atkinson_dither(&mid, 128, false, None)),
+            density(&halftone_screen(&mid, 128, 4, false, None)),
+            density(&bayer_dither(&mid, 128, false, None)),
+        ] {
+            assert!((0.30..=0.70).contains(&d), "unexpected midtone density {d}");
+        }
+        // Raising blackpoint threshold increases black ink density.
+        let low = density(&halftone_screen(&mid, 64, 4, false, None));
+        let high = density(&halftone_screen(&mid, 200, 4, false, None));
+        assert!(high > low + 0.3, "expected higher threshold to darken: {low} vs {high}");
+
+        // Clean background detection keeps near-white background 100% spotless even at high exposure!
+        let mut with_bg = GrayImage::from_pixel(40, 40, Luma([245u8]));
+        for y in 12..28 {
+            for x in 12..28 {
+                with_bg.put_pixel(x, y, Luma([128u8]));
+            }
+        }
+        for mode in [
+            BinarizeMode::Dither,
+            BinarizeMode::Atkinson,
+            BinarizeMode::Halftone,
+            BinarizeMode::Bayer,
+        ] {
+            let bmp = binarize_gray(
+                &with_bg,
+                mode,
+                Some(210),
+                4,
+                false,
+                true,
+                MidtoneShadeMode::Atkinson,
+                DEFAULT_BLACK_CLIP,
+                DEFAULT_WHITE_CLIP,
+            );
+            assert!(
+                !bmp.get_pixel(0, 0) && !bmp.get_pixel(39, 39) && !bmp.get_pixel(5, 20),
+                "background pixel should remain unshaded in {mode:?}"
+            );
+        }
+
+        // Hybrid mode keeps dark stripes 100% solid black, white regions 100% pure white,
+        // and shades midtones with the chosen secondary shading algorithm!
+        let mut hybrid_img = GrayImage::from_pixel(60, 20, Luma([245u8]));
+        for y in 0..20 {
+            for x in 0..20 {
+                hybrid_img.put_pixel(x, y, Luma([35u8])); // dark stripe -> solid black
+            }
+            for x in 20..40 {
+                hybrid_img.put_pixel(x, y, Luma([140u8])); // midtone fur -> shaded
+            }
+            // x in 40..60 stays 245 -> pure white
+        }
+        let hbmp = hybrid_binarize(
+            &hybrid_img,
+            75,
+            230,
+            128,
+            MidtoneShadeMode::Bayer,
+            4,
+            false,
+            true,
+        );
+        let stripe_black = (0..20)
+            .flat_map(|y| (0..20).map(move |x| (x, y)))
+            .filter(|&(x, y)| hbmp.get_pixel(x, y))
+            .count();
+        let mid_black = (0..20)
+            .flat_map(|y| (20..40).map(move |x| (x, y)))
+            .filter(|&(x, y)| hbmp.get_pixel(x, y))
+            .count();
+        let white_black = (0..20)
+            .flat_map(|y| (40..60).map(move |x| (x, y)))
+            .filter(|&(x, y)| hbmp.get_pixel(x, y))
+            .count();
+        assert_eq!(stripe_black, 400, "dark stripes must be 100% solid black");
+        assert!(
+            (60..=340).contains(&mid_black),
+            "midtones must be dither-shaded (got {mid_black}/400)"
+        );
+        assert_eq!(white_black, 0, "white regions must stay 100% pure white");
     }
 
     #[test]
