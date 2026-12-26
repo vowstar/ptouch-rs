@@ -89,6 +89,66 @@ pub fn apply_calibration(
     Ok(corrected)
 }
 
+/// Apply a global horizontal centering correction that works on every label
+/// regardless of auto-width or custom margin settings and never clips ink.
+///
+/// - Positive `offset_mm` (`m_R > m_L`): prepends leading blank columns so ink
+///   shifts right away from the leading cut.
+/// - Negative `offset_mm` (`m_L > m_R`): trims as many blank leading columns as
+///   are available without touching ink, and appends any remaining deficit to
+///   the trailing (right) edge so physical left and right margins match cleanly.
+pub fn apply_centering_calibration(
+    bitmap: &LabelBitmap,
+    dpi: u16,
+    offset_mm: Option<f64>,
+) -> Result<LabelBitmap> {
+    let Some(offset) = offset_mm else {
+        return Ok(bitmap.clone());
+    };
+    if dpi == 0 || !offset.is_finite() || offset.abs() > 100.0 {
+        return Err(RenderError::Layout(
+            "calibration needs a valid DPI and an offset between -100 and 100 mm".into(),
+        ));
+    }
+    let dots = (offset * f64::from(dpi) / 25.4).round() as i64;
+    if dots == 0 {
+        return Ok(bitmap.clone());
+    }
+    if dots > 0 {
+        return apply_calibration(bitmap, dpi, Some(offset));
+    }
+
+    let need_neg = (-dots) as u32;
+    let mut avail_lead = 0u32;
+    while avail_lead < bitmap.width()
+        && !(0..bitmap.height()).any(|y| bitmap.get_pixel(avail_lead, y))
+    {
+        avail_lead += 1;
+    }
+    let trim_left = need_neg.min(avail_lead);
+    let pad_right = need_neg - trim_left;
+    let new_width = i64::from(bitmap.width()) - i64::from(trim_left) + i64::from(pad_right);
+    if new_width <= 0
+        || new_width > 1_000_000
+        || new_width as u64 * u64::from(bitmap.height()) > 67_108_864
+    {
+        return Err(RenderError::DimensionMismatch(
+            "calibration would create an invalid or excessive label length".into(),
+        ));
+    }
+
+    let mut corrected = LabelBitmap::new(new_width as u32, bitmap.height());
+    for x in trim_left..bitmap.width() {
+        let dst_x = x - trim_left;
+        for y in 0..bitmap.height() {
+            if bitmap.get_pixel(x, y) {
+                corrected.set_pixel(dst_x, y, true);
+            }
+        }
+    }
+    Ok(corrected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +202,49 @@ mod tests {
             );
         }
         assert!(PrintCalibration::from_toml("name = ''\noffset_mm = 1").is_err());
+    }
+
+    #[test]
+    fn global_centering_calibration_never_clips_ink_and_preserves_symmetry() {
+        for dpi in [180_u16, 360_u16] {
+            let mm_to_dots = |mm: f64| (mm * f64::from(dpi) / 25.4).round() as u32;
+            let shift_dots = mm_to_dots(1.0);
+
+            // Case 1: tight auto-width label (ink right at x = 0).
+            let mut tight = LabelBitmap::new(80, 16);
+            tight.set_pixel(0, 4, true);
+            tight.set_pixel(79, 4, true);
+            let out = apply_centering_calibration(&tight, dpi, Some(-1.0)).unwrap();
+            assert_eq!(out.width(), 80 + shift_dots);
+            assert!(out.get_pixel(0, 4));
+            assert!(out.get_pixel(79, 4));
+            // Trailing padding added equals full shift_dots.
+            assert!(!(80..out.width()).any(|x| out.get_pixel(x, 4)));
+
+            // Case 2: partial leading blank (3 px < shift_dots): trims 3 px left, pads rest right.
+            let mut partial = LabelBitmap::new(80, 16);
+            partial.set_pixel(3, 4, true);
+            partial.set_pixel(76, 4, true);
+            let out = apply_centering_calibration(&partial, dpi, Some(-1.0)).unwrap();
+            let expected_trim = 3_u32.min(shift_dots);
+            let expected_pad = shift_dots - expected_trim;
+            assert_eq!(out.width(), 80 - expected_trim + expected_pad);
+            assert!(out.get_pixel(3 - expected_trim, 4));
+            assert!(out.get_pixel(76 - expected_trim, 4));
+
+            // Case 3: ample leading blank (30 px > shift_dots): trims only left, zero right pad.
+            let mut ample = LabelBitmap::new(100, 16);
+            ample.set_pixel(30, 4, true);
+            let out = apply_centering_calibration(&ample, dpi, Some(-1.0)).unwrap();
+            assert_eq!(out.width(), 100 - shift_dots);
+            assert!(out.get_pixel(30 - shift_dots, 4));
+
+            // Case 4: positive offset adds leading blank identically to apply_calibration.
+            let pos = apply_centering_calibration(&tight, dpi, Some(1.0)).unwrap();
+            assert_eq!(
+                pos.data(),
+                apply_calibration(&tight, dpi, Some(1.0)).unwrap().data()
+            );
+        }
     }
 }

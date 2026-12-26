@@ -28,6 +28,7 @@ pub mod styled_text;
 pub mod surface;
 pub mod table;
 pub mod text;
+pub mod vernier;
 
 #[cfg(test)]
 mod gap_center_tests;
