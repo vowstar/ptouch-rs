@@ -701,7 +701,27 @@ fn render_cell_text(
         )
     };
     if let Some(size_pt) = cell.font_size {
-        return render(size_pt * f32::from(dpi) / 72.0);
+        let px = size_pt * f32::from(dpi) / 72.0;
+        if cell.vertical_align == VerticalAlign::Center
+            && !cell.vertical
+            && cell.effect.is_none()
+            && !cell.content.contains('\n')
+            && !cell.content.contains('\r')
+        {
+            return renderer
+                .render_with_line_box(
+                    &cell.content,
+                    font_name,
+                    px,
+                    cell.align,
+                    cell.line_spacing,
+                    render_styles,
+                    base_size_pt,
+                    Some(cell_h),
+                )
+                .map(RasterLayer::from_ink);
+        }
+        return render(px);
     }
     let mut low = 1.0_f32;
     let mut high = (cell_w.max(cell_h) as f32 * 2.0).min(2048.0);
@@ -859,5 +879,39 @@ mod tests {
         let encoded = toml::to_string(&table).unwrap();
         let decoded: TableData = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded, table);
+    }
+}
+
+#[cfg(test)]
+mod baseline_regression {
+    use super::*;
+
+    #[test]
+    fn descender_does_not_move_shared_prefix() {
+        let mut renderer = TextRenderer::new();
+        let mut sample = |text: &str| {
+            let mut cell = TableCell::new(0, 0, text);
+            cell.font_size = Some(7.0);
+            cell.vertical_align = VerticalAlign::Center;
+            cell.styles.push(StyleSpan {
+                start: 0,
+                end: text.chars().count(),
+                style: styled_text::TextStyle {
+                    bold: true,
+                    ..Default::default()
+                },
+            });
+            let image = render_cell_text(&cell, 126, 70, 180, "DejaVuSans", &mut renderer)
+                .unwrap()
+                .ink;
+            let rows: Vec<_> = (0..image.height())
+                .filter(|&y| (0..5).any(|x| image.get_pixel(x, y)))
+                .collect();
+            assert!(!rows.is_empty());
+            (image.height(), rows)
+        };
+        assert_eq!(sample("HHH"), sample("HHp"));
+        assert_eq!(sample("HBackofen"), sample("HSpülmaschine"));
+        assert_eq!(sample("HBackofen"), sample("HMikrowelle"));
     }
 }
