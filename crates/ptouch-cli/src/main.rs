@@ -121,6 +121,10 @@ struct PrintArgs {
     #[arg(long)]
     allow_missing: bool,
 
+    /// Print one uncorrected 75 mm calibration strip. Use top and bottom separately.
+    #[arg(long, value_enum, conflicts_with_all = ["layout", "text", "image", "range", "flip_h", "flip_v", "calibration", "offset_mm", "chain", "cut", "pad", "copies", "quality"])]
+    vernier: Option<StripArg>,
+
     /// Print an image file
     #[arg(short = 'i', long)]
     image: Option<String>,
@@ -544,6 +548,12 @@ impl QualityArg {
             QualityArg::Draft => PrintQuality::Draft,
         }
     }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum StripArg {
+    Top,
+    Bottom,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -1058,8 +1068,8 @@ fn execute_print(args: &PrintArgs, ignored: &[String]) -> Result<(), Box<dyn std
     }
 
     // Validate arguments
-    if args.text.is_empty() && args.image.is_none() {
-        eprintln!("Error: nothing to print (provide text, --image, or --layout)");
+    if args.text.is_empty() && args.image.is_none() && args.vernier.is_none() {
+        eprintln!("Error: nothing to print (provide text, --image, --layout, or --vernier)");
         process::exit(1);
     }
 
@@ -1103,9 +1113,20 @@ fn execute_print(args: &PrintArgs, ignored: &[String]) -> Result<(), Box<dyn std
             (u32::from(width), max, Some(dev))
         };
 
-    // Whole-label mirroring applies once, after the label is composed.
-    let bitmap = build_label(args, print_width)?.mirrored(args.flip_h, args.flip_v);
     let dpi = device.as_ref().map_or(180, |dev| dev.dpi());
+    let bitmap = if let Some(strip) = args.vernier {
+        use ptouch_render::vernier::{VernierStrip, render_vernier_strip};
+        if !(24..=4096).contains(&print_width) {
+            return Err("Calibration needs a printable height of 24 to 4096 dots".into());
+        }
+        let strip = match strip {
+            StripArg::Top => VernierStrip::TopNormal,
+            StripArg::Bottom => VernierStrip::BottomRotated180,
+        };
+        render_vernier_strip(strip, print_width, dpi, dpi)
+    } else {
+        build_label(args, print_width)?.mirrored(args.flip_h, args.flip_v)
+    };
     emit_label(&bitmap, args, max_px, dpi, device.as_mut())?;
 
     if let Some(dev) = device {
@@ -2553,6 +2574,24 @@ mod tests {
 
     fn print_matches(argv: &[&str]) -> ArgMatches {
         Cli::command().get_matches_from(argv)
+    }
+
+    #[test]
+    fn calibration_strips_use_a_whole_uncorrected_label() {
+        for strip in ["top", "bottom"] {
+            let base = ["ptouch", "print", "--vernier", strip];
+            assert!(Cli::try_parse_from(base).is_ok());
+            for extra in [
+                "text",
+                "--offset-mm=1",
+                "--chain",
+                "--flip-h",
+                "--layout=file.ptl",
+                "--copies=2",
+            ] {
+                assert!(Cli::try_parse_from(base.into_iter().chain([extra])).is_err());
+            }
+        }
     }
 
     #[test]

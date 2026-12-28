@@ -453,24 +453,49 @@ pub(crate) fn submit(state: &mut AppState, network_job: NetworkJob) {
     if !state.printer_ready_for_output() || state.needs_rerender {
         return;
     }
+    let output = match crate::output_tools::prepare(state, true) {
+        Ok(output) => output,
+        Err(error) => {
+            state.status_message = error.to_string();
+            return;
+        }
+    };
+    let usb = state.printer_target.is_usb();
+    let options = ptouch_core::protocol::JobOptions {
+        media_width: state.tape_width_mm,
+        chain_print: usb && !state.auto_cut,
+        precut: usb && state.auto_cut,
+        quality: state.print_quality,
+        ..Default::default()
+    };
+    let raster_lines = raster::bitmap_to_raster_lines(&output, state.printer_max_px);
+    send_raster(state, raster_lines, options, network_job);
+}
+
+/// A calibration strip is one full label, independent of the open document.
+pub(super) fn print_vernier(state: &mut AppState, strip: ptouch_render::vernier::VernierStrip) {
+    if !state.printer_ready_for_output() || !(24..=4096).contains(&state.tape_width_px) {
+        return;
+    }
+    let dpi = state.target_dpi();
+    let output = ptouch_render::vernier::render_vernier_strip(strip, state.tape_width_px, dpi, dpi);
+    let options = ptouch_core::protocol::JobOptions {
+        media_width: state.tape_width_mm,
+        ..Default::default()
+    };
+    let raster_lines = raster::bitmap_to_raster_lines(&output, state.printer_max_px);
+    send_raster(state, raster_lines, options, NetworkJob::default());
+}
+
+fn send_raster(
+    state: &mut AppState,
+    raster_lines: Vec<Vec<u8>>,
+    options: ptouch_core::protocol::JobOptions,
+    network_job: NetworkJob,
+) {
     if let Some(tx) = &state.printer_cmd_tx {
-        let raster_lines = match crate::output_tools::prepare(state, true) {
-            Ok(output) => raster::bitmap_to_raster_lines(&output, state.printer_max_px),
-            Err(error) => {
-                state.status_message = error.to_string();
-                return;
-            }
-        };
         let cancellation = ptouch_core::CancellationToken::default();
         state.cancellation = Some(cancellation.clone());
-        let usb = state.printer_target.is_usb();
-        let options = ptouch_core::protocol::JobOptions {
-            media_width: state.tape_width_mm,
-            chain_print: usb && !state.auto_cut,
-            precut: usb && state.auto_cut,
-            quality: state.print_quality,
-            ..Default::default()
-        };
         if tx
             .send(PrinterCommand::Print {
                 raster_lines,
@@ -700,6 +725,42 @@ mod tests {
     use super::*;
     use crate::state::PrinterTarget;
     use ptouch_render::text::TextRenderer;
+
+    #[test]
+    fn calibration_prints_one_unmodified_strip_without_a_document() {
+        use ptouch_render::vernier::{VernierStrip, render_vernier_strip};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = AppState {
+            printer_connected: true,
+            printer_max_px: 128,
+            tape_width_px: 76,
+            printer_dpi: 180,
+            calibration_enabled: true,
+            printer_cmd_tx: Some(tx),
+            ..Default::default()
+        };
+        state.calibration.offset_mm = 4.0;
+        let strip = VernierStrip::BottomRotated180;
+        print_vernier(&mut state, strip);
+        print_vernier(&mut state, strip);
+        let PrinterCommand::Print {
+            raster_lines,
+            options,
+            network_job,
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(network_job.copies, 1);
+        assert!(!options.chain_print && !options.precut);
+        assert_eq!(
+            raster_lines,
+            raster::bitmap_to_raster_lines(&render_vernier_strip(strip, 76, 180, 180), 128)
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(state.elements.is_empty());
+    }
 
     #[test]
     fn usb_auto_cut_requests_precut_and_no_cut_chains_the_page() {

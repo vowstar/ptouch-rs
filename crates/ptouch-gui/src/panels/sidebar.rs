@@ -401,6 +401,31 @@ fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
 fn show_calibration(ui: &mut egui::Ui, state: &mut AppState) {
     ui.collapsing("Position calibration", |ui| {
         ui.add_enabled_ui(!state.is_printer_busy(), |ui| {
+            ui.collapsing("Measure with two strips", |ui| {
+                use ptouch_render::vernier::{VernierStrip, mm_to_vernier_units, vernier_units_to_mm};
+                ui.small("Use the same tape and cut settings. Each button prints one 75 mm strip at standard quality without correction.");
+                let ready = state.printer_ready_for_output() && (24..=4096).contains(&state.tape_width_px);
+                ui.horizontal_wrapped(|ui| {
+                    for (label, strip) in [("Print top", VernierStrip::TopNormal), ("Print bottom", VernierStrip::BottomRotated180)] {
+                        if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
+                            super::toolbar::print_vernier(state, strip);
+                        }
+                    }
+                });
+                if !ready {
+                    ui.small("Connect a ready printer with at least 24 printable dots.");
+                }
+                ui.small("Turn the bottom strip 180° and line up the left cut edges. Compare matching numbers only. A short tick is half a unit.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Reading");
+                    let mut reading = mm_to_vernier_units(state.calibration.offset_mm).clamp(-10.0, 10.0);
+                    if ui.add(crate::widgets::decimal_drag(&mut reading).range(-10.0..=10.0).speed(0.5).fixed_decimals(1)).changed() {
+                        state.calibration.offset_mm = vernier_units_to_mm((reading*2.0).round()/2.0);
+                        state.calibration_enabled = true;
+                    }
+                });
+                ui.small("If two ticks are equally close, start nearer zero. Check one label before saving the profile.");
+            });
             ui.checkbox(&mut state.calibration_enabled, "Use custom correction");
             ui.small("Default keeps the printer's current behavior.");
             ui.horizontal(|ui| {
