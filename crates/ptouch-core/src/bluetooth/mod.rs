@@ -217,6 +217,7 @@ impl BluetoothDevice {
     /// Pass the status from [`Self::query_info`] on the first page so a
     /// cassette swap between preview and print is rejected before data leaves
     /// the host.
+    #[allow(clippy::too_many_arguments)]
     pub fn print_raster_with_options_for_tape(
         &mut self,
         lines: &[Vec<u8>],

@@ -108,12 +108,8 @@ pub fn notify_wayland_startup(cc: &eframe::CreationContext<'_>) {
                 && interface == XdgActivationV1::interface().name
                 && state.activation.is_none()
             {
-                state.activation = Some(registry.bind::<XdgActivationV1, _, _>(
-                    name,
-                    version.min(1),
-                    qh,
-                    (),
-                ));
+                state.activation =
+                    Some(registry.bind::<XdgActivationV1, _, _>(name, version.min(1), qh, ()));
             }
         }
     }
@@ -147,9 +143,12 @@ pub fn notify_wayland_startup(cc: &eframe::CreationContext<'_>) {
     let Some(activation) = state.activation else {
         return;
     };
-    let Ok(surface_id) =
-        (unsafe { ObjectId::from_ptr(wl_surface::WlSurface::interface(), window.surface.as_ptr().cast()) })
-    else {
+    let Ok(surface_id) = (unsafe {
+        ObjectId::from_ptr(
+            wl_surface::WlSurface::interface(),
+            window.surface.as_ptr().cast(),
+        )
+    }) else {
         return;
     };
     let Ok(surface) = wl_surface::WlSurface::from_id(&conn, surface_id) else {

@@ -622,9 +622,7 @@ impl<T: Transport> PrinterSession<T> {
                 self.profile.flags.contains(DeviceFlags::LEGACY_HIRES)
                     || self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE)
             }
-            protocol::PrintQuality::Draft => {
-                self.profile.flags.contains(DeviceFlags::LEGACY_HIRES)
-            }
+            protocol::PrintQuality::Draft => self.profile.flags.contains(DeviceFlags::LEGACY_HIRES),
         };
         if !supports_quality {
             return Err(PtouchError::UnsupportedQuality(
@@ -809,8 +807,8 @@ impl<T: Transport> PrinterSession<T> {
         // with fragmented frames (~4 KB/s). Coalesce consecutive raster lines
         // into <= 256-byte frames while keeping control headers and the final
         // page command (`0x0C`/`0x1A`) as distinct writes.
-        let coalesce_bt_raster = self.profile.bluetooth
-            && self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE);
+        let coalesce_bt_raster =
+            self.profile.bluetooth && self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE);
         const BT_RASTER_FRAME_BYTES: usize = 256;
 
         let frames: Vec<(Vec<u8>, usize)> = if coalesce_bt_raster {
@@ -893,14 +891,12 @@ impl<T: Transport> PrinterSession<T> {
                 // Probe briefly for any asynchronous 32-byte error/status frame
                 // the printer may have sent back while our write was blocked.
                 let mut rx = [0u8; STATUS_PACKET_SIZE * 2];
-                match self
-                    .transport
-                    .receive(&mut rx, Duration::from_millis(250))
-                {
+                match self.transport.receive(&mut rx, Duration::from_millis(250)) {
                     Ok(n) if n > 0 => {
                         let slice = &rx[..n.min(rx.len())];
                         if slice.len() >= STATUS_PACKET_SIZE
-                            && let Some(st) = PrinterStatus::from_bytes(&slice[..STATUS_PACKET_SIZE])
+                            && let Some(st) =
+                                PrinterStatus::from_bytes(&slice[..STATUS_PACKET_SIZE])
                         {
                             warn!(
                                 "Printer RX after write failure ({} B): type={} phase={:#04x}/{:#06x} err1={:#04x} err2={:#04x} ({}) raw={:02x?}",
@@ -3089,10 +3085,8 @@ mod tests {
         // Brother PT-E560BT Raster Reference §6.4: each page in a multi-page
         // batch is transmitted individually and must wait for Printing ->
         // Printing completed -> Waiting to receive before the next page starts.
-        let mut session = PrinterSession::new(
-            ScriptedTransport::new(),
-            ModelProfile::e560bt_bluetooth(),
-        );
+        let mut session =
+            PrinterSession::new(ScriptedTransport::new(), ModelProfile::e560bt_bluetooth());
         let mut init_reply = [0u8; STATUS_PACKET_SIZE];
         init_reply[..5].copy_from_slice(&[0x80, 0x20, 0x42, 0x30, 0x7f]);
         init_reply[10] = 24; // 24 mm tape
@@ -3129,7 +3123,11 @@ mod tests {
         assert!(session.is_mid_chain());
         let page1_sent: Vec<Vec<u8>> = session.transport.writes.borrow_mut().drain(..).collect();
         assert_eq!(page1_sent.last().unwrap(), &vec![0x0C]);
-        assert!(page1_sent.iter().any(|c| c.starts_with(&[0x1B, 0x69, 0x7A]) && c[11] == 1));
+        assert!(
+            page1_sent
+                .iter()
+                .any(|c| c.starts_with(&[0x1B, 0x69, 0x7A]) && c[11] == 1)
+        );
         assert!(page1_sent.contains(&vec![0x1B, 0x69, 0x4D, 0x00]));
         assert!(page1_sent.contains(&vec![0x1B, 0x69, 0x41, 0x01]));
         assert!(page1_sent.contains(&vec![0x1B, 0x69, 0x4B, 0x0C]));
@@ -3159,7 +3157,11 @@ mod tests {
         // command mode (`ESC i a FF`) per Brother E560BT manual §2.2.3 item 17.
         assert_eq!(page2_sent.last().unwrap(), &vec![0x1B, 0x69, 0x61, 0xFF]);
         assert_eq!(page2_sent[page2_sent.len() - 2], vec![0x1A]);
-        assert!(page2_sent.iter().any(|c| c.starts_with(&[0x1B, 0x69, 0x7A]) && c[11] == 2));
+        assert!(
+            page2_sent
+                .iter()
+                .any(|c| c.starts_with(&[0x1B, 0x69, 0x7A]) && c[11] == 2)
+        );
         assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x4D, 0x40]));
         assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x41, 0x01]));
         assert!(page2_sent.contains(&vec![0x1B, 0x69, 0x4B, 0x0C]));
@@ -3171,10 +3173,8 @@ mod tests {
 
     #[test]
     fn e560bt_bluetooth_accepts_high_res_180x360_and_rejects_draft() {
-        let mut session = PrinterSession::new(
-            ScriptedTransport::new(),
-            ModelProfile::e560bt_bluetooth(),
-        );
+        let mut session =
+            PrinterSession::new(ScriptedTransport::new(), ModelProfile::e560bt_bluetooth());
         let mut init_reply = [0u8; STATUS_PACKET_SIZE];
         init_reply[..5].copy_from_slice(&[0x80, 0x20, 0x42, 0x30, 0x7f]); // PT-E560BT
         init_reply[10] = 24;
@@ -3207,9 +3207,10 @@ mod tests {
             )
             .unwrap();
         let sent: Vec<Vec<u8>> = session.transport.writes.borrow_mut().drain(..).collect();
-        assert!(sent
-            .iter()
-            .any(|c| c.len() == 4 && c[..3] == [0x1B, 0x69, 0x4B] && (c[3] & 0x40) != 0));
+        assert!(
+            sent.iter()
+                .any(|c| c.len() == 4 && c[..3] == [0x1B, 0x69, 0x4B] && (c[3] & 0x40) != 0)
+        );
 
         // Draft is not supported on PT-E560BT.
         let err = session
@@ -3246,10 +3247,8 @@ mod tests {
 
     #[test]
     fn e560bt_standalone_full_cut_each_pages_emit_identical_headers_and_margins() {
-        let mut session = PrinterSession::new(
-            ScriptedTransport::new(),
-            ModelProfile::e560bt_bluetooth(),
-        );
+        let mut session =
+            PrinterSession::new(ScriptedTransport::new(), ModelProfile::e560bt_bluetooth());
         let mut init_reply = [0u8; STATUS_PACKET_SIZE];
         init_reply[..5].copy_from_slice(&[0x80, 0x20, 0x42, 0x30, 0x7f]);
         init_reply[10] = 24;
@@ -3302,10 +3301,8 @@ mod tests {
 
     #[test]
     fn e560bt_bluetooth_coalesces_raster_lines_and_uses_200_byte_invalidate() {
-        let mut session = PrinterSession::new(
-            ScriptedTransport::new(),
-            ModelProfile::e560bt_bluetooth(),
-        );
+        let mut session =
+            PrinterSession::new(ScriptedTransport::new(), ModelProfile::e560bt_bluetooth());
         let mut init_reply = [0u8; STATUS_PACKET_SIZE];
         init_reply[..5].copy_from_slice(&[0x80, 0x20, 0x42, 0x30, 0x7f]);
         init_reply[10] = 24;
