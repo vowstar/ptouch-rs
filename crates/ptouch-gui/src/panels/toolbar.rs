@@ -33,6 +33,8 @@ pub enum ToolbarAction {
     Undo,
     Redo,
     Convert,
+    Templates,
+    Icons,
     AddText,
     AddImage,
     AddLine,
@@ -156,6 +158,7 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
         }
         ui.separator();
         for (label, command) in [
+            ("Templates", ToolbarAction::Templates),
             ("Add Text", ToolbarAction::AddText),
             ("Add Image", ToolbarAction::AddImage),
             ("Cut Mark", ToolbarAction::CutMark),
@@ -229,6 +232,13 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
                 }
             });
         });
+        if ui
+            .button("Icons")
+            .on_hover_text("Browse icons and symbols")
+            .clicked()
+        {
+            action = Some(ToolbarAction::Icons);
+        }
         ui.menu_button("Insert Symbol", |ui| {
             ui.set_max_width(220.0);
             for (group, symbols) in SYMBOL_GROUPS {
@@ -550,6 +560,12 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
             }
             Err(error) => state.status_message = format!("Conversion error: {error}"),
         },
+        ToolbarAction::Templates => {
+            state.catalog = Some(crate::catalog::Catalog::Templates(Default::default()))
+        }
+        ToolbarAction::Icons => {
+            state.catalog = Some(crate::catalog::Catalog::Icons(Default::default()))
+        }
         ToolbarAction::AddText => state.add_text(),
         ToolbarAction::AddLine => state.add_line(),
         ToolbarAction::AddRectangle => {

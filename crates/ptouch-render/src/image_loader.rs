@@ -444,25 +444,41 @@ fn render_svg_data_with_alpha(
     target_height: Option<u32>,
     preserve_alpha: bool,
 ) -> Result<DynamicImage> {
-    use resvg::tiny_skia;
-    use resvg::usvg;
-
-    let mut opt = usvg::Options {
+    let mut options = resvg::usvg::Options {
         dpi: 180.0,
-        ..usvg::Options::default()
+        ..Default::default()
     };
+    std::sync::Arc::make_mut(&mut options.fontdb).load_system_fonts();
+    rasterize_svg(data, target_height, preserve_alpha, &options)
+}
 
-    let fontdb = std::sync::Arc::make_mut(&mut opt.fontdb);
-    fontdb.load_system_fonts();
+/// The catalog contains only vector paths. Avoid a system font scan per thumbnail.
+pub fn icon_thumbnail(icon: &crate::icons::VectorIcon) -> Result<LabelBitmap> {
+    let image = rasterize_svg(
+        icon.to_svg().as_bytes(),
+        Some(48),
+        false,
+        &Default::default(),
+    )?;
+    Ok(convert_to_bitmap(image, &Default::default()))
+}
+
+fn rasterize_svg(
+    data: &[u8],
+    target_height: Option<u32>,
+    preserve_alpha: bool,
+    opt: &resvg::usvg::Options<'_>,
+) -> Result<DynamicImage> {
+    use resvg::{tiny_skia, usvg};
 
     let tree = if preserve_alpha {
         // The alpha entry point already expanded SVGZ within its byte budget.
         // Parsing text directly prevents nested gzip from bypassing that cap.
         let text = std::str::from_utf8(data)
             .map_err(|error| crate::RenderError::Text(format!("SVG parse error: {error}")))?;
-        usvg::Tree::from_str(text, &opt)
+        usvg::Tree::from_str(text, opt)
     } else {
-        usvg::Tree::from_data(data, &opt)
+        usvg::Tree::from_data(data, opt)
     }
     .map_err(|e| crate::RenderError::Text(format!("SVG parse error: {}", e)))?;
 

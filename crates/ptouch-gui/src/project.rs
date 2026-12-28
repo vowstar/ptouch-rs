@@ -190,6 +190,7 @@ impl AppState {
 }
 
 pub fn tabs(ui: &mut egui::Ui, state: &mut AppState) -> Option<Command> {
+    let dpi = state.target_dpi();
     let p = &mut state.project;
     let mut command = None;
     let mut changed = false;
@@ -202,9 +203,10 @@ pub fn tabs(ui: &mut egui::Ui, state: &mut AppState) -> Option<Command> {
             let mut fixed = label.manual_width_mm.is_some();
             if ui.checkbox(&mut fixed, "Fixed length").changed() {
                 label.manual_width_mm = fixed.then(|| {
-                    state.preview_bitmap.as_ref().map_or(50.0, |b| {
-                        f64::from(b.width()) * 25.4 / f64::from(state.design_dpi)
-                    })
+                    state
+                        .preview_bitmap
+                        .as_ref()
+                        .map_or(50.0, |b| f64::from(b.width()) * 25.4 / f64::from(dpi))
                 });
                 changed = true;
             }
@@ -275,8 +277,12 @@ pub fn tabs(ui: &mut egui::Ui, state: &mut AppState) -> Option<Command> {
                         } else {
                             t.name.clone()
                         };
+                        let mut title = name.chars().take(32).collect::<String>();
+                        if title.len() < name.len() {
+                            title.push('…');
+                        }
                         let response = ui
-                            .selectable_label(i == p.active, &name)
+                            .selectable_label(i == p.active, title)
                             .on_hover_text(&name);
                         if response.clicked() && i != p.active {
                             command = Some(Command::Switch(i));

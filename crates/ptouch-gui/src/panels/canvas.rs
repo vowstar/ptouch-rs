@@ -168,6 +168,20 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
         if previous_hover.is_some() || previous_drag.is_some() {
             ui.ctx().request_repaint();
         }
+        if !state.elements.is_empty() && !state.preview_diagnostics.is_empty() {
+            if let Some(length) = state.project.page().width_mm {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((canvas_size.y * 0.35).max(4.0));
+                    ui.label(format!("Fixed length: {length:.1} mm"));
+                    if ui.button("Use automatic length").clicked() {
+                        state.project.labels[state.project.active].manual_width_mm = None;
+                        state.mark_dirty();
+                    }
+                    ui.label("To keep a fixed length, adjust it under Edit label.");
+                });
+            }
+            return;
+        }
         let (rect, _) = ui.allocate_exact_size(canvas_size, egui::Sense::hover());
         ui.painter()
             .rect_filled(rect, 0.0, egui::Color32::from_gray(200));
