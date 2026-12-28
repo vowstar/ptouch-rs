@@ -32,6 +32,7 @@ use ptouch_render::document::{self, LabelDocument};
 use ptouch_render::image_loader;
 use ptouch_render::output_range::{OutputRange, apply_output_range};
 use ptouch_render::raster;
+use ptouch_render::studio_project::{Page, parse_studio_project};
 use ptouch_render::text::{TextAlign, TextRenderer};
 
 mod launch_help;
@@ -102,6 +103,10 @@ struct PrintArgs {
     /// --font, --size, --align, --margin, --cut, --pad) are ignored with a warning.
     #[arg(short = 'l', long, value_name = "FILE")]
     layout: Option<String>,
+
+    /// Choose a project label by number (1-based). Defaults to the saved selection.
+    #[arg(long, requires = "layout", value_name = "NUMBER")]
+    track: Option<usize>,
 
     /// Set a layout placeholder value (repeatable): --set name=Alice
     #[arg(long = "set", value_name = "KEY=VALUE")]
@@ -1269,7 +1274,11 @@ fn print_layout(args: &PrintArgs, layout_path: &str) -> Result<(), Box<dyn std::
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("lbx"));
+    let mut page = Page::default();
     let mut doc = if is_lbx {
+        if args.track.is_some_and(|n| n != 1) {
+            return Err("A Brother layout has one label".into());
+        }
         let imported = ptouch_render::lbx::import_lbx_path(path)?;
         for warning in &imported.warnings {
             eprintln!("WARN: {}", warning);
@@ -1277,7 +1286,20 @@ fn print_layout(args: &PrintArgs, layout_path: &str) -> Result<(), Box<dyn std::
         imported.document
     } else {
         let text = std::fs::read_to_string(path)?;
-        LabelDocument::from_toml_str(&text)?
+        let project = parse_studio_project(&text)?;
+        let number = args.track.unwrap_or(project.active_track + 1);
+        let count = project.tracks.len();
+        if !(1..=count).contains(&number) {
+            return Err(format!("Choose a label from 1 to {count} with --track").into());
+        }
+        let track = &project.tracks[number - 1];
+        page = track.page();
+        let mut doc = project.document;
+        if count > 1 {
+            eprintln!("Selected label {number} of {count} (use --track to change)");
+            track.apply_to(&mut doc);
+        }
+        doc
     };
 
     if args.list_vars {
@@ -1288,7 +1310,7 @@ fn print_layout(args: &PrintArgs, layout_path: &str) -> Result<(), Box<dyn std::
     }
 
     if let Some(csv_path) = args.csv.as_deref() {
-        return print_layout_batch(args, doc, csv_path);
+        return print_layout_batch(args, doc, csv_path, page);
     }
 
     // Fill placeholders from --set values, rejecting missing ones by default.
@@ -1300,7 +1322,7 @@ fn print_layout(args: &PrintArgs, layout_path: &str) -> Result<(), Box<dyn std::
     let (print_width, max_px, mut device) = resolve_layout_target(args, &doc)?;
     let target_dpi = device.as_ref().map_or(doc.dpi, |dev| dev.dpi());
     let feed_dpi = device.as_ref().map_or(target_dpi, |dev| dev.feed_dpi(args));
-    let bitmap = render_layout(&doc, print_width, target_dpi, feed_dpi)?;
+    let bitmap = render_layout(&doc, print_width, target_dpi, feed_dpi, page)?;
     emit_label(&bitmap, args, max_px, feed_dpi, device.as_mut())?;
 
     if let Some(dev) = device {
@@ -1316,6 +1338,7 @@ fn print_layout_batch(
     args: &PrintArgs,
     doc: LabelDocument,
     csv_path: &str,
+    page: Page,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(output) = &args.output
         && !output.contains("{n}")
@@ -1348,7 +1371,7 @@ fn print_layout_batch(
         let values = build_row_values(&base, &headers, &row);
         let mut row_doc = doc.clone();
         row_doc.apply_values(&values);
-        let bitmap = render_layout(&row_doc, print_width, target_dpi, feed_dpi)?;
+        let bitmap = render_layout(&row_doc, print_width, target_dpi, feed_dpi, page)?;
         prepare_output(&bitmap, args, feed_dpi)
             .map_err(|error| format!("CSV row {}: {error}", index + 1).into())
     });
@@ -1417,12 +1440,21 @@ fn render_layout(
     print_width: u32,
     target_dpi: u16,
     feed_dpi: u16,
+    page: Page,
 ) -> Result<LabelBitmap, Box<dyn std::error::Error>> {
     let mut renderer = TextRenderer::new();
     let (bitmap, diagnostics) = if feed_dpi != target_dpi {
-        ptouch_render::layout::render_high_res(doc.clone(), print_width, &mut renderer)?
+        ptouch_render::layout::render_high_res_page(doc.clone(), print_width, &mut renderer, page)?
     } else {
-        let rendered = document::render_document(doc, print_width, target_dpi, &mut renderer)?;
+        let rendered = document::render_document_with_margins(
+            doc,
+            print_width,
+            target_dpi,
+            &mut renderer,
+            page.width_mm,
+            page.left_mm,
+            page.right_mm,
+        )?;
         (rendered.bitmap, rendered.diagnostics)
     };
     for diagnostic in diagnostics {
@@ -1892,6 +1924,52 @@ mod tests {
     }
 
     #[test]
+    fn project_export_selects_the_saved_label_or_a_one_based_number() {
+        use ptouch_render::studio_project::{LoadedTrack, serialize_studio_project};
+        let dir = std::env::temp_dir().join(format!("ptouch-project-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pair.ptl");
+        let output = dir.join("out.png");
+        let doc = LabelDocument::from_toml_str(include_str!("../../../examples/patch-panel.ptl"))
+            .unwrap();
+        let mut first = LoadedTrack::from_document(&doc);
+        first.manual_width_mm = Some(60.0);
+        let mut second = first.clone();
+        second.manual_width_mm = Some(80.0);
+        std::fs::write(
+            &path,
+            serialize_studio_project(&doc, &[first, second], 1).unwrap(),
+        )
+        .unwrap();
+        for (track, mm) in [
+            (None, 80.0),
+            (Some(1), 60.0),
+            (Some(2), 80.0),
+            (Some(0), 0.0),
+            (Some(3), 0.0),
+        ] {
+            let mut args = batch_args(&[
+                "--layout",
+                path.to_str().unwrap(),
+                "--allow-missing",
+                "-o",
+                output.to_str().unwrap(),
+            ]);
+            args.track = track;
+            let result = execute_print(&args, &[]);
+            if mm == 0.0 {
+                assert!(result.is_err());
+                continue;
+            }
+            result.unwrap();
+            let bytes = std::fs::read(&output).unwrap();
+            let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+            assert_eq!(width, (mm * f64::from(doc.dpi) / 25.4).round() as u32);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn range_exports_and_csv_use_the_final_mirror_and_then_calibration() {
         let dir = std::env::temp_dir().join(format!("ptouch-range-exports-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1942,9 +2020,14 @@ mod tests {
                     execute_print(&args, &[]).unwrap();
                     let mut resolved = document.clone();
                     resolved.apply_values(&BTreeMap::from([("name".into(), "PORT 01".into())]));
-                    let full =
-                        render_layout(&resolved, if dpi == 180 { 76 } else { 150 }, dpi, dpi)
-                            .unwrap();
+                    let full = render_layout(
+                        &resolved,
+                        if dpi == 180 { 76 } else { 150 },
+                        dpi,
+                        dpi,
+                        Page::default(),
+                    )
+                    .unwrap();
                     let bounds = OutputRange::new(10.0, 30.0)
                         .unwrap()
                         .pixel_bounds(dpi, full.width())
@@ -2116,8 +2199,14 @@ mod tests {
             let mut resolved =
                 LabelDocument::from_toml_str(&doc.to_toml_string().unwrap()).unwrap();
             resolved.apply_values(&BTreeMap::from([("port".into(), "PORT 01".into())]));
-            let expected =
-                render_layout(&resolved, if dpi == 180 { 76 } else { 150 }, dpi, dpi).unwrap();
+            let expected = render_layout(
+                &resolved,
+                if dpi == 180 { 76 } else { 150 },
+                dpi,
+                dpi,
+                Page::default(),
+            )
+            .unwrap();
             let actual = load_export(&output);
             assert_eq!(
                 (actual.width(), actual.height(), actual.data()),
@@ -2562,7 +2651,7 @@ mod tests {
         ]));
         for dpi in [180, 360] {
             let height = u32::from(dpi) / 180 * 76;
-            let cli = render_layout(&doc, height, dpi, dpi).unwrap();
+            let cli = render_layout(&doc, height, dpi, dpi, Page::default()).unwrap();
             let shared =
                 document::render_document(&doc, height, dpi, &mut TextRenderer::new()).unwrap();
             let expected = shared.bitmap.unwrap();
@@ -2998,7 +3087,7 @@ mod tests {
                         rotation = 0.0"#,
                 )?;
                 doc.apply_values(&BTreeMap::from([("name".into(), record[0].into())]));
-                render_layout(&doc, 76, 180, 180)
+                render_layout(&doc, 76, 180, 180, Page::default())
             })
     }
 
