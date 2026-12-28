@@ -18,7 +18,7 @@ pub fn show_sidebar(ui: &mut egui::Ui, state: &mut AppState) {
         .show(ui, |ui| {
             show_element_actions(ui, state);
         });
-    let settings_height = (ui.available_height() * 0.4).clamp(80.0, 260.0);
+    let settings_height = (ui.available_height() * 0.65).clamp(180.0, 480.0);
     egui::CollapsingHeader::new("Printer and tape")
         .default_open(true)
         .show(ui, |ui| {
@@ -40,8 +40,77 @@ pub fn show_sidebar(ui: &mut egui::Ui, state: &mut AppState) {
 }
 
 /// Printer connection section.
+///
+/// Once connected, collapses bulky connection pickers into a compact status
+/// strip with quick Refresh and a `Switch…` toggle so sidebar space goes to
+/// tape/DPI controls and the elements list.
 fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
-    let heading = ui.heading("Connection");
+    if state.printer_connected
+        && !state.connection_drawer_open
+        && !state.printer_target.is_network()
+    {
+        ui.horizontal(|ui| {
+            let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+            ui.painter()
+                .circle_filled(dot_rect.center(), 3.5, crate::theme::SUCCESS);
+            let model = state
+                .printer_model
+                .as_deref()
+                .unwrap_or("Connected")
+                .to_string();
+            ui.add(egui::Label::new(egui::RichText::new(&model).small().strong()).truncate())
+                .on_hover_text(&model);
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !state.is_printer_busy() && state.printer_cmd_tx.is_some(),
+                    egui::Button::new("↻ Refresh").small(),
+                )
+                .on_hover_text("Re-query printer status to detect tape cartridge swaps")
+                .clicked()
+            {
+                state.request_printer_status();
+                info!("Manual printer refresh requested");
+            }
+            if ui
+                .small_button("Switch…")
+                .on_hover_text("Show full USB / Wi-Fi / Bluetooth printer connection picker")
+                .clicked()
+            {
+                state.connection_drawer_open = true;
+            }
+        });
+        if state.printer_needs_check {
+            ui.colored_label(
+                crate::theme::WARNING,
+                "Check the printer before sending another label.",
+            );
+            if ui.button("Printer has stopped").clicked() {
+                state.printer_needs_check = false;
+                state.request_printer_status();
+            }
+        }
+        return;
+    }
+
+    let heading = ui
+        .horizontal(|ui| {
+            let heading = ui.heading("Connection");
+            if state.printer_connected && !state.printer_target.is_network() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Collapse")
+                        .on_hover_text("Hide connection picker while printer stays connected")
+                        .clicked()
+                    {
+                        state.connection_drawer_open = false;
+                    }
+                });
+            }
+            heading
+        })
+        .inner;
     ui.add_space(4.0);
 
     let old_target = state.printer_target.clone();
@@ -75,6 +144,15 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
             .on_hover_text(state.printer_target.label());
     });
     if state.printer_target != old_target {
+        if state.printer_connected {
+            let new_target = std::mem::replace(&mut state.printer_target, old_target.clone());
+            state.remember_current_printer_profile();
+            state.printer_target = new_target;
+        }
+        let old_preview_dpi = state.preview_render_dpi();
+        if !state.printer_target.is_network() {
+            state.last_connected_target = Some(state.printer_target.clone());
+        }
         state.calibration_enabled = false;
         state.printer_connected = false;
         state.preview_status = None;
@@ -82,7 +160,9 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
         state.print_quality = PrintQuality::Standard;
         state.preview_uses_printer = false;
         state.update_tape_pixels();
-        state.mark_dirty();
+        state.rescale_zoom_for_dpi(old_preview_dpi, state.preview_render_dpi());
+        state.mark_all_tracks_dirty();
+        state.print_preview.needs_refresh = true;
         state.printer_model = None;
         state.printer_device = None;
         state.printer_manual_tape = false;
@@ -112,6 +192,7 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
             !state.is_printer_busy() && state.printer_cmd_tx.is_some(),
             egui::Button::new("Find Bluetooth printers"),
         )
+        .on_hover_text("Scan BlueZ / system Bluetooth for paired Brother P-Touch printers")
         .clicked()
     {
         state.request_bluetooth_discovery();
@@ -146,36 +227,11 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
             !state.is_printer_busy() && state.printer_cmd_tx.is_some(),
             egui::Button::new("Refresh"),
         )
+        .on_hover_text("Re-query the selected printer to detect newly inserted tape cartridges")
         .clicked()
     {
         state.request_printer_status();
         info!("Manual printer refresh requested");
-    }
-
-    if state.printer_quality_modes && state.printer_target.is_bluetooth() {
-        let before = state.print_quality;
-        let laminated = state.laminated_tape();
-        ui.label("Print quality (dpi)");
-        ui.radio_value(
-            &mut state.print_quality,
-            PrintQuality::Standard,
-            "Standard  180 × 180",
-        );
-        ui.add_enabled_ui(laminated, |ui| {
-            ui.radio_value(
-                &mut state.print_quality,
-                PrintQuality::HighRes,
-                "High  180 × 360",
-            );
-        });
-        if !laminated {
-            ui.label("For High, load laminated tape and click Refresh.");
-        } else if state.bluetooth_high_res() {
-            ui.small("Finer detail along the tape. Label size stays the same.");
-        }
-        if before != state.print_quality {
-            state.needs_rerender = true;
-        }
     }
 }
 
@@ -334,7 +390,7 @@ fn show_tape_section(ui: &mut egui::Ui, state: &mut AppState) {
                             .clicked()
                         {
                             state.update_tape_pixels();
-                            state.mark_dirty();
+                            state.mark_all_tracks_dirty();
                             info!("Tape changed: {} mm", t.width_mm);
                         }
                     }
@@ -359,20 +415,24 @@ fn show_tape_section(ui: &mut egui::Ui, state: &mut AppState) {
     } else {
         "design"
     };
-    if state.bluetooth_high_res() {
-        ui.label("Preview: 180 × 360 dpi");
+    let dpi_text = if state.is_high_res_180x360() {
+        format!("Preview: 180×360 DPI High-Res ({source})")
     } else {
-        ui.label(format!("Preview: {} DPI ({source})", state.target_dpi()));
-    }
+        format!("Preview: {} DPI ({source})", state.target_dpi())
+    };
+    ui.label(dpi_text);
     ui.small(format!("Printable height: {:.2} mm", state.printable_height_mm()))
         .on_hover_text("The printable area is narrower than the nominal tape. Layout Y coordinates start at its top edge.");
     if !state.printer_connected
         && state.preview_uses_printer
         && ui.button("Use design DPI").clicked()
     {
+        let old_preview_dpi = state.preview_render_dpi();
         state.preview_uses_printer = false;
         state.update_tape_pixels();
-        state.mark_dirty();
+        state.rescale_zoom_for_dpi(old_preview_dpi, state.preview_render_dpi());
+        state.mark_all_tracks_dirty();
+        state.print_preview.needs_refresh = true;
     }
 }
 
@@ -383,80 +443,101 @@ fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
     if state.printer_target.is_network() {
         ui.label("Select Print… for copies, half cut and chain printing.");
     } else if state.printer_target.is_bluetooth() {
-        if cfg!(target_os = "linux") {
-            ui.label("Automatic final cut");
-        } else {
-            ui.label("Manual cutter");
-        }
+        let cut_name = match state.print_preview.cut_mode {
+            ptouch_core::protocol::CutMode::FullCutEach => "Full cut each",
+            ptouch_core::protocol::CutMode::HalfCutCoil => "Half-cut strip",
+            ptouch_core::protocol::CutMode::ContinuousStrip => "Full cut at end",
+            ptouch_core::protocol::CutMode::NoCut => "Not cut at all",
+        };
+        ui.horizontal(|ui| {
+            ui.label(format!("Cut: {cut_name}"));
+            if ui
+                .small_button("Change…")
+                .on_hover_text("Open Print Preview to choose copies, cut mode (full cut, half-cut, or not cut at all), and feed margins")
+                .clicked()
+            {
+                state.print_preview.open = true;
+                state.print_preview.needs_refresh = true;
+            }
+        });
     } else {
         ui.horizontal(|ui| {
             let label = if state.auto_cut { "Auto cut" } else { "No cut" };
             ui.label(label);
             if ui
                 .add(crate::widgets::toggle(&mut state.auto_cut))
+                .on_hover_text(
+                    "Cut tape automatically after printing; further cut modes are in Print Preview",
+                )
                 .changed()
             {
                 state.calibration_enabled = false;
+                state.remember_current_printer_profile();
             }
         });
     }
 
-    if state.printer_quality_modes && !state.printer_target.is_bluetooth() {
-        let quality_label = |q: PrintQuality| match q {
-            PrintQuality::Standard => "Standard",
-            PrintQuality::HighRes => "High resolution",
-            PrintQuality::Draft => "Draft (high speed)",
+    if state.can_use_quality_modes() {
+        let is_180_head = state.target_dpi() == 180;
+        let quality_label = |q: PrintQuality| match (is_180_head, q) {
+            (true, PrintQuality::Standard) => "Standard (180×180 dpi)",
+            (true, PrintQuality::HighRes) => "High-Res (180×360 dpi)",
+            (true, PrintQuality::Draft) => "Standard (180×180 dpi)",
+            (false, PrintQuality::Standard) => "Standard",
+            (false, PrintQuality::HighRes) => "High resolution",
+            (false, PrintQuality::Draft) => "Draft (high speed)",
+        };
+        let options: &[PrintQuality] = if is_180_head {
+            &[PrintQuality::Standard, PrintQuality::HighRes]
+        } else {
+            &[
+                PrintQuality::Standard,
+                PrintQuality::HighRes,
+                PrintQuality::Draft,
+            ]
         };
         egui::ComboBox::from_label("Quality")
             .selected_text(quality_label(state.print_quality))
             .show_ui(ui, |ui| {
-                for q in [
-                    PrintQuality::Standard,
-                    PrintQuality::HighRes,
-                    PrintQuality::Draft,
-                ] {
+                for &q in options {
+                    let old_preview_dpi = state.preview_render_dpi();
                     if ui
                         .selectable_value(&mut state.print_quality, q, quality_label(q))
                         .changed()
                     {
-                        state.calibration_enabled = false;
+                        state.rescale_zoom_for_dpi(old_preview_dpi, state.preview_render_dpi());
+                        state.mark_all_tracks_dirty();
+                        state.print_preview.needs_refresh = true;
+                        state.remember_current_printer_profile();
                     }
                 }
+            })
+            .response
+            .on_hover_text(if is_180_head {
+                "PT-E560BT has a 128-dot (180 dpi) vertical head and supports 360 dpi along the tape length in High-Res mode (ESC i K bit 6)."
+            } else {
+                "Select printer feed resolution quality mode"
             });
     }
-    crate::output_tools::show_controls(ui, state);
     show_calibration(ui, state);
 }
 
 fn show_calibration(ui: &mut egui::Ui, state: &mut AppState) {
     ui.collapsing("Position calibration", |ui| {
+        if ui
+            .button("Open visual calibration preview…")
+            .on_hover_text(
+                "Open the Position Calibration dialog with a live visual schematic showing how horizontal offset shifts ink relative to the cut line.",
+            )
+            .clicked()
+        {
+            state.calibration_open = true;
+        }
         ui.add_enabled_ui(!state.is_printer_busy(), |ui| {
-            ui.collapsing("Measure with two strips", |ui| {
-                use ptouch_render::vernier::{VernierStrip, mm_to_vernier_units, vernier_units_to_mm};
-                ui.small("Use the same tape for both strips. Each button prints 75 mm without correction.");
-                let ready = state.printer_ready_for_output() && (24..=4096).contains(&state.tape_width_px);
-                ui.horizontal_wrapped(|ui| {
-                    for (label, strip) in [("Print top", VernierStrip::TopNormal), ("Print bottom", VernierStrip::BottomRotated180)] {
-                        if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
-                            super::toolbar::print_vernier(state, strip);
-                        }
-                    }
-                });
-                if !ready {
-                    ui.small("Connect a ready printer with at least 24 printable dots.");
-                }
-                ui.small("Turn the bottom strip 180° and line up the left cut edges. Compare matching numbers only. A short tick is half a unit.");
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Reading");
-                    let mut reading = mm_to_vernier_units(state.calibration.offset_mm).clamp(-10.0, 10.0);
-                    if ui.add(crate::widgets::decimal_drag(&mut reading).range(-10.0..=10.0).speed(0.5).fixed_decimals(1)).changed() {
-                        state.calibration.offset_mm = vernier_units_to_mm((reading*2.0).round()/2.0);
-                        state.calibration_enabled = true;
-                    }
-                });
-                ui.small("If two ticks are equally close, start nearer zero. Check one label before saving the profile.");
-            });
-            ui.checkbox(&mut state.calibration_enabled, "Use custom correction");
+            ui.checkbox(&mut state.calibration_enabled, "Use custom correction")
+                .on_hover_text(
+                    "Apply the horizontal offset below when printing or exporting a corrected image.",
+                );
             ui.small("Default keeps the printer's current behavior.");
             ui.horizontal(|ui| {
                 ui.label("Offset:");
@@ -467,6 +548,9 @@ fn show_calibration(ui: &mut egui::Ui, state: &mut AppState) {
                         .max_decimals(3)
                         .speed(0.1)
                         .suffix(" mm"),
+                )
+                .on_hover_text(
+                    "Positive adds leading blank space before ink; negative trims leading blank space only.",
                 );
             });
             ui.small("Positive adds leading space. Negative removes blank space only.");
@@ -483,15 +567,22 @@ fn show_calibration(ui: &mut egui::Ui, state: &mut AppState) {
                             state.calibration_enabled = true;
                         }
                     }
-                });
+                })
+                .response
+                .on_hover_text("Load a saved calibration profile by printer and cut mode");
             ui.add(
                 egui::TextEdit::singleline(&mut state.calibration.name)
                     .desired_width(ui.available_width())
                     .hint_text("Printer and cut mode"),
-            );
+            )
+            .on_hover_text("Profile name used when saving this calibration offset");
             ui.small("Save a separate profile for each printer and cut mode.");
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Save profile").clicked() {
+                if ui
+                    .button("Save profile")
+                    .on_hover_text("Save this offset under the profile name above in app settings")
+                    .clicked()
+                {
                     match state.calibration.validate() {
                         Ok(()) => {
                             state
@@ -502,10 +593,17 @@ fn show_calibration(ui: &mut egui::Ui, state: &mut AppState) {
                         Err(e) => state.status_message = e.to_string(),
                     }
                 }
-                if ui.button("Default").clicked() {
+                if ui
+                    .button("Default")
+                    .on_hover_text("Disable custom calibration and use the printer's default alignment")
+                    .clicked()
+                {
                     state.calibration_enabled = false;
                 }
-                if ui.button("Load file").clicked()
+                if ui
+                    .button("Load file")
+                    .on_hover_text("Import a .toml calibration profile from disk")
+                    .clicked()
                     && let Some(path) = rfd::FileDialog::new()
                         .add_filter("Calibration", &["toml"])
                         .pick_file()
@@ -523,7 +621,11 @@ fn show_calibration(ui: &mut egui::Ui, state: &mut AppState) {
                         Err(e) => state.status_message = e,
                     }
                 }
-                if ui.button("Export profile").clicked() {
+                if ui
+                    .button("Export profile")
+                    .on_hover_text("Save this calibration profile to a .toml file for sharing or CLI use")
+                    .clicked()
+                {
                     match state.calibration.to_toml() {
                         Ok(text) => {
                             if let Some(path) = rfd::FileDialog::new()
@@ -548,6 +650,10 @@ fn show_calibration(ui: &mut egui::Ui, state: &mut AppState) {
                     crate::output_tools::preview_ready(state),
                     egui::Button::new("Export corrected image"),
                 )
+                .on_hover_text(
+                    "Export a PNG/JPEG of this label WITH the calibration offset applied (unlike File → Export Image, which exports the unshifted design).",
+                )
+                .on_disabled_hover_text("Add content to the active label first.")
                 .clicked()
             {
                 crate::output_tools::export_corrected(state);
@@ -561,32 +667,42 @@ fn show_calibration(ui: &mut egui::Ui, state: &mut AppState) {
 /// This applies once after all elements are composed and is separate from the
 /// per-element flip on the properties panel.
 fn show_mirror_section(ui: &mut egui::Ui, state: &mut AppState) {
-    ui.heading("Mirror");
-    ui.add_space(4.0);
-
-    if ui
-        .checkbox(&mut state.overall_flip_h, "Flip horizontal (left-right)")
-        .changed()
-    {
-        state.mark_dirty();
-        info!("Whole-label horizontal flip: {}", state.overall_flip_h);
-    }
-    if ui
-        .checkbox(&mut state.overall_flip_v, "Flip vertical (top-bottom)")
-        .changed()
-    {
-        state.mark_dirty();
-        info!("Whole-label vertical flip: {}", state.overall_flip_v);
-    }
+    ui.collapsing("Whole-Label Mirror", |ui| {
+        ui.small("Flips the entire composed label (e.g., clear tape viewed through glass). To flip a single object, use Object Mirror on the right.");
+        if ui
+            .checkbox(&mut state.overall_flip_h, "Mirror whole label H (left-right)")
+            .on_hover_text("Flip the entire final composed label horizontally")
+            .changed()
+        {
+            state.mark_dirty();
+            info!("Whole-label horizontal flip: {}", state.overall_flip_h);
+        }
+        if ui
+            .checkbox(&mut state.overall_flip_v, "Mirror whole label V (top-bottom)")
+            .on_hover_text("Flip the entire final composed label vertically")
+            .changed()
+        {
+            state.mark_dirty();
+            info!("Whole-label vertical flip: {}", state.overall_flip_v);
+        }
+    });
 }
 
 /// Element rows scroll independently of settings and actions.
 fn show_elements_section(ui: &mut egui::Ui, state: &mut AppState) {
     ui.heading("Elements");
     ui.horizontal(|ui| {
-        for (layers, label) in [(false, "Layout order"), (true, "Layers")] {
+        for (layers, label, tip) in [
+            (false, "Layout order", "Show elements in document order"),
+            (
+                true,
+                "Layers",
+                "Show elements ordered by z-layer (front to back)",
+            ),
+        ] {
             if ui
                 .selectable_value(&mut state.layers_view, layers, label)
+                .on_hover_text(tip)
                 .clicked()
             {
                 crate::editor_navigation::set_focus(
@@ -605,6 +721,7 @@ fn show_elements_section(ui: &mut egui::Ui, state: &mut AppState) {
             },
             state.file_view_generation,
         ))
+        .max_height(ui.available_height().max(24.0))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if state.layers_view {
@@ -855,6 +972,7 @@ fn show_element_actions(ui: &mut egui::Ui, state: &mut AppState) {
     ui.horizontal(|ui| {
         if ui
             .add_enabled(selected.is_some(), egui::Button::new("Duplicate"))
+            .on_hover_text("Duplicate the selected object (Ctrl+D)")
             .clicked()
             && let Some(index) = selected
         {
@@ -1032,6 +1150,7 @@ mod tests {
             ..Default::default()
         };
         let context = egui::Context::default();
+        click_printer(&context, &mut state, "Switch…");
         click_printer(&context, &mut state, "USB (automatic)");
         click_printer(&context, &mut state, "Wi-Fi (PT-P900W)");
         assert!(matches!(rx.try_recv(), Ok(PrinterCommand::PausePolling)));
@@ -1140,6 +1259,8 @@ mod tests {
             bluetooth_targets: vec![target.clone()],
             ..Default::default()
         };
+        click_printer(&context, &mut state, "Switch…");
+        assert!(state.connection_drawer_open);
         click_printer(&context, &mut state, "USB (automatic)");
         click_printer(&context, &mut state, "PT-P710BT");
         assert_eq!(state.printer_target, target);
@@ -1152,7 +1273,7 @@ mod tests {
         let mut options =
             context.run_ui(Default::default(), |ui| show_print_options(ui, &mut state));
         options.textures_delta.clear();
-        text_position(&options, "Automatic final cut");
+        text_position(&options, "Cut: ");
         click_printer(&context, &mut state, "Refresh");
         assert!(rx.try_recv().is_err());
         state.connecting = false;

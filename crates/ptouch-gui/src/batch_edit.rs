@@ -14,6 +14,7 @@ use ptouch_render::{
 
 use crate::{scene_edit::SceneSnapshot, state::AppState};
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum SharedEdit {
     Width(f64, bool),
@@ -85,6 +86,59 @@ impl AppState {
                             .is_some_and(|layout| layout.placement == Placement::Free)
                 })
             })
+    }
+
+    /// Combined world bounding box `(min_x, min_y, max_x, max_y)` in mm of all
+    /// currently selected objects (including attached children).
+    pub fn selection_world_bounds_mm(&self) -> Option<(f64, f64, f64, f64)> {
+        let selected = self.selected_indices();
+        if selected.is_empty() {
+            return None;
+        }
+        let frames = scene::world_frames(&self.elements).ok()?;
+        let mut affected: BTreeSet<_> = selected.iter().copied().collect();
+        for index in &selected {
+            affected.extend(scene::children(&self.elements, *index));
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for index in affected {
+            let f = frames.get(index)?;
+            min_x = min_x.min(f.x_mm);
+            min_y = min_y.min(f.y_mm);
+            max_x = max_x.max(f.x_mm + f.width_mm);
+            max_y = max_y.max(f.y_mm + f.height_mm);
+        }
+        if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+            Some((min_x, min_y, max_x, max_y))
+        } else {
+            None
+        }
+    }
+
+    /// Translate the current multi-selection so its combined bounding box is
+    /// centered horizontally and/or vertically on the usable label area.
+    pub fn center_selection_bounds(&mut self, horizontal: bool, vertical: bool) {
+        let Some((min_x, min_y, max_x, max_y)) = self.selection_world_bounds_mm() else {
+            return;
+        };
+        let dx = if horizontal {
+            let target_cx = self.active_usable_width_mm() * 0.5;
+            (target_cx - (min_x + max_x) * 0.5) as f32
+        } else {
+            0.0
+        };
+        let dy = if vertical {
+            let target_cy = self.printable_height_mm() * 0.5;
+            (target_cy - (min_y + max_y) * 0.5) as f32
+        } else {
+            0.0
+        };
+        if let Err(message) = self.translate_selection(egui::vec2(dx, dy)) {
+            self.status_message = message;
+        }
     }
 
     pub fn translate_selection(&mut self, requested: egui::Vec2) -> Result<egui::Vec2, String> {

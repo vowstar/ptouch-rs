@@ -58,6 +58,7 @@ fn bluetooth_preview_keeps_the_printers_geometry_through_layout_edits_and_histor
             renderer: TextRenderer::new(),
             resp_rx,
             smoke_frames: None,
+            shot_capture: None,
         };
         let mut frame = status(model, 0);
         frame[10] = mm;
@@ -159,6 +160,7 @@ fn gui_on_private_bus() {
         renderer: TextRenderer::new(),
         resp_rx,
         smoke_frames: None,
+        shot_capture: None,
     };
     let worker_ctx = ctx.clone();
     let worker =
@@ -197,7 +199,18 @@ fn gui_on_private_bus() {
         match outcome {
             "changed tape" => {
                 assert!(!editor.state.printer_needs_check);
-                assert!(editor.state.status_message.contains("Refresh"));
+                assert!(editor.state.printer_ready_for_output());
+                assert_eq!(editor.state.tape_width_mm, 24);
+                assert!(editor.state.tape_change_notice.is_some());
+                assert!(editor.state.status_message.contains("Tape changed"));
+                // Re-query the simulated 12 mm cartridge so the remaining
+                // pre-rendered 12 mm test outcomes match the expected wire bytes.
+                editor.state.request_printer_status();
+                wait_for_worker(&mut editor);
+                assert_eq!(editor.state.tape_width_mm, 12);
+                apply_layout(&mut editor.state, text_label()).unwrap();
+                editor.update_preview(&ctx);
+                continue;
             }
             "completed" => {
                 assert_eq!(editor.state.status_message, "Print complete");
@@ -314,102 +327,4 @@ fn bluetooth_worker_prints_the_preview_once_and_requires_recovery_after_failure(
     assert!(child.wait().unwrap().success());
     assert!(bus.peers.try_recv().is_err());
     assert!(bus.registration.lock().unwrap().is_some());
-}
-
-#[test]
-fn e560bt_high_res_preserves_size_and_tracks_tape_changes() {
-    let target = PrinterTarget::Bluetooth {
-        name: "PT-E560BT".into(),
-        address: ADDRESS.into(),
-    };
-    let (commands, rx) = mpsc::channel();
-    let (events, resp_rx) = mpsc::channel();
-    let mut app = PtouchApp {
-        state: AppState {
-            printer_target: target.clone(),
-            printer_cmd_tx: Some(commands),
-            ..Default::default()
-        },
-        renderer: TextRenderer::new(),
-        resp_rx,
-        smoke_frames: None,
-    };
-    let refresh = |media| {
-        let mut frame = status(0x7f, 0);
-        frame[10] = 12;
-        frame[11] = media;
-        events
-            .send(PrinterEvent {
-                target: Some(target.clone()),
-                response: PrinterResponse::Connected {
-                    model_name: "PT-E560BT".into(),
-                    media_width: 12,
-                    media_type: "Tape".into(),
-                    max_px: 128,
-                    dpi: 180,
-                    quality_modes: true,
-                    tape_width_px: 76,
-                    preview_status: ptouch_core::PrinterStatus::from_bytes(&frame),
-                },
-            })
-            .unwrap();
-    };
-    refresh(1);
-    app.drain_printer_responses();
-    apply_layout(&mut app.state, text_label()).unwrap();
-    let ctx = egui::Context::default();
-    app.update_preview(&ctx);
-    let standard = app.state.preview_bitmap.clone().unwrap();
-    let doc = app.state.document();
-    assert!(app.state.laminated_tape());
-    app.state.print_quality = protocol::PrintQuality::HighRes;
-    app.update_preview(&ctx);
-    let fine = app.state.high_res_raster.as_ref().unwrap();
-    assert_eq!(fine.height(), standard.height());
-    assert!(fine.width().abs_diff(2 * standard.width()) <= 1);
-    assert_eq!(app.state.preview_bitmap.as_ref().unwrap(), &standard);
-    assert_eq!(app.state.document(), doc);
-    let lines = raster::bitmap_to_raster_lines(fine, 128);
-    assert!(
-        lines
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .any(|pair| pair[0] != pair[1]),
-        "fine detail must not be duplicated 180 dpi columns"
-    );
-    app.state.output_range.enabled = true;
-    app.state.output_range.start_mm = 1.0;
-    app.state.output_range.end_mm = 6.0;
-    app.state.calibration_enabled = true;
-    app.state.calibration.offset_mm = 1.0;
-    execute_action(&mut app.state, ToolbarAction::Print);
-    let crate::state::PrinterCommand::Print {
-        raster_lines,
-        options,
-        preview_status,
-        ..
-    } = rx.try_recv().unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(options.quality, protocol::PrintQuality::HighRes);
-    assert_eq!(preview_status.unwrap().model_code, 0x7f);
-    assert_eq!(raster_lines.len(), 85);
-    assert_eq!(&raster_lines[14..], &lines[14..85]);
-    assert!(raster_lines[..14].iter().flatten().all(|&b| b == 0));
-    assert!(raster_lines.iter().all(|line| line.len() == 16));
-    events
-        .send(PrinterEvent {
-            target: Some(target.clone()),
-            response: PrinterResponse::PrintDone,
-        })
-        .unwrap();
-    refresh(3);
-    app.drain_printer_responses();
-    assert_eq!(app.state.print_quality, protocol::PrintQuality::Standard);
-    assert!(!app.state.laminated_tape());
-    assert!(app.state.needs_rerender);
-    app.update_preview(&ctx);
-    assert!(app.state.high_res_raster.is_none());
 }

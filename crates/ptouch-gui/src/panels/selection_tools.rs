@@ -6,7 +6,6 @@
 use crate::{batch_edit::SharedEdit, state::AppState};
 use ptouch_render::{
     document::ObjectContent,
-    object_layout::Placement,
     styled_text::{StylePatch, style_regions},
 };
 
@@ -113,6 +112,42 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
             action = Some(2);
         }
     });
+    if state.can_translate_selection() && !state.overall_flip_h {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Center group:")
+                    .small()
+                    .color(crate::theme::TEXT_SECONDARY),
+            );
+            if ui
+                .small_button("Center H")
+                .on_hover_text(
+                    "Center the combined bounding box of all selected items horizontally on the label",
+                )
+                .clicked()
+            {
+                action = Some(3);
+            }
+            if ui
+                .small_button("Center V")
+                .on_hover_text(
+                    "Center the combined bounding box of all selected items vertically on the tape",
+                )
+                .clicked()
+            {
+                action = Some(4);
+            }
+            if ui
+                .small_button("Both")
+                .on_hover_text(
+                    "Center the combined bounding box of all selected items both horizontally and vertically",
+                )
+                .clicked()
+            {
+                action = Some(5);
+            }
+        });
+    }
     let objects: Vec<_> = indices
         .iter()
         .filter_map(|index| state.elements[*index].as_object())
@@ -128,54 +163,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
     let same_type = objects.iter().all(|object| {
         std::mem::discriminant(&object.content) == std::mem::discriminant(&objects[0].content)
     });
-    let hosts: Vec<_> = objects
-        .iter()
-        .filter(|object| {
-            object
-                .scene
-                .as_ref()
-                .is_none_or(|scene| scene.anchor.is_none())
-        })
-        .collect();
-    let all_flow = !hosts.is_empty()
-        && hosts.iter().all(|object| {
-            object
-                .layout
-                .as_ref()
-                .is_some_and(|layout| layout.placement == Placement::Flow)
-        });
     let mut changes = Vec::new();
     let revision = state.selection_revision;
     let feedback_id = ui
         .id()
         .with(("shared_edit_error", revision, state.editor_generation));
-    if all_flow {
-        ui.label("Sequence");
-        if let Some(value) = number(
-            ui,
-            revision,
-            "Item width",
-            &hosts
-                .iter()
-                .map(|object| object.frame.width_mm)
-                .collect::<Vec<_>>(),
-            "Different values",
-        ) {
-            changes.push(SharedEdit::ItemWidth(value));
-        }
-        if let Some(value) = number(
-            ui,
-            revision,
-            "Gap",
-            &hosts
-                .iter()
-                .map(|object| object.frame.gap_mm)
-                .collect::<Vec<_>>(),
-            "Different values",
-        ) {
-            changes.push(SharedEdit::Gap(value));
-        }
-    }
     if all_text {
         ui.separator();
         ui.label("Text format");
@@ -272,19 +264,53 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
             .collect();
         let family = families
             .first()
-            .filter(|first| families.iter().all(|family| family == *first));
-        egui::ComboBox::from_label("Font")
-            .selected_text(family.map_or("Different values", String::as_str))
-            .show_ui(ui, |ui| {
-                for name in &state.available_fonts {
-                    if ui.selectable_label(family == Some(name), name).clicked() {
-                        changes.push(SharedEdit::Style(StylePatch {
-                            font_name: Some(Some(name.clone())),
-                            ..Default::default()
-                        }));
-                    }
-                }
-            });
+            .filter(|first| families.iter().all(|family| family == *first))
+            .cloned();
+        ui.label("Font:");
+        let mut multi_search = ui
+            .data(|d| d.get_temp::<String>(ui.id().with("multi_font_search")))
+            .unwrap_or_default();
+        let preview_sample = state.active_preview_sample_text();
+        let mut remembered_font: Option<String> = None;
+        if let Some(Some(name)) = crate::font_preview::show_font_picker_row(
+            ui,
+            "multi_select_font_picker",
+            &state.available_fonts,
+            &mut state.font_library,
+            crate::font_preview::FontPickerTarget::MultiSelect,
+            family.as_deref(),
+            family.as_deref().unwrap_or("Different values"),
+            &mut multi_search,
+            false,
+            preview_sample.as_deref(),
+        ) {
+            remembered_font = Some(name.clone());
+            changes.push(SharedEdit::Style(StylePatch {
+                font_name: Some(Some(name)),
+                ..Default::default()
+            }));
+        }
+        ui.add_space(4.0);
+        ui.small("Favorite fonts:");
+        if let Some(fav) = crate::font_preview::show_favorites_picker_row(
+            ui,
+            "multi_select_favorites_picker",
+            &state.available_fonts,
+            &mut state.font_library,
+            crate::font_preview::FontPickerTarget::MultiSelect,
+            family.as_deref(),
+            preview_sample.as_deref(),
+        ) {
+            remembered_font = Some(fav.clone());
+            changes.push(SharedEdit::Style(StylePatch {
+                font_name: Some(Some(fav)),
+                ..Default::default()
+            }));
+        }
+        ui.data_mut(|d| d.insert_temp(ui.id().with("multi_font_search"), multi_search));
+        if let Some(font) = remembered_font {
+            ui.data_mut(|d| d.insert_temp(ui.id().with("multi_remember_font"), font));
+        }
     }
     ui.separator();
     if let Some(value) = number(
@@ -359,6 +385,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
         let error = (!state.apply_shared_edit(change)).then(|| state.status_message.clone());
         ui.data_mut(|data| data.insert_temp(feedback_id, error));
     }
+    if let Some(font) = ui.data_mut(|d| {
+        let id = ui.id().with("multi_remember_font");
+        let f = d.get_temp::<String>(id);
+        d.remove::<String>(id);
+        f
+    }) {
+        state.remember_last_used_font(&font);
+    }
     if let Some(Some(message)) = ui.data(|data| data.get_temp::<Option<String>>(feedback_id)) {
         ui.colored_label(ui.visuals().error_fg_color, message);
         ui.small("No objects changed.");
@@ -388,6 +422,15 @@ fn apply_action(state: &mut AppState, action: Option<u8>) {
         }
         Some(2) => {
             state.delete_selection();
+        }
+        Some(3) => {
+            state.center_selection_bounds(true, false);
+        }
+        Some(4) => {
+            state.center_selection_bounds(false, true);
+        }
+        Some(5) => {
+            state.center_selection_bounds(true, true);
         }
         _ => {}
     }

@@ -13,28 +13,12 @@ use ptouch_render::raster;
 
 use crate::state::{AppState, LabelElement, PrinterCommand};
 
-const SYMBOL_GROUPS: &[(&str, &[&str])] = &[
-    ("Hearts & Stars", &["♥", "♡", "★", "☆", "♦"]),
-    (
-        "Nature & Weather",
-        &["☀", "☁", "☂", "❄", "✿", "❀", "☘", "♣"],
-    ),
-    (
-        "Celebration",
-        &["♪", "♫", "☮", "☯", "✌", "☺", "✈", "⚓", "⚙"],
-    ),
-    ("Marks", &["•", "·", "†", "‡", "§", "¶", "©", "®", "™"]),
-];
-
 /// Toolbar actions run after properties commit pending keyboard edits.
 #[derive(Clone)]
 pub enum ToolbarAction {
-    Label(crate::project::Command),
     Undo,
     Redo,
     Convert,
-    Templates,
-    Icons,
     AddText,
     AddImage,
     AddLine,
@@ -45,9 +29,17 @@ pub enum ToolbarAction {
     AddFrame(ptouch_render::frame::FrameKind),
     AddTable,
     AddBarcode(ptouch_render::barcode::BarcodeSymbology),
+    OpenSymbols,
+    OpenTemplates(Option<crate::templates_dialog::TemplateTab>),
+    #[allow(dead_code)]
     AddSymbol(String),
     CutMark,
     Padding,
+    ToggleCalibration,
+    RefreshPrinter,
+    TogglePrinterDrawer,
+    OpenPrintPreview,
+    #[allow(dead_code)]
     Print,
     Feed,
     Cancel,
@@ -81,14 +73,6 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
         ui.menu_button("File", |ui| {
             for (label, command) in [
                 ("New", ToolbarAction::New),
-                (
-                    "Add blank label",
-                    ToolbarAction::Label(crate::project::Command::Blank),
-                ),
-                (
-                    "Duplicate label",
-                    ToolbarAction::Label(crate::project::Command::Duplicate),
-                ),
                 ("Open", ToolbarAction::Open),
                 ("Import .lbx...", ToolbarAction::ImportLbx),
             ] {
@@ -146,76 +130,126 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
         ui.separator();
         if ui
             .add_enabled(state.history.can_undo(), egui::Button::new("Undo"))
+            .on_hover_text("Undo the last edit (Ctrl+Z)")
             .clicked()
         {
             action = Some(ToolbarAction::Undo);
         }
         if ui
             .add_enabled(state.history.can_redo(), egui::Button::new("Redo"))
+            .on_hover_text("Redo the undone edit (Ctrl+Y or Ctrl+Shift+Z)")
             .clicked()
         {
             action = Some(ToolbarAction::Redo);
         }
-        ui.separator();
-        for (label, command) in [
-            ("Templates", ToolbarAction::Templates),
-            ("Add Text", ToolbarAction::AddText),
-            ("Add Image", ToolbarAction::AddImage),
-            ("Cut Mark", ToolbarAction::CutMark),
-        ] {
-            if ui.button(label).clicked() {
-                action = Some(command);
-            }
-        }
+        ui.add_space(4.0);
         if ui
-            .add_enabled(state.is_free_layout(), egui::Button::new("Add Line"))
-            .on_hover_text("Add a printed line. Convert legacy layouts to free layout first.")
+            .button("Add Text")
+            .on_hover_text("Insert a new text box onto the active label")
             .clicked()
         {
-            action = Some(ToolbarAction::AddLine);
+            action = Some(ToolbarAction::AddText);
         }
-        ui.add_enabled_ui(state.is_free_layout(), |ui| {
-            ui.menu_button("Add Shape", |ui| {
-                for (label, command) in [
-                    ("Rectangle", ToolbarAction::AddRectangle),
-                    ("Ellipse", ToolbarAction::AddEllipse),
-                    ("Circle", ToolbarAction::AddCircle),
-                    ("Triangle", ToolbarAction::AddTriangle),
-                ] {
-                    if ui.button(label).clicked() {
-                        action = Some(command);
-                        ui.close();
-                    }
-                }
-            });
-            ui.menu_button("Add Frame", |ui| {
-                ui.label("Geometric");
-                for &kind in ptouch_render::frame::FrameKind::GEOMETRIC {
-                    if ui.button(kind.label()).clicked() {
-                        action = Some(ToolbarAction::AddFrame(kind));
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                ui.label("Decorative");
-                for &kind in ptouch_render::frame::FrameKind::DECORATIVE {
-                    if ui.button(kind.label()).clicked() {
-                        action = Some(ToolbarAction::AddFrame(kind));
-                        ui.close();
-                    }
-                }
-            });
+        if ui
+            .button("Add Image")
+            .on_hover_text("Insert a PNG, JPEG, or SVG image onto the active label")
+            .clicked()
+        {
+            action = Some(ToolbarAction::AddImage);
+        }
+        ui.menu_button("Insert", |ui| {
             if ui
-                .button("Add Table")
-                .on_hover_text(
-                    "Add a native grid table. Convert legacy layouts to free layout first.",
-                )
+                .add_enabled(state.is_free_layout(), egui::Button::new("Line"))
+                .on_hover_text("Add a printed line (free layout only)")
                 .clicked()
             {
-                action = Some(ToolbarAction::AddTable);
+                action = Some(ToolbarAction::AddLine);
+                ui.close();
             }
-            ui.menu_button("Add Barcode", |ui| {
-                ui.label("2D Matrix");
+            ui.add_enabled_ui(state.is_free_layout(), |ui| {
+                ui.menu_button("Shape", |ui| {
+                    for (label, command) in [
+                        ("Rectangle", ToolbarAction::AddRectangle),
+                        ("Ellipse", ToolbarAction::AddEllipse),
+                        ("Circle", ToolbarAction::AddCircle),
+                        ("Triangle", ToolbarAction::AddTriangle),
+                    ] {
+                        if ui.button(label).clicked() {
+                            action = Some(command);
+                            ui.close();
+                        }
+                    }
+                });
+                ui.menu_button("Frame", |ui| {
+                    ui.label("Geometric");
+                    for &kind in ptouch_render::frame::FrameKind::GEOMETRIC {
+                        if ui.button(kind.label()).clicked() {
+                            action = Some(ToolbarAction::AddFrame(kind));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.label("Decorative");
+                    for &kind in ptouch_render::frame::FrameKind::DECORATIVE {
+                        if ui.button(kind.label()).clicked() {
+                            action = Some(ToolbarAction::AddFrame(kind));
+                            ui.close();
+                        }
+                    }
+                });
+                if ui
+                    .button("Table")
+                    .on_hover_text("Insert a native grid table onto the active label")
+                    .clicked()
+                {
+                    action = Some(ToolbarAction::AddTable);
+                    ui.close();
+                }
+                ui.menu_button("Barcode / QR", |ui| {
+                    ui.label("2D Matrix");
+                    for &sym in ptouch_render::barcode::BarcodeSymbology::TWO_D {
+                        if ui.button(sym.label()).clicked() {
+                            action = Some(ToolbarAction::AddBarcode(sym));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.label("1D Linear");
+                    for &sym in ptouch_render::barcode::BarcodeSymbology::ONE_D {
+                        if ui.button(sym.label()).clicked() {
+                            action = Some(ToolbarAction::AddBarcode(sym));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            if ui
+                .button("Cut Mark (printed guide)")
+                .on_hover_text("Add a printed vertical guide line (visual only; does not trigger the cutter)")
+                .clicked()
+            {
+                action = Some(ToolbarAction::CutMark);
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("Insert a line, geometric shape, standalone decorative frame, table, barcode/QR, or printed cut guide");
+        if ui
+            .add(egui::Button::selectable(
+                state.symbol_picker.open,
+                "Symbols & Icons…",
+            ))
+            .on_hover_text(
+                "Browse electrical wiring icons, safety warnings, prohibited signage, IT/AV icons, arrows, math, Greek, super/subscript, currency, and any Unicode character",
+            )
+            .clicked()
+        {
+            action = Some(ToolbarAction::OpenSymbols);
+        }
+        ui.add_enabled_ui(state.is_free_layout(), |ui| {
+            ui.menu_button("QR / Barcode", |ui| {
+                ui.weak("2D Matrix Codes");
                 for &sym in ptouch_render::barcode::BarcodeSymbology::TWO_D {
                     if ui.button(sym.label()).clicked() {
                         action = Some(ToolbarAction::AddBarcode(sym));
@@ -223,80 +257,178 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
                     }
                 }
                 ui.separator();
-                ui.label("1D Linear");
+                ui.weak("1D Linear Barcodes");
                 for &sym in ptouch_render::barcode::BarcodeSymbology::ONE_D {
                     if ui.button(sym.label()).clicked() {
                         action = Some(ToolbarAction::AddBarcode(sym));
                         ui.close();
                     }
                 }
-            });
+                ui.separator();
+                ui.weak("Structured Generators");
+                if ui.button("Wi-Fi QR Card…").clicked() {
+                    action = Some(ToolbarAction::OpenTemplates(Some(
+                        crate::templates_dialog::TemplateTab::WifiQr,
+                    )));
+                    ui.close();
+                }
+                if ui.button("IT / Asset Barcode Tag…").clicked() {
+                    action = Some(ToolbarAction::OpenTemplates(Some(
+                        crate::templates_dialog::TemplateTab::AssetTag,
+                    )));
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text(
+                "Insert a scannable QR Code, Data Matrix, Code 128, Code 39, Code 93, EAN-13, EAN-8, UPC-A, ITF, or Codabar barcode",
+            );
         });
         if ui
-            .button("Icons")
-            .on_hover_text("Browse icons and symbols")
-            .clicked()
-        {
-            action = Some(ToolbarAction::Icons);
-        }
-        ui.menu_button("Insert Symbol", |ui| {
-            ui.set_max_width(220.0);
-            for (group, symbols) in SYMBOL_GROUPS {
-                ui.label(*group);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-                    for symbol in *symbols {
-                        if ui
-                            .add_sized([28.0, 28.0], egui::Button::new(*symbol))
-                            .on_hover_text(*symbol)
-                            .clicked()
-                        {
-                            action = Some(ToolbarAction::AddSymbol((*symbol).into()));
-                            ui.close();
-                        }
-                    }
-                });
-                ui.add_space(2.0);
-            }
-        });
-        if !state.is_free_layout() && ui.button("Padding").clicked() {
-            action = Some(ToolbarAction::Padding);
-        }
-        ui.separator();
-        let ready = state.printer_ready_for_output();
-        let bitmap = crate::output_tools::preview_ready(state);
-        if ui
-            .add_enabled(
-                ready && bitmap,
-                egui::Button::new(if state.printer_target.is_network() {
-                    "Print…"
-                } else if state.project.labels.len() > 1 {
-                    "Print current"
-                } else {
-                    "Print"
-                }),
+            .add(egui::Button::selectable(
+                state.templates_dialog.open,
+                "Templates…",
+            ))
+            .on_hover_text(
+                "Generate industry-standard labels: Wi-Fi QR cards, IT/Asset tags, TIA-606 cable flags & wraps, exact-pitch RJ45/DIN rail/terminal strips, ANSI safety warnings, parts bins, and serialized batches",
             )
             .clicked()
         {
-            action = Some(ToolbarAction::Print);
+            action = Some(ToolbarAction::OpenTemplates(None));
+        }
+        if !state.is_free_layout() && ui.button("Padding").clicked() {
+            action = Some(ToolbarAction::Padding);
+        }
+        ui.add_space(4.0);
+        let ready = state.printer_ready_for_output();
+        let has_printable = crate::output_tools::preview_ready(state)
+            || state.any_printable_track()
+            || state.print_preview.csv_batch.is_some();
+        let print_btn = if has_printable {
+            egui::Button::new(
+                egui::RichText::new("Print…")
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(crate::theme::ACCENT)
+        } else {
+            egui::Button::new("Print…")
+        };
+        if ui
+            .add_enabled(has_printable, print_btn)
+            .on_hover_text(
+                "Open Print Preview to choose copies, cut mode, margin, and confirm before printing (Ctrl+P)",
+            )
+            .on_disabled_hover_text("Add content to a label before printing.")
+            .clicked()
+        {
+            action = Some(ToolbarAction::OpenPrintPreview);
+        }
+        let cal_label = if state.calibration_enabled {
+            format!("Calibration ({:+.1}mm)", state.calibration.offset_mm)
+        } else {
+            "Calibration".to_string()
+        };
+        if ui
+            .add(egui::Button::selectable(state.calibration_open, cal_label))
+            .on_hover_text(
+                "Open Position Calibration with a live visual schematic to align print offset with the cutter",
+            )
+            .clicked()
+        {
+            action = Some(ToolbarAction::ToggleCalibration);
         }
         if ui
             .add_enabled(
                 ready && state.printer_target.is_usb(),
                 egui::Button::new("Feed & Cut"),
             )
+            .on_hover_text("Advance tape and trigger the cutter (USB printers only)")
             .clicked()
         {
             action = Some(ToolbarAction::Feed);
         }
         if state.operation_in_progress
             && state.printer_target.is_usb()
-            && ui.button("Cancel").clicked()
+            && ui
+                .button("Cancel")
+                .on_hover_text("Cancel the in-progress USB print job")
+                .clicked()
         {
             action = Some(ToolbarAction::Cancel);
         }
-        ui.separator();
-        if ui.button("Info").clicked() {
+        ui.add_space(4.0);
+
+        // Compact live printer status indicator pill + quick refresh for cartridge swaps.
+        let (pill_dot, pill_text, pill_tip) = if state.printer_connected {
+            let model = state
+                .printer_model
+                .as_deref()
+                .unwrap_or("Connected")
+                .split(':')
+                .next()
+                .unwrap_or("Connected")
+                .trim();
+            let w_str = if state.tape_width_mm == 4 {
+                "3.5".to_string()
+            } else {
+                state.tape_width_mm.to_string()
+            };
+            let dpi_label = if state.is_high_res_180x360() {
+                "180×360 DPI".to_string()
+            } else {
+                format!("{} DPI", state.target_dpi())
+            };
+            (
+                crate::theme::SUCCESS,
+                format!("   {model} · {w_str}mm · {dpi_label}"),
+                "Printer connected — click to expand or collapse connection controls in the sidebar",
+            )
+        } else if state.connecting {
+            (
+                crate::theme::ACCENT,
+                "   Connecting…".to_string(),
+                "Querying printer status…",
+            )
+        } else {
+            let status = state
+                .printer_status
+                .as_deref()
+                .unwrap_or("Not connected");
+            (
+                crate::theme::WARNING,
+                format!("   {status}"),
+                "Click to open printer connection controls in the sidebar",
+            )
+        };
+        let pill_resp = ui
+            .add(
+                egui::Button::new(egui::RichText::new(pill_text).small().color(pill_dot))
+                    .fill(crate::theme::CARD_BG)
+                    .stroke(egui::Stroke::new(1.0, crate::theme::BORDER)),
+            )
+            .on_hover_text(pill_tip);
+        ui.painter().circle_filled(
+            egui::pos2(pill_resp.rect.left() + 9.0, pill_resp.rect.center().y),
+            3.5,
+            pill_dot,
+        );
+        if pill_resp.clicked() {
+            action = Some(ToolbarAction::TogglePrinterDrawer);
+        }
+        if state.printer_cmd_tx.is_some()
+            && ui
+                .add_enabled(!state.is_printer_busy(), egui::Button::new("↻"))
+                .on_hover_text("Refresh printer status & detect tape cartridge swaps")
+                .clicked()
+        {
+            action = Some(ToolbarAction::RefreshPrinter);
+        }
+        if ui
+            .button("Info")
+            .on_hover_text("About P-Touch Label Printer & keyboard shortcuts")
+            .clicked()
+        {
             action = Some(ToolbarAction::Info);
         }
     });
@@ -474,56 +606,24 @@ pub(crate) fn submit(state: &mut AppState, network_job: NetworkJob) {
     if !state.printer_ready_for_output() || state.needs_rerender {
         return;
     }
-    let output = match crate::output_tools::prepare_print(state) {
-        Ok(output) => output,
-        Err(error) => {
-            state.status_message = error.to_string();
-            return;
-        }
-    };
-    let usb = state.printer_target.is_usb();
-    let options = ptouch_core::protocol::JobOptions {
-        media_width: state.tape_width_mm,
-        chain_print: usb && !state.auto_cut,
-        precut: usb && state.auto_cut,
-        quality: state.print_quality,
-        ..Default::default()
-    };
-    let raster_lines = raster::bitmap_to_raster_lines(&output, state.printer_max_px);
-    send_raster(state, raster_lines, options, network_job);
-}
-
-/// A calibration strip is one full label, independent of the open document.
-pub(super) fn print_vernier(state: &mut AppState, strip: ptouch_render::vernier::VernierStrip) {
-    if !state.printer_ready_for_output() || !(24..=4096).contains(&state.tape_width_px) {
-        return;
-    }
-    let dpi = state.target_dpi();
-    let feed = if state.bluetooth_high_res() { 360 } else { dpi };
-    let output =
-        ptouch_render::vernier::render_vernier_strip(strip, state.tape_width_px, dpi, feed);
-    let options = ptouch_core::protocol::JobOptions {
-        media_width: state.tape_width_mm,
-        quality: if state.bluetooth_high_res() {
-            ptouch_core::PrintQuality::HighRes
-        } else {
-            ptouch_core::PrintQuality::Standard
-        },
-        ..Default::default()
-    };
-    let raster_lines = raster::bitmap_to_raster_lines(&output, state.printer_max_px);
-    send_raster(state, raster_lines, options, NetworkJob::default());
-}
-
-fn send_raster(
-    state: &mut AppState,
-    raster_lines: Vec<Vec<u8>>,
-    options: ptouch_core::protocol::JobOptions,
-    network_job: NetworkJob,
-) {
     if let Some(tx) = &state.printer_cmd_tx {
+        let raster_lines = match crate::output_tools::prepare(state, true) {
+            Ok(output) => raster::bitmap_to_raster_lines(&output, state.printer_max_px),
+            Err(error) => {
+                state.status_message = error.to_string();
+                return;
+            }
+        };
         let cancellation = ptouch_core::CancellationToken::default();
         state.cancellation = Some(cancellation.clone());
+        let usb = state.printer_target.is_usb();
+        let options = ptouch_core::protocol::JobOptions {
+            media_width: state.tape_width_mm,
+            chain_print: usb && !state.auto_cut,
+            precut: usb && state.auto_cut,
+            quality: state.print_quality,
+            ..Default::default()
+        };
         if tx
             .send(PrinterCommand::Print {
                 raster_lines,
@@ -549,7 +649,6 @@ fn send_raster(
 pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
     match action {
         ToolbarAction::Info => state.info_open = true,
-        ToolbarAction::Label(cmd) => state.label_command(cmd),
         ToolbarAction::Undo => state.history_step(false),
         ToolbarAction::Redo => state.history_step(true),
         ToolbarAction::Convert => match state.convert_to_free_layout() {
@@ -560,13 +659,7 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
             }
             Err(error) => state.status_message = format!("Conversion error: {error}"),
         },
-        ToolbarAction::Templates => {
-            state.catalog = Some(crate::catalog::Catalog::Templates(Default::default()))
-        }
-        ToolbarAction::Icons => {
-            state.catalog = Some(crate::catalog::Catalog::Icons(Default::default()))
-        }
-        ToolbarAction::AddText => state.add_text(),
+        ToolbarAction::AddText => state.add_blank_text(),
         ToolbarAction::AddLine => state.add_line(),
         ToolbarAction::AddRectangle => {
             state.add_shape(ptouch_render::shape::ShapeKind::Rectangle, false);
@@ -588,6 +681,17 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
         }
         ToolbarAction::AddBarcode(symbology) => {
             state.add_barcode(symbology);
+        }
+        ToolbarAction::OpenSymbols => {
+            state.symbol_picker.open = !state.symbol_picker.open;
+        }
+        ToolbarAction::OpenTemplates(tab) => {
+            if let Some(t) = tab {
+                state.templates_dialog.tab = t;
+                state.templates_dialog.open = true;
+            } else {
+                state.templates_dialog.open = !state.templates_dialog.open;
+            }
         }
         ToolbarAction::AddSymbol(symbol) => {
             state.add_symbol(&symbol);
@@ -611,6 +715,22 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
             state.elements.push(LabelElement::Padding { pixels: 20 });
             state.selected_element = Some(state.elements.len() - 1);
             state.mark_dirty();
+        }
+        ToolbarAction::ToggleCalibration => {
+            state.calibration_open = !state.calibration_open;
+        }
+        ToolbarAction::RefreshPrinter => {
+            if !state.is_printer_busy() && state.printer_cmd_tx.is_some() {
+                state.request_printer_status();
+                info!("Toolbar printer refresh requested");
+            }
+        }
+        ToolbarAction::TogglePrinterDrawer => {
+            state.connection_drawer_open = !state.connection_drawer_open;
+        }
+        ToolbarAction::OpenPrintPreview => {
+            state.print_preview.open = true;
+            state.print_preview.needs_refresh = true;
         }
         ToolbarAction::Print => {
             if state.printer_target.is_network() {
@@ -682,12 +802,14 @@ pub(crate) fn apply_layout(state: &mut AppState, document: LabelDocument) -> Res
             document.tape_width_mm
         ));
     }
+    let old_preview_dpi = state.preview_render_dpi();
     state.document_version = document.version;
     state.design_dpi = document.dpi;
     if !state.printer_connected {
         state.preview_uses_printer = false;
     }
     state.apply_layout_tape(document.tape_width_mm);
+    state.rescale_zoom_for_dpi(old_preview_dpi, state.preview_render_dpi());
     state.font_name = document.font_name;
     state.font_margin = document.font_margin;
     state.overall_flip_h = document.flip_h;
@@ -762,42 +884,6 @@ mod tests {
     use ptouch_render::text::TextRenderer;
 
     #[test]
-    fn calibration_prints_one_unmodified_strip_without_a_document() {
-        use ptouch_render::vernier::{VernierStrip, render_vernier_strip};
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut state = AppState {
-            printer_connected: true,
-            printer_max_px: 128,
-            tape_width_px: 76,
-            printer_dpi: 180,
-            calibration_enabled: true,
-            printer_cmd_tx: Some(tx),
-            ..Default::default()
-        };
-        state.calibration.offset_mm = 4.0;
-        let strip = VernierStrip::BottomRotated180;
-        print_vernier(&mut state, strip);
-        print_vernier(&mut state, strip);
-        let PrinterCommand::Print {
-            raster_lines,
-            options,
-            network_job,
-            ..
-        } = rx.try_recv().unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(network_job.copies, 1);
-        assert!(!options.chain_print && !options.precut);
-        assert_eq!(
-            raster_lines,
-            raster::bitmap_to_raster_lines(&render_vernier_strip(strip, 76, 180, 180), 128)
-        );
-        assert!(rx.try_recv().is_err());
-        assert!(state.elements.is_empty());
-    }
-
-    #[test]
     fn usb_auto_cut_requests_precut_and_no_cut_chains_the_page() {
         for auto_cut in [true, false] {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -842,7 +928,8 @@ mod tests {
             state.calibration.offset_mm = offset.unwrap_or(20.0);
             let before = state.document().to_toml_string().unwrap();
             execute_action(&mut state, ToolbarAction::Print);
-            let expected = ptouch_render::calibration::apply_calibration(&bitmap, 180, offset);
+            let expected =
+                ptouch_render::calibration::apply_centering_calibration(&bitmap, 180, offset);
             if let Ok(expected) = expected {
                 let PrinterCommand::Print { raster_lines, .. } = rx.try_recv().unwrap() else {
                     panic!("expected print");

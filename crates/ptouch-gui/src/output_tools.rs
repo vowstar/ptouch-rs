@@ -7,7 +7,7 @@ use std::{borrow::Cow, ops::Range};
 
 use ptouch_render::{
     bitmap::LabelBitmap,
-    calibration::apply_calibration,
+    calibration::apply_centering_calibration,
     output_range::{OutputRange, apply_output_range, output_bounds},
 };
 
@@ -68,44 +68,14 @@ pub fn prepare(state: &AppState, calibrated: bool) -> Result<Cow<'_, LabelBitmap
         .preview_bitmap
         .as_ref()
         .ok_or("The label has no printable pixels.")?;
-    prepare_bitmap(state, bitmap, state.target_dpi(), calibrated)
-}
-
-/// The range and calibration are physical lengths along the feed axis.
-pub fn prepare_print(state: &AppState) -> Result<Cow<'_, LabelBitmap>, String> {
-    if state.bluetooth_high_res() {
-        let raster = state
-            .high_res_raster
-            .as_ref()
-            .ok_or("Updating high-resolution preview.")?;
-        prepare_bitmap(state, raster, 360, true)
-    } else {
-        prepare(state, true)
-    }
-}
-
-fn prepare_bitmap<'a>(
-    state: &AppState,
-    bitmap: &'a LabelBitmap,
-    feed_dpi: u16,
-    calibrated: bool,
-) -> Result<Cow<'a, LabelBitmap>, String> {
-    let mut range = state.output_range.range().map_err(|e| e.to_string())?;
-    // The automatic End value is the right edge on the editor grid. Rounding
-    // at 360 dpi can put that same edge a column earlier or later.
-    if feed_dpi != state.target_dpi()
-        && let (Some(selection), Some(preview)) = (range, &state.preview_bitmap)
-        && selection.end_mm() == f64::from(preview.width()) * 25.4 / f64::from(state.target_dpi())
-    {
-        let end = f64::from(bitmap.width()) * 25.4 / f64::from(feed_dpi);
-        range = Some(OutputRange::new(selection.start_mm(), end).map_err(|e| e.to_string())?);
-    }
-    let cropped = apply_output_range(bitmap, feed_dpi, range).map_err(|e| e.to_string())?;
+    let range = state.output_range.range().map_err(|e| e.to_string())?;
+    let cropped =
+        apply_output_range(bitmap, state.target_dpi(), range).map_err(|e| e.to_string())?;
     if calibrated {
         let offset = state
             .calibration_enabled
             .then_some(state.calibration.offset_mm);
-        apply_calibration(&cropped, feed_dpi, offset)
+        apply_centering_calibration(&cropped, state.target_dpi(), offset)
             .map(Cow::Owned)
             .map_err(|e| e.to_string())
     } else {
@@ -113,6 +83,7 @@ fn prepare_bitmap<'a>(
     }
 }
 
+#[allow(dead_code)]
 pub fn show_controls(ui: &mut egui::Ui, state: &mut AppState) {
     ui.add_space(4.0);
     ui.label("Output");
@@ -174,6 +145,7 @@ pub fn show_controls(ui: &mut egui::Ui, state: &mut AppState) {
 }
 
 /// Shade the omitted tape without changing the document or the object hit map.
+#[allow(dead_code)]
 pub fn paint_range(painter: &egui::Painter, label_rect: egui::Rect, state: &AppState) {
     if !state.output_range.enabled {
         return;
@@ -264,20 +236,6 @@ mod tests {
     }
 
     #[test]
-    fn high_resolution_range_keeps_the_right_edge_across_rounding() {
-        let mut state = state(180);
-        state.output_range = OutputSelection::default();
-        state
-            .output_range
-            .enable(state.preview_bitmap.as_ref(), 180);
-        for width in [599, 600, 601] {
-            let raster = LabelBitmap::new(width, 12);
-            let selected = prepare_bitmap(&state, &raster, 360, false).unwrap();
-            assert_eq!(selected.width(), width);
-        }
-    }
-
-    #[test]
     fn output_range_uses_the_final_preview_at_each_dpi_and_mirror() {
         for dpi in [180, 360] {
             for horizontal in [false, true] {
@@ -306,12 +264,13 @@ mod tests {
             state.calibration_enabled = true;
             state.calibration.offset_mm = 1.0;
             let normal = prepare(&state, false).unwrap();
-            let expected = apply_calibration(&normal, dpi, Some(1.0)).unwrap();
+            let expected = apply_centering_calibration(&normal, dpi, Some(1.0)).unwrap();
             assert_eq!(*prepare(&state, true).unwrap(), expected);
             state.calibration.offset_mm = -1.0;
             let normal = prepare(&state, false).unwrap();
             assert!(normal.width() > 0);
-            assert!(prepare(&state, true).is_err());
+            let expected_neg = apply_centering_calibration(&normal, dpi, Some(-1.0)).unwrap();
+            assert_eq!(*prepare(&state, true).unwrap(), expected_neg);
         }
     }
 
@@ -485,7 +444,11 @@ mod tests {
             })
             .unwrap()
             .1;
-        let print = shapes.iter().find(|(text, _)| text == "Print").unwrap().1;
+        let print = shapes
+            .iter()
+            .find(|(text, _)| text == "Print…" || text == "Print")
+            .unwrap()
+            .1;
         frame(&mut state, click(end_value.center()));
         frame(&mut state, vec![]);
         frame(
@@ -504,8 +467,10 @@ mod tests {
         assert_eq!(state.output_range.end_mm, 5.0);
         let (action, _) = frame(&mut state, click(print.center()));
         assert_eq!(state.output_range.end_mm, 30.0);
-        assert!(matches!(action, Some(ToolbarAction::Print)));
+        assert!(matches!(action, Some(ToolbarAction::OpenPrintPreview)));
         execute_action(&mut state, action.unwrap());
+        assert!(state.print_preview.open);
+        execute_action(&mut state, ToolbarAction::Print);
         let crate::state::PrinterCommand::Print { raster_lines, .. } = rx.try_recv().unwrap()
         else {
             panic!("expected a cropped print command");

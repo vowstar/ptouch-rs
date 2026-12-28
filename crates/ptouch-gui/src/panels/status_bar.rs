@@ -24,21 +24,12 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &mut AppState) {
         ui.separator();
 
         // Label dimensions
-        if let Some(bmp) = state
-            .high_res_raster
-            .as_ref()
-            .or(state.preview_bitmap.as_ref())
-        {
-            let feed_dpi = if state.high_res_raster.is_some() {
-                360
-            } else {
-                state.target_dpi()
-            };
+        if let Some(ref bmp) = state.preview_bitmap {
             ui.label(format!(
                 "{}x{} px | {:.1} mm long",
                 bmp.width(),
                 bmp.height(),
-                f64::from(bmp.width()) * 25.4 / f64::from(feed_dpi)
+                f64::from(bmp.width()) * 25.4 / f64::from(state.preview_render_dpi())
             ));
         } else {
             ui.label("-- x -- px");
@@ -66,7 +57,7 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &mut AppState) {
     // Keep a separate, stable-height row so hover feedback never replaces an
     // error/save message or changes the canvas origin during an active drag.
     let hint = state.canvas_hint().unwrap_or_else(|| {
-        "Select an object. Use Adjust layout for positioning and spacing.".into()
+        "Select an object on the canvas to drag/resize, or press Ctrl+C / Ctrl+V to copy-paste at the mouse pointer.".into()
     });
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if ui

@@ -223,10 +223,14 @@ impl<T: Transport> PrinterSession<T> {
 
         self.initialized = true;
         info!(
-            "Device initialized: {}, tape={}mm ({}px)",
+            "Device initialized: {}, tape={}mm ({}px), media_type=0x{:02x} ({})",
             self.profile.name,
             self.status.as_ref().map_or(0, |s| s.media_width),
-            self.tape_width_px.unwrap_or(0)
+            self.tape_width_px.unwrap_or(0),
+            self.status.as_ref().map_or(0, |s| s.media_type),
+            self.status
+                .as_ref()
+                .map_or("unknown", |s| s.media_type_name())
         );
 
         Ok(())
@@ -671,13 +675,18 @@ impl<T: Transport> PrinterSession<T> {
         }
         // Brother PT-E310BT/E510/E560BT Raster Command Reference p. 37:
         // "PT-E510 / E560BT support high-resolution printing only on laminated tape."
+        // Genuine Brother TZe laminated variants include standard Laminated (0x01),
+        // Flexi/Flexible ID (0x13, 0x14), Satin (0x15), and some matte/specialty
+        // laminated cassettes (0x03). Only definitively incompatible non-TZe media
+        // (No media 0x00, Fabric 0x04, Heat-Shrink Tube 0x11/0x17, Incompatible 0xFF)
+        // are blocked host-side before sending bytes to the printer.
         if self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE)
             && opts.quality == protocol::PrintQuality::HighRes
             && let Some(status) = &self.status
-            && status.media_type != 0x01
+            && matches!(status.media_type, 0x00 | 0x04 | 0x11 | 0x17 | 0xFF)
         {
             return Err(PtouchError::UnsupportedOperation(
-                "180x360 High-Res requires Laminated tape on PT-E560BT; switch to 180x180 Standard or load Laminated tape",
+                "180x360 High-Res requires TZe tape on PT-E560BT (not supported on Fabric or Heat-Shrink Tube); switch to 180x180 Standard or load Laminated TZe tape",
             ));
         }
 
@@ -3320,10 +3329,11 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, PtouchError::UnsupportedQuality(_)));
 
-        // Non-laminated tape (e.g. Flexible ID = 0x14) must reject HighRes before sending bytes.
-        let mut flex_reply = init_reply;
-        flex_reply[11] = 0x14;
-        session.transport.status_reply.set(Some(flex_reply));
+        // Heat-shrink tube (0x11) must reject HighRes before sending bytes,
+        // while Flexible ID TZe laminated tape (0x14) is allowed to proceed.
+        let mut tube_reply = init_reply;
+        tube_reply[11] = 0x11;
+        session.transport.status_reply.set(Some(tube_reply));
         session.init().unwrap();
         session.transport.writes.borrow_mut().clear();
         let err = session
@@ -3338,6 +3348,34 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, PtouchError::UnsupportedOperation(_)));
         assert!(session.transport.writes.borrow().is_empty());
+
+        let mut flex_reply = init_reply;
+        flex_reply[11] = 0x14;
+        session.transport.status_reply.set(Some(flex_reply));
+        session.init().unwrap();
+        session.transport.writes.borrow_mut().clear();
+        let mut p1 = flex_reply;
+        p1[18] = 0x06;
+        p1[19] = 0x01;
+        let mut p2 = flex_reply;
+        p2[18] = 0x01;
+        p2[19] = 0x01;
+        let mut p3 = flex_reply;
+        p3[18] = 0x06;
+        p3[19] = 0x00;
+        *session.transport.reads.borrow_mut() =
+            VecDeque::from([p1.to_vec(), p2.to_vec(), p3.to_vec()]);
+        session
+            .print_raster(
+                &[vec![0xFF; 16]],
+                false,
+                false,
+                false,
+                false,
+                protocol::PrintQuality::HighRes,
+            )
+            .unwrap();
+        assert!(!session.transport.writes.borrow().is_empty());
     }
 
     #[test]

@@ -60,21 +60,30 @@ fn show_selected_properties(ui: &mut egui::Ui, state: &mut AppState) {
         .get(selected)
         .and_then(Option::as_ref)
     {
-        ui.label("Position");
-        egui::Grid::new("resolved_position")
-            .num_columns(2)
-            .show(ui, |ui| {
-                for (name, value) in [
-                    ("X", frame.x_mm),
-                    ("Y", frame.y_mm),
-                    ("Right edge", frame.x_mm + frame.width_mm),
-                ] {
-                    ui.label(name);
-                    ui.label(format!("{value:.3} mm"));
-                    ui.end_row();
-                }
-            });
-        ui.small("Positions start at the upper left corner of the printable area.");
+        ui.collapsing(
+            format!(
+                "Position: X {:.1} · Y {:.1} · R {:.1} mm",
+                frame.x_mm,
+                frame.y_mm,
+                frame.x_mm + frame.width_mm
+            ),
+            |ui| {
+                egui::Grid::new("resolved_position")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        for (name, value) in [
+                            ("X", frame.x_mm),
+                            ("Y", frame.y_mm),
+                            ("Right edge", frame.x_mm + frame.width_mm),
+                        ] {
+                            ui.label(name);
+                            ui.label(format!("{value:.3} mm"));
+                            ui.end_row();
+                        }
+                    });
+                ui.small("Positions start at the upper left corner of the printable area.");
+            },
+        );
         ui.separator();
     }
 
@@ -242,14 +251,23 @@ struct ImageProps<'a> {
 /// either changed. Shared by the text and image property panels.
 fn show_flip_controls(ui: &mut egui::Ui, flip_h: &mut bool, flip_v: &mut bool) -> bool {
     let mut changed = false;
-    ui.label("Mirror:");
+    ui.label("Object Mirror (this object only):");
     if ui
-        .checkbox(flip_h, "Flip horizontal (left-right)")
+        .checkbox(flip_h, "Flip object horizontal")
+        .on_hover_text(
+            "Mirror ONLY this selected object left-to-right. To flip the entire label, use Whole-Label Mirror in the left sidebar.",
+        )
         .changed()
     {
         changed = true;
     }
-    if ui.checkbox(flip_v, "Flip vertical (top-bottom)").changed() {
+    if ui
+        .checkbox(flip_v, "Flip object vertical")
+        .on_hover_text(
+            "Mirror ONLY this selected object top-to-bottom. To flip the entire label, use Whole-Label Mirror in the left sidebar.",
+        )
+        .changed()
+    {
         changed = true;
     }
     changed
@@ -271,9 +289,14 @@ fn show_text_properties(ui: &mut egui::Ui, props: TextProps, state: &mut AppStat
     ui.label("Text Content:");
     let response = ui.add(
         egui::TextEdit::multiline(content)
+            .hint_text("Type label text...")
             .desired_width(f32::INFINITY)
             .desired_rows(4),
     );
+    if state.focus_text_editor {
+        state.focus_text_editor = false;
+        response.request_focus();
+    }
     if response.changed() {
         changed = true;
     }
@@ -323,7 +346,17 @@ fn show_text_properties(ui: &mut egui::Ui, props: TextProps, state: &mut AppStat
     }
     ui.separator();
 
-    changed |= show_font_properties(ui, font_size, align, text_box.is_some(), state);
+    changed |= show_font_properties(
+        ui,
+        font_size,
+        align,
+        text_box.is_some(),
+        true,
+        true,
+        true,
+        None,
+        state,
+    );
     ui.add_space(4.0);
 
     // Rotation
@@ -381,59 +414,655 @@ fn show_text_properties(ui: &mut egui::Ui, props: TextProps, state: &mut AppStat
     changed
 }
 
-/// Text appearance is shared by legacy text and free-layout text. The font
-/// family and margin belong to the document, while size/alignment are local.
+/// Paint a crisp Word-style horizontal justification or vertical alignment icon button.
+fn alignment_icon_button(
+    ui: &mut egui::Ui,
+    selected: bool,
+    tooltip: &str,
+    paint_fn: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32),
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 22.0), egui::Sense::click());
+    let fill = if selected {
+        crate::theme::ACCENT
+    } else if response.hovered() {
+        crate::theme::FIELD_BG_HOVER
+    } else {
+        crate::theme::FIELD_BG
+    };
+    let stroke_col = if selected {
+        crate::theme::ACCENT_HOVER
+    } else if response.hovered() {
+        crate::theme::BORDER_STRONG
+    } else {
+        crate::theme::BORDER
+    };
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(4),
+        fill,
+        egui::Stroke::new(1.0, stroke_col),
+        egui::StrokeKind::Inside,
+    );
+    let fg = if selected {
+        egui::Color32::WHITE
+    } else {
+        crate::theme::TEXT_PRIMARY
+    };
+    paint_fn(ui.painter(), rect.shrink(4.5), fg);
+    response.on_hover_text(tooltip)
+}
+
+fn paint_h_align_icon(painter: &egui::Painter, r: egui::Rect, fg: egui::Color32, align: TextAlign) {
+    let widths = [1.0_f32, 0.68, 0.92, 0.56];
+    let stroke = egui::Stroke::new(1.5, fg);
+    for (i, &frac) in widths.iter().enumerate() {
+        let t = (i as f32 + 0.5) / widths.len() as f32;
+        let y = r.top() + r.height() * t;
+        let w = r.width() * frac;
+        let x0 = match align {
+            TextAlign::Left => r.left(),
+            TextAlign::Center => r.center().x - w * 0.5,
+            TextAlign::Right => r.right() - w,
+        };
+        painter.line_segment([egui::pos2(x0, y), egui::pos2(x0 + w, y)], stroke);
+    }
+}
+
+fn paint_v_align_icon(
+    painter: &egui::Painter,
+    r: egui::Rect,
+    fg: egui::Color32,
+    align: VerticalAlign,
+) {
+    let bar_stroke = egui::Stroke::new(1.6, fg);
+    let line_stroke = egui::Stroke::new(1.3, fg);
+    // Faint box outline showing vertical allocation bounds
+    painter.rect_stroke(
+        r,
+        egui::CornerRadius::same(1),
+        egui::Stroke::new(0.8, fg.gamma_multiply(0.35)),
+        egui::StrokeKind::Inside,
+    );
+    let inner = r.shrink(2.0);
+    let (y1, y2) = match align {
+        VerticalAlign::Top => (inner.top() + 1.0, inner.top() + 4.5),
+        VerticalAlign::Center => (inner.center().y - 1.8, inner.center().y + 1.8),
+        VerticalAlign::Bottom => (inner.bottom() - 4.5, inner.bottom() - 1.0),
+    };
+    painter.line_segment(
+        [egui::pos2(inner.left(), y1), egui::pos2(inner.right(), y1)],
+        bar_stroke,
+    );
+    let short = inner.width() * 0.68;
+    painter.line_segment(
+        [
+            egui::pos2(inner.center().x - short * 0.5, y2),
+            egui::pos2(inner.center().x + short * 0.5, y2),
+        ],
+        line_stroke,
+    );
+}
+
+/// Unified Word-style horizontal + vertical alignment icon strip in one section.
+fn show_unified_alignment_icons(
+    ui: &mut egui::Ui,
+    h_align: Option<&mut TextAlign>,
+    v_align: &mut VerticalAlign,
+    flow_alignment: Option<&mut Option<ContentAlignment>>,
+) -> bool {
+    let mut changed = false;
+    let mut v_clicked: Option<VerticalAlign> = None;
+    let mut h_clicked: Option<f64> = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.label("Align:");
+        if let Some(align) = h_align {
+            for (val, tip, frac) in [
+                (
+                    TextAlign::Left,
+                    "Align left (text & position on label)",
+                    0.0,
+                ),
+                (
+                    TextAlign::Center,
+                    "Align center (text & horizontal middle of label)",
+                    0.5,
+                ),
+                (
+                    TextAlign::Right,
+                    "Align right (text & right margin of label)",
+                    1.0,
+                ),
+            ] {
+                if alignment_icon_button(ui, *align == val, tip, |p, r, fg| {
+                    paint_h_align_icon(p, r, fg, val);
+                })
+                .clicked()
+                {
+                    *align = val;
+                    changed = true;
+                    h_clicked = Some(frac);
+                }
+            }
+            ui.add_space(4.0);
+            let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(2.0, 18.0), egui::Sense::hover());
+            ui.painter().line_segment(
+                [
+                    egui::pos2(sep_rect.center().x, sep_rect.top()),
+                    egui::pos2(sep_rect.center().x, sep_rect.bottom()),
+                ],
+                egui::Stroke::new(1.0, crate::theme::BORDER_STRONG),
+            );
+            ui.add_space(4.0);
+        }
+        for (val, tip) in [
+            (VerticalAlign::Top, "Align to top of label"),
+            (VerticalAlign::Center, "Align to vertical middle of label"),
+            (VerticalAlign::Bottom, "Align to bottom of label"),
+        ] {
+            if alignment_icon_button(ui, *v_align == val, tip, |p, r, fg| {
+                paint_v_align_icon(p, r, fg, val);
+            })
+            .clicked()
+            {
+                *v_align = val;
+                v_clicked = Some(val);
+                changed = true;
+            }
+        }
+    });
+    if let Some(slot_align) = flow_alignment {
+        if let Some(frac) = h_clicked {
+            *slot_align = Some(ContentAlignment {
+                horizontal: Some(frac),
+                vertical: None,
+            });
+        }
+        if let Some(va) = v_clicked {
+            let frac = match va {
+                VerticalAlign::Top => 0.0,
+                VerticalAlign::Center => 0.5,
+                VerticalAlign::Bottom => 1.0,
+            };
+            *slot_align = Some(ContentAlignment {
+                horizontal: None,
+                vertical: Some(frac),
+            });
+        }
+    }
+    changed
+}
+
+/// Visual font effect buttons: each button draws `"Sample"` styled with its effect.
+fn show_text_effect_buttons(
+    ui: &mut egui::Ui,
+    effect: &mut ptouch_render::text::TextEffect,
+) -> bool {
+    use ptouch_render::text::TextEffect;
+    let mut changed = false;
+    ui.label("Text effect:");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for &(variant, tip) in &[
+            (TextEffect::None, "None — plain solid ink letters"),
+            (TextEffect::Outline, "Outline — hollow outlined letters"),
+            (
+                TextEffect::Shadow,
+                "Shadow — solid letters with a drop shadow",
+            ),
+            (
+                TextEffect::OutlineShadow,
+                "Outline + Shadow — hollow outlined letters with a drop shadow",
+            ),
+            (
+                TextEffect::Invert,
+                "Invert — white knockout text inside a solid ink plaque",
+            ),
+        ] {
+            let selected = *effect == variant;
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(64.0, 26.0), egui::Sense::click());
+            let fill = if selected {
+                crate::theme::ACCENT_SUBTLE
+            } else if response.hovered() {
+                crate::theme::FIELD_BG_HOVER
+            } else {
+                crate::theme::FIELD_BG
+            };
+            let border = if selected {
+                crate::theme::ACCENT
+            } else if response.hovered() {
+                crate::theme::BORDER_STRONG
+            } else {
+                crate::theme::BORDER
+            };
+            let painter = ui.painter();
+            painter.rect(
+                rect,
+                egui::CornerRadius::same(4),
+                fill,
+                egui::Stroke::new(if selected { 1.6 } else { 1.0 }, border),
+                egui::StrokeKind::Inside,
+            );
+            let font_id = egui::FontId::proportional(13.0);
+            let center = rect.center();
+            let ink = crate::theme::TEXT_PRIMARY;
+            let bg_cut = fill;
+            let shadow_col = egui::Color32::from_rgba_unmultiplied(150, 165, 195, 150);
+            match variant {
+                TextEffect::None => {
+                    painter.text(center, egui::Align2::CENTER_CENTER, "Sample", font_id, ink);
+                }
+                TextEffect::Outline => {
+                    for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                        painter.text(
+                            center + egui::vec2(dx, dy),
+                            egui::Align2::CENTER_CENTER,
+                            "Sample",
+                            font_id.clone(),
+                            ink,
+                        );
+                    }
+                    painter.text(
+                        center,
+                        egui::Align2::CENTER_CENTER,
+                        "Sample",
+                        font_id,
+                        bg_cut,
+                    );
+                }
+                TextEffect::Shadow => {
+                    painter.text(
+                        center + egui::vec2(1.8, 1.8),
+                        egui::Align2::CENTER_CENTER,
+                        "Sample",
+                        font_id.clone(),
+                        shadow_col,
+                    );
+                    painter.text(center, egui::Align2::CENTER_CENTER, "Sample", font_id, ink);
+                }
+                TextEffect::OutlineShadow => {
+                    painter.text(
+                        center + egui::vec2(2.0, 2.0),
+                        egui::Align2::CENTER_CENTER,
+                        "Sample",
+                        font_id.clone(),
+                        shadow_col,
+                    );
+                    for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                        painter.text(
+                            center + egui::vec2(dx, dy),
+                            egui::Align2::CENTER_CENTER,
+                            "Sample",
+                            font_id.clone(),
+                            ink,
+                        );
+                    }
+                    painter.text(
+                        center,
+                        egui::Align2::CENTER_CENTER,
+                        "Sample",
+                        font_id,
+                        bg_cut,
+                    );
+                }
+                TextEffect::Invert => {
+                    let plaque = rect.shrink2(egui::vec2(5.0, 4.0));
+                    painter.rect_filled(plaque, egui::CornerRadius::same(2), ink);
+                    painter.text(
+                        center,
+                        egui::Align2::CENTER_CENTER,
+                        "Sample",
+                        font_id,
+                        crate::theme::WINDOW_BG,
+                    );
+                }
+            }
+            if response.on_hover_text(tip).clicked() && !selected {
+                *effect = variant;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// Visual outline border buttons: each icon previews the border style rectangle
+/// (None, Solid, Dashed, Dotted).
+fn show_object_border_buttons(
+    ui: &mut egui::Ui,
+    object: &mut LabelObject,
+    resolved: &ContentBox,
+) -> bool {
+    use ptouch_render::stroke::PatternKind;
+    let mut changed = false;
+    let current = object.border.as_ref().map(|b| b.pattern.kind);
+    ui.label("Object outline border:");
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for (choice, tip) in [
+            (None, "No object outline border"),
+            (
+                Some(PatternKind::Solid),
+                "Solid outline border tightly around this object",
+            ),
+            (
+                Some(PatternKind::Dashed),
+                "Dashed outline border tightly around this object",
+            ),
+            (
+                Some(PatternKind::Dotted),
+                "Dotted outline border tightly around this object",
+            ),
+        ] {
+            let selected = current == choice;
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(46.0, 26.0), egui::Sense::click());
+            let fill = if selected {
+                crate::theme::ACCENT_SUBTLE
+            } else if response.hovered() {
+                crate::theme::FIELD_BG_HOVER
+            } else {
+                crate::theme::FIELD_BG
+            };
+            let outer_border = if selected {
+                crate::theme::ACCENT
+            } else if response.hovered() {
+                crate::theme::BORDER_STRONG
+            } else {
+                crate::theme::BORDER
+            };
+            let painter = ui.painter();
+            painter.rect(
+                rect,
+                egui::CornerRadius::same(4),
+                fill,
+                egui::Stroke::new(if selected { 1.6 } else { 1.0 }, outer_border),
+                egui::StrokeKind::Inside,
+            );
+
+            let box_r = rect.shrink2(egui::vec2(8.0, 6.0));
+            let fg = if selected {
+                egui::Color32::WHITE
+            } else {
+                crate::theme::TEXT_PRIMARY
+            };
+            match choice {
+                None => {
+                    painter.rect_stroke(
+                        box_r,
+                        egui::CornerRadius::same(1),
+                        egui::Stroke::new(1.0, crate::theme::TEXT_MUTED.gamma_multiply(0.5)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.line_segment(
+                        [box_r.left_bottom(), box_r.right_top()],
+                        egui::Stroke::new(1.3, crate::theme::DANGER.gamma_multiply(0.85)),
+                    );
+                }
+                Some(PatternKind::Solid) => {
+                    painter.rect_stroke(
+                        box_r,
+                        egui::CornerRadius::same(1),
+                        egui::Stroke::new(1.6, fg),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                Some(PatternKind::Dashed) => {
+                    let stroke = egui::Stroke::new(1.6, fg);
+                    // Top & bottom dashes
+                    for y in [box_r.top(), box_r.bottom()] {
+                        let mut x = box_r.left();
+                        while x < box_r.right() - 1.0 {
+                            let x2 = (x + 5.0).min(box_r.right());
+                            painter.line_segment([egui::pos2(x, y), egui::pos2(x2, y)], stroke);
+                            x += 8.0;
+                        }
+                    }
+                    // Left & right dashes
+                    for x in [box_r.left(), box_r.right()] {
+                        let mut y = box_r.top();
+                        while y < box_r.bottom() - 1.0 {
+                            let y2 = (y + 4.0).min(box_r.bottom());
+                            painter.line_segment([egui::pos2(x, y), egui::pos2(x, y2)], stroke);
+                            y += 7.0;
+                        }
+                    }
+                }
+                Some(PatternKind::Dotted) => {
+                    // Top & bottom dots
+                    for y in [box_r.top(), box_r.bottom()] {
+                        let mut x = box_r.left();
+                        while x <= box_r.right() + 0.5 {
+                            painter.circle_filled(egui::pos2(x, y), 1.15, fg);
+                            x += 4.2;
+                        }
+                    }
+                    // Left & right dots
+                    for x in [box_r.left(), box_r.right()] {
+                        let mut y = box_r.top() + 3.5;
+                        while y < box_r.bottom() - 1.5 {
+                            painter.circle_filled(egui::pos2(x, y), 1.15, fg);
+                            y += 3.8;
+                        }
+                    }
+                }
+            }
+
+            if response.on_hover_text(tip).clicked() && !selected {
+                match choice {
+                    None => {
+                        object.border = None;
+                    }
+                    Some(kind) => {
+                        let border = object.border.get_or_insert_with(Default::default);
+                        border.pattern.kind = kind;
+                        object.content_box.get_or_insert_with(|| resolved.clone());
+                    }
+                }
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// Live WYSIWYG thermal-tape mini-preview of the selected text object inside
+/// its blue placement border, right above the text input box.
+fn show_text_object_wysiwyg_preview(ui: &mut egui::Ui, object: &LabelObject, state: &mut AppState) {
+    #[derive(Clone)]
+    struct CachedWysiwyg {
+        key: (u64, Option<usize>, String, u32, u16),
+        texture: Option<egui::TextureHandle>,
+    }
+
+    let active_tape_px = state.active_tape_width_px();
+    let key = (
+        state.edit_revision,
+        state.selected_element,
+        state.font_name.clone(),
+        active_tape_px,
+        state.target_dpi(),
+    );
+    let cache_id = egui::Id::new("ptouch_text_wysiwyg_preview");
+    let cached = ui
+        .ctx()
+        .data(|d| d.get_temp::<CachedWysiwyg>(cache_id))
+        .filter(|c| c.key == key);
+
+    let texture = if let Some(c) = cached {
+        c.texture
+    } else {
+        let target_dpi = state.target_dpi();
+        let mut isolated = object.clone();
+        isolated.frame.x_mm = 0.0;
+        isolated.frame.y_mm = 0.0;
+        isolated.sequence = None;
+        isolated.scene = None;
+        let needed_h_px = ((isolated.frame.height_mm * f64::from(target_dpi) / 25.4).ceil() as u32)
+            .saturating_add(4);
+        let tape_px = needed_h_px.max(active_tape_px).clamp(16, 2048);
+        let doc = ptouch_render::document::LabelDocument {
+            version: state.document_version.max(15),
+            tape_width_mm: state.tape_width_mm,
+            dpi: target_dpi,
+            font_name: state.font_name.clone(),
+            font_margin: state.font_margin,
+            flip_h: false,
+            flip_v: false,
+            elements: vec![LabelElement::Object(isolated)],
+        };
+        let renderer = state
+            .scene_measurement_renderer
+            .get_or_insert_with(ptouch_render::text::TextRenderer::new);
+        let tex = ptouch_render::document::render_document(&doc, tape_px, target_dpi, renderer)
+            .ok()
+            .and_then(|res| res.bitmap)
+            .map(|bm| {
+                let w = bm.width().max(1) as usize;
+                let h = bm.height().max(1) as usize;
+                let mut rgba = vec![255u8; w * h * 4];
+                for y in 0..h {
+                    for x in 0..w {
+                        if bm.get_pixel(x as u32, y as u32) {
+                            let off = (y * w + x) * 4;
+                            rgba[off] = 18;
+                            rgba[off + 1] = 20;
+                            rgba[off + 2] = 24;
+                            rgba[off + 3] = 255;
+                        }
+                    }
+                }
+                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                ui.ctx().load_texture(
+                    "text_wysiwyg_mini_preview",
+                    img,
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                cache_id,
+                CachedWysiwyg {
+                    key,
+                    texture: tex.clone(),
+                },
+            );
+        });
+        tex
+    };
+
+    let avail_w = (ui.available_width() - 2.0).max(120.0);
+    let card_h = 54.0_f32;
+    let (card_rect, resp) =
+        ui.allocate_exact_size(egui::vec2(avail_w, card_h), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        card_rect,
+        egui::CornerRadius::same(4),
+        egui::Color32::from_rgb(248, 249, 252),
+        egui::Stroke::new(1.5, crate::theme::ACCENT),
+        egui::StrokeKind::Inside,
+    );
+    if let Some(tex) = texture {
+        let [tw, th] = tex.size();
+        let inner = card_rect.shrink(4.0);
+        let scale = (inner.width() / tw as f32).min(inner.height() / th as f32);
+        let draw_size = egui::vec2((tw as f32 * scale).max(1.0), (th as f32 * scale).max(1.0));
+        let draw_rect = egui::Rect::from_center_size(inner.center(), draw_size);
+        painter.image(
+            tex.id(),
+            draw_rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        painter.text(
+            card_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Type label text…",
+            egui::FontId::proportional(11.5),
+            crate::theme::TEXT_MUTED,
+        );
+    }
+    resp.on_hover_text(
+        "Live WYSIWYG preview of this text inside its placement border (exact print font, effects, alignment, and border)",
+    );
+}
+
+/// Text appearance is shared by legacy text and free-layout text.
+/// Free-layout rich text elements already show the primary Element font +
+/// Favorites pickers directly inside `rich_text_editor`, so `show_font_pickers`
+/// controls whether to show them here (true for legacy text / table cells).
+#[allow(clippy::too_many_arguments)]
 fn show_font_properties(
     ui: &mut egui::Ui,
     font_size: &mut Option<f32>,
     align: &mut TextAlign,
     points: bool,
+    show_size_input: bool,
+    show_alignment: bool,
+    show_font_pickers: bool,
+    resolved_auto_pt: Option<f32>,
     state: &mut AppState,
 ) -> bool {
     let mut changed = false;
-    ui.label("Default font (label):");
-    ui.add(
-        egui::TextEdit::singleline(&mut state.font_search)
-            .desired_width(f32::INFINITY)
-            .hint_text("Search fonts..."),
-    );
-    let query = state.font_search.to_lowercase();
-    let mut selected_font = None;
-    egui::ComboBox::from_id_salt("font_selector")
-        .selected_text(&state.font_name)
-        .width(150.0)
-        .height(300.0)
-        .show_ui(ui, |ui| {
-            for font in &state.available_fonts {
-                if !query.is_empty() && !font.to_lowercase().contains(&query) {
-                    continue;
-                }
-                if ui
-                    .selectable_label(state.font_name == *font, font)
-                    .clicked()
-                {
-                    selected_font = Some(font.clone());
-                }
-            }
+    if show_font_pickers {
+        let preview_sample = state.active_preview_sample_text();
+        ui.label("Font:");
+        let current_font = state.font_name.clone();
+        let selected_font = crate::font_preview::show_font_picker_row(
+            ui,
+            "font_selector",
+            &state.available_fonts,
+            &mut state.font_library,
+            crate::font_preview::FontPickerTarget::LabelDefault,
+            Some(current_font.as_str()),
+            &current_font,
+            &mut state.font_search,
+            false,
+            preview_sample.as_deref(),
+        )
+        .flatten()
+        .or_else(|| {
+            ui.add_space(4.0);
+            ui.small("Favorite fonts:");
+            crate::font_preview::show_favorites_picker_row(
+                ui,
+                "font_selector_favorites",
+                &state.available_fonts,
+                &mut state.font_library,
+                crate::font_preview::FontPickerTarget::LabelDefault,
+                Some(current_font.as_str()),
+                preview_sample.as_deref(),
+            )
         });
-    if let Some(font) = selected_font {
-        if state.uses_scene() {
-            match state.apply_scene_font(font) {
-                Ok(()) => state.font_search.clear(),
-                Err(error) => state.status_message = error,
+        if let Some(font) = selected_font {
+            if state.uses_scene() {
+                match state.apply_scene_font(font) {
+                    Ok(()) => state.font_search.clear(),
+                    Err(error) => state.status_message = error,
+                }
+            } else {
+                state.remember_last_used_font(&font);
+                state.font_search.clear();
+                changed = true;
             }
-        } else {
-            state.font_name = font;
-            state.font_search.clear();
-            changed = true;
         }
     }
     let mut auto = font_size.is_none();
-    if ui.checkbox(&mut auto, "Auto font size").changed() {
-        *font_size = (!auto).then_some(if points { 12.0 } else { 24.0 });
+    if ui
+        .checkbox(&mut auto, "Auto font size")
+        .on_hover_text(
+            "Automatically scale text to fill its box height (and adapt when rotated). Displays the live computed size in Size (pt).",
+        )
+        .changed()
+    {
+        let fallback = resolved_auto_pt.unwrap_or(if points { 12.0 } else { 24.0 });
+        *font_size = (!auto).then_some(fallback);
         changed = true;
     }
-    if let Some(size) = font_size {
+    if show_size_input && let Some(size) = font_size {
         ui.horizontal(|ui| {
             ui.label(if points { "Size (pt):" } else { "Size (px):" });
             changed |= ui
@@ -443,29 +1072,31 @@ fn show_font_properties(
                         .clamp_existing_to_range(false)
                         .range(1.0..=200.0),
                 )
+                .on_hover_text("Exact font size for this text element")
                 .changed();
         });
     }
-    ui.horizontal(|ui| {
-        ui.label("Alignment:");
-        for (value, label) in [
-            (TextAlign::Left, "Left"),
-            (TextAlign::Center, "Center"),
-            (TextAlign::Right, "Right"),
-        ] {
-            changed |= ui.selectable_value(align, value, label).changed();
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Font margin (px):");
-        changed |= ui
-            .add(
-                crate::widgets::decimal_drag(&mut state.font_margin)
-                    .clamp_existing_to_range(false)
-                    .range(0..=50),
-            )
-            .changed();
-    });
+    if show_alignment {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.label("Align:");
+            for (value, tip) in [
+                (TextAlign::Left, "Align text left"),
+                (TextAlign::Center, "Align text center"),
+                (TextAlign::Right, "Align text right"),
+            ] {
+                if alignment_icon_button(ui, *align == value, tip, |p, r, fg| {
+                    paint_h_align_icon(p, r, fg, value);
+                })
+                .clicked()
+                    && *align != value
+                {
+                    *align = value;
+                    changed = true;
+                }
+            }
+        });
+    }
     changed
 }
 
@@ -628,18 +1259,7 @@ fn show_text_box(
 }
 
 fn show_vertical_alignment(ui: &mut egui::Ui, align: &mut VerticalAlign) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label("Content vertical:");
-        for (value, label) in [
-            (VerticalAlign::Top, "Top"),
-            (VerticalAlign::Center, "Center"),
-            (VerticalAlign::Bottom, "Bottom"),
-        ] {
-            changed |= ui.selectable_value(align, value, label).changed();
-        }
-    });
-    changed
+    show_unified_alignment_icons(ui, None, align, None)
 }
 
 /// Freeze the existing unrotated geometry before changing an auto-fit object's
@@ -652,6 +1272,54 @@ fn set_object_rotation(object: &mut LabelObject, rotation: f32, resolved: &Conte
         object.content_box = Some(resolved.clone());
     }
     object.rotation = rotation;
+    true
+}
+
+/// Rotate an object and, when it is auto-width or auto-fit text, automatically
+/// resize its box proportionally so the rotated bounding height fits cleanly
+/// inside the available printable tape height.
+fn set_object_rotation_autofit(
+    object: &mut LabelObject,
+    rotation: f32,
+    resolved: &ContentBox,
+    available_h_mm: f64,
+) -> bool {
+    if !set_object_rotation(object, rotation, resolved) {
+        return false;
+    }
+    let is_auto_width = object
+        .layout
+        .as_ref()
+        .is_some_and(|l| l.width == ptouch_render::object_layout::WidthSizing::Content);
+    let is_auto_font = matches!(
+        object.content,
+        ObjectContent::Text {
+            font_size: None,
+            ..
+        }
+    );
+    if matches!(object.content, ObjectContent::Text { .. })
+        && (is_auto_width || is_auto_font)
+        && available_h_mm > 0.5
+        && let Some(c) = &mut object.content_box
+    {
+        let (sin, cos) = f64::from(object.rotation).to_radians().sin_cos();
+        let rot_h = c.width_mm * sin.abs() + c.height_mm * cos.abs();
+        if rot_h > 0.01
+            && (rot_h > available_h_mm || (is_auto_font && rot_h < available_h_mm * 0.98))
+        {
+            let scale = (available_h_mm / rot_h).clamp(0.05, 8.0);
+            c.width_mm *= scale;
+            c.height_mm *= scale;
+            if let ObjectContent::Text {
+                font_size: Some(sz),
+                ..
+            } = &mut object.content
+            {
+                *sz = (*sz * scale as f32).clamp(2.0, 200.0);
+            }
+        }
+    }
     true
 }
 
@@ -799,60 +1467,30 @@ fn show_content_box(
     if free && matches!(object.content, ObjectContent::Text { .. }) {
         let policy = object.layout.as_mut().unwrap();
         ui.horizontal(|ui| {
-            ui.label("Size:");
-            for (value, label) in [
+            ui.label("Text box:");
+            for (value, label, tip) in [
                 (
                     ptouch_render::object_layout::WidthSizing::Content,
-                    "Auto width",
+                    "Auto fit",
+                    "Resize the text box tightly around the text content (keeps label width independent)",
                 ),
-                (ptouch_render::object_layout::WidthSizing::Fixed, "Manual"),
+                (
+                    ptouch_render::object_layout::WidthSizing::Fixed,
+                    "Manual",
+                    "Keep a fixed text box size that you can resize independently with the handles",
+                ),
             ] {
                 changed |= ui
                     .selectable_value(&mut policy.width, value, label)
+                    .on_hover_text(tip)
                     .changed();
             }
         });
     }
     let minimum = 25.4 / f64::from(state.target_dpi());
     let old = dimensions.clone();
-    if free {
-        let attached = object.scene.as_ref().is_some_and(|s| s.anchor.is_some());
-        ui.add_enabled_ui(!attached, |ui| {
-            ui.horizontal(|ui| {
-                for (label, position, offset, flipped) in [
-                    (
-                        "X",
-                        object.frame.x_mm,
-                        &mut dimensions.offset_x_mm,
-                        object.flip_h,
-                    ),
-                    (
-                        "Y",
-                        object.frame.y_mm,
-                        &mut dimensions.offset_y_mm,
-                        object.flip_v,
-                    ),
-                ] {
-                    ui.label(label);
-                    let mut value = position;
-                    if ui
-                        .add(
-                            crate::widgets::decimal_drag(&mut value)
-                                .range(0.0..=10_000.0)
-                                .speed(0.1)
-                                .suffix(" mm"),
-                        )
-                        .changed()
-                    {
-                        *offset += (value - position) * if flipped { -1.0 } else { 1.0 };
-                        changed = true;
-                    }
-                }
-            });
-        });
-        if attached {
-            ui.small("Move on the canvas or edit Attachment offsets.");
-        }
+    if free && object.scene.as_ref().is_some_and(|s| s.anchor.is_some()) {
+        ui.small("Move on the canvas or edit Attachment offsets.");
     }
     ui.add_enabled_ui(!auto_fit, |ui| {
         egui::Grid::new("object_content_dimensions")
@@ -877,12 +1515,7 @@ fn show_content_box(
                         &mut dimensions.height_mm,
                         minimum,
                     ),
-                    ("Offset X", &mut dimensions.offset_x_mm, -10_000.0),
-                    ("Offset Y", &mut dimensions.offset_y_mm, -10_000.0),
                 ] {
-                    if free && label.starts_with("Offset") {
-                        continue;
-                    }
                     ui.label(label);
                     let response = ui.add(
                         crate::widgets::decimal_drag(value)
@@ -922,30 +1555,33 @@ fn show_content_box(
     } else {
         "Content transforms keep the layout allocation fixed."
     });
-    if !free {
+    if !free && !matches!(object.content, ObjectContent::Text { .. }) {
         show_allocation_alignment(ui, alignment);
     }
     if ui
         .button("Fit inside")
-        .on_hover_text("Fit proportionally to the available area; text uses automatic font size")
+        .on_hover_text("Scale proportionally (growing or shrinking) to fit the printable area; text switches to automatic font size")
         .clicked()
     {
         let c = object.content_box.get_or_insert_with(|| resolved.clone());
         let (sin, cos) = f64::from(object.rotation).to_radians().sin_cos();
-        let w = c.width_mm * cos.abs() + c.height_mm * sin.abs();
-        let h = c.width_mm * sin.abs() + c.height_mm * cos.abs();
+        let w = (c.width_mm * cos.abs() + c.height_mm * sin.abs()).max(0.1);
+        let h = (c.width_mm * sin.abs() + c.height_mm * cos.abs()).max(0.1);
         let pad = object.layout.as_ref().map_or(0.0, |p| p.padding_mm) * 2.0;
         let available_w = if free {
-            10_000.0
+            state
+                .usable_width_mm()
+                .map(|uw| (uw - pad).max(1.0))
+                .unwrap_or(10_000.0)
         } else {
-            object.frame.width_mm - pad
+            (object.frame.width_mm - pad).max(0.5)
         };
         let available_h = if free {
-            state.printable_height_mm() - pad
+            (state.printable_height_mm() - pad).max(0.5)
         } else {
-            object.frame.height_mm - pad
+            (object.frame.height_mm - pad).max(0.5)
         };
-        let ratio = (available_w / w).min(available_h / h).clamp(0.01, 1.0);
+        let ratio = (available_w / w).min(available_h / h).clamp(0.01, 50.0);
         c.width_mm *= ratio;
         c.height_mm *= ratio;
         c.offset_x_mm = 0.0;
@@ -978,57 +1614,6 @@ fn show_content_box(
     changed
 }
 
-fn show_image_shading(ui: &mut egui::Ui, tone: &mut image_loader::ImageToneOptions) -> bool {
-    use image_loader::BinarizeMode;
-    let before = *tone;
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Shading");
-        egui::ComboBox::from_id_salt("image_shading")
-            .selected_text(tone.binarize.label())
-            .show_ui(ui, |ui| {
-                for &mode in BinarizeMode::ALL {
-                    ui.selectable_value(&mut tone.binarize, mode, mode.label());
-                }
-            });
-    });
-    if tone.binarize != before.binarize {
-        tone.threshold = None;
-        tone.halftone_cell = image_loader::DEFAULT_HALFTONE_CELL;
-        if tone.binarize == BinarizeMode::Auto {
-            *tone = Default::default();
-        }
-    }
-    if tone.is_default() {
-        ui.small("Auto chooses a method for this image. Try Threshold for line art.");
-    } else {
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut tone.invert, "Invert");
-            if ui.button("Reset shading").clicked() {
-                *tone = Default::default();
-            }
-        });
-        if !tone.is_default() {
-            ui.collapsing("Shading settings", |ui| {
-                let mut manual = tone.threshold.is_some();
-                if ui.checkbox(&mut manual, "Custom threshold").changed() {
-                    tone.threshold = manual.then_some(128);
-                }
-                if let Some(threshold) = &mut tone.threshold {
-                    ui.add(egui::Slider::new(threshold, 1..=254));
-                }
-                if tone.binarize == BinarizeMode::Halftone {
-                    ui.add(egui::Slider::new(&mut tone.halftone_cell, 2..=16).text("Cell size"));
-                }
-                if tone.binarize != BinarizeMode::Threshold {
-                    ui.checkbox(&mut tone.clean_background, "Keep backgrounds clean");
-                }
-            });
-            ui.small("Custom shading requires layout v16. The original image is preserved.");
-        }
-    }
-    *tone != before
-}
-
 /// Objects have independent content geometry and a fixed template slot.
 fn show_object_properties(
     ui: &mut egui::Ui,
@@ -1053,22 +1638,10 @@ fn show_object_properties(
         .as_ref()
         .is_some_and(|scene| scene.anchor.is_some());
     let layout = state.canvas_edit_target == CanvasEditTarget::Slot;
-    if !attached
-        && ui
-            .button(if layout {
-                "Done adjusting layout"
-            } else {
-                "Adjust layout…"
-            })
-            .clicked()
-    {
+    if !attached && layout && ui.button("Done adjusting layout").clicked() {
         state.select_canvas_target(state.selected_element.map(|element| CanvasTarget {
             element,
-            edit: if layout {
-                CanvasEditTarget::Content
-            } else {
-                CanvasEditTarget::Slot
-            },
+            edit: CanvasEditTarget::Content,
         }));
     }
     let mut changed = match state.canvas_edit_target {
@@ -1076,13 +1649,24 @@ fn show_object_properties(
             let mut changed = show_content_box(ui, object, &resolved, state, alignment);
             if !matches!(
                 object.content,
-                ObjectContent::Line { .. }
+                ObjectContent::Text { .. }
+                    | ObjectContent::Line { .. }
                     | ObjectContent::Shape { .. }
                     | ObjectContent::Frame { .. }
                     | ObjectContent::Table { .. }
                     | ObjectContent::Barcode { .. }
             ) {
-                changed |= show_vertical_alignment(ui, &mut object.frame.vertical_align);
+                let before_v = object.frame.vertical_align;
+                if show_vertical_alignment(ui, &mut object.frame.vertical_align)
+                    || object.frame.vertical_align != before_v
+                {
+                    let va = object.frame.vertical_align;
+                    changed |= crate::alignment::align_free_vertical(
+                        object,
+                        state.printable_height_mm(),
+                        va,
+                    );
+                }
             }
             changed
         }
@@ -1098,6 +1682,35 @@ fn show_object_properties(
     }
     ui.separator();
     let mut sync_table_box: Option<(f64, f64)> = None;
+    let is_text = matches!(object.content, ObjectContent::Text { .. });
+    let resolved_auto_pt = if is_text {
+        let target_dpi = state.target_dpi();
+        let font_name = state.font_name.clone();
+        let font_margin = state.font_margin;
+        let renderer = state
+            .scene_measurement_renderer
+            .get_or_insert_with(ptouch_render::text::TextRenderer::new);
+        ptouch_render::object_layout::resolved_auto_font_size_pt(
+            object,
+            target_dpi,
+            &font_name,
+            font_margin,
+            renderer,
+        )
+    } else {
+        None
+    };
+    if is_text {
+        ui.label("Text Content:");
+        show_text_object_wysiwyg_preview(ui, object, state);
+        ui.add_space(4.0);
+    }
+    let is_free = object
+        .layout
+        .as_ref()
+        .is_some_and(|p| p.placement == ptouch_render::object_layout::Placement::Free);
+    let mut free_v_align_clicked: Option<VerticalAlign> = None;
+    let mut free_h_align_clicked: Option<TextAlign> = None;
     match &mut object.content {
         ObjectContent::Text {
             content,
@@ -1108,26 +1721,92 @@ fn show_object_properties(
             vertical,
             effect,
         } => {
-            ui.label("Text Content:");
             let editor_id = egui::Id::new((
                 "inline_editor",
                 state.editor_generation,
                 state.selected_element,
             ));
-            changed |= crate::rich_text_editor::show(
+            let old_base_size = *font_size;
+            let base_size_for_editor = font_size.or(resolved_auto_pt).unwrap_or(12.0);
+            let mut cursor_pos: Option<(usize, usize)> = None;
+            let mut picked_font: Option<String> = None;
+            changed |= crate::rich_text_editor::show_with_base_size(
                 ui,
                 content,
                 styles,
                 editor_id,
                 &state.font_name,
-                font_size.unwrap_or(12.0),
+                base_size_for_editor,
                 &state.available_fonts,
+                Some(font_size),
+                Some(&mut state.font_library),
+                crate::font_preview::FontPickerTarget::RichText,
+                Some(&mut state.format_apply_all),
+                resolved_auto_pt,
+                Some(&mut state.focus_text_editor),
+                Some(&mut cursor_pos),
+                Some(&mut picked_font),
             );
+            if let Some(sel_idx) = state.selected_element {
+                state.active_text_cursor = cursor_pos.map(|(a, b)| (sel_idx, a, b));
+            }
+            if let Some(font) = picked_font {
+                state.remember_last_used_font(&font);
+            }
+            // Warn clearly if an icon-only / non-Latin font (e.g. FontAwesome) is applied to ASCII text.
+            let active_font = styles
+                .first()
+                .and_then(|s| s.style.font_name.as_deref())
+                .unwrap_or(state.font_name.as_str());
+            if content.chars().any(|c| c.is_ascii_alphanumeric())
+                && !ptouch_render::font::font_supports_latin(active_font)
+            {
+                ui.colored_label(
+                    crate::theme::WARNING,
+                    format!(
+                        "{active_font} has no A–Z glyphs (icons/special script only); Latin letters fall back to Sans. Use Symbols & Icons… to insert icons."
+                    ),
+                );
+            }
             if content.contains("{{") {
                 ui.small("Fixed allocations keep template positions unchanged.");
             }
-            let old_base_size = *font_size;
-            changed |= show_font_properties(ui, font_size, align, true, state);
+            ui.add_space(4.0);
+            let before_va = object.frame.vertical_align;
+            let before_ha = *align;
+            let flow_align_opt = (!is_free).then_some(alignment);
+            if show_unified_alignment_icons(
+                ui,
+                Some(align),
+                &mut object.frame.vertical_align,
+                flow_align_opt,
+            ) {
+                changed = true;
+                if is_free {
+                    if object.frame.vertical_align != before_va {
+                        free_v_align_clicked = Some(object.frame.vertical_align);
+                    }
+                    if *align != before_ha {
+                        free_h_align_clicked = Some(*align);
+                    } else if object.frame.vertical_align == before_va {
+                        // Even if the user clicked the already-active Left/Center/Right
+                        // button, snap the free object horizontally on the label!
+                        free_h_align_clicked = Some(*align);
+                    }
+                }
+            }
+            ui.add_space(4.0);
+            changed |= show_font_properties(
+                ui,
+                font_size,
+                align,
+                true,
+                false,
+                false,
+                false,
+                resolved_auto_pt,
+                state,
+            );
             if let Some(old) = old_base_size
                 && font_size.is_none()
                 && !styles.is_empty()
@@ -1146,7 +1825,6 @@ fn show_object_properties(
                     .collect();
                 changed = true;
             }
-            ui.small("Auto font size scales all inline sizes together.");
             ui.horizontal(|ui| {
                 ui.label("Line spacing:");
                 changed |= ui.add(crate::widgets::decimal_drag(line_spacing)
@@ -1159,18 +1837,8 @@ fn show_object_properties(
                 .checkbox(vertical, "Vertical text (top-to-bottom)")
                 .on_hover_text("Stack glyphs vertically in right-to-left columns.")
                 .changed();
-            ui.horizontal(|ui| {
-                ui.label("Effect:");
-                egui::ComboBox::from_id_salt("text_effect")
-                    .selected_text(effect.label())
-                    .show_ui(ui, |ui| {
-                        for &option in ptouch_render::text::TextEffect::ALL {
-                            changed |= ui
-                                .selectable_value(effect, option, option.label())
-                                .changed();
-                        }
-                    });
-            });
+            ui.add_space(2.0);
+            changed |= show_text_effect_buttons(ui, effect);
         }
         ObjectContent::Image {
             path,
@@ -1180,7 +1848,7 @@ fn show_object_properties(
             coverage,
             tone,
         } => {
-            ui.label("Image");
+            ui.label(egui::RichText::new("Image").strong());
             let filename = path.as_ref().and_then(|path| path.file_name()).map_or_else(
                 || "embedded".to_string(),
                 |name| name.to_string_lossy().into_owned(),
@@ -1193,46 +1861,194 @@ fn show_object_properties(
                     bitmap.height()
                 ));
             }
-            ui.small(
-                "The image keeps its aspect ratio inside the object box, then rotates with it.",
-            );
-            if !image_data.is_empty() && show_image_shading(ui, tone) {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Shading & Binarization").strong());
+            let before_tone = *tone;
+            ui.horizontal(|ui| {
+                ui.label("Mode:");
+                egui::ComboBox::from_id_salt("image_binarize_mode")
+                    .selected_text(tone.binarize.label())
+                    .width((ui.available_width() - 8.0).max(110.0))
+                    .show_ui(ui, |ui| {
+                        for &mode in ptouch_render::image_loader::BinarizeMode::ALL {
+                            let tip = match mode {
+                                ptouch_render::image_loader::BinarizeMode::Auto => {
+                                    "Automatically pick Otsu threshold or Floyd-Steinberg dither"
+                                }
+                                ptouch_render::image_loader::BinarizeMode::Threshold => {
+                                    "Crisp black/white cutoff — best for line art, logos, and silhouettes"
+                                }
+                                ptouch_render::image_loader::BinarizeMode::Dither => {
+                                    "Floyd-Steinberg error diffusion — smooth grayscale photo gradients"
+                                }
+                                ptouch_render::image_loader::BinarizeMode::Atkinson => {
+                                    "Atkinson dithering — higher contrast & cleaner highlights on thermal tape"
+                                }
+                                ptouch_render::image_loader::BinarizeMode::Halftone => {
+                                    "45° clustered-dot halftone screen — classic printed dot shading"
+                                }
+                                ptouch_render::image_loader::BinarizeMode::Bayer => {
+                                    "4×4 Bayer ordered dither — crisp geometric crosshatch shading"
+                                }
+                                ptouch_render::image_loader::BinarizeMode::Hybrid => {
+                                    "Dual-zone shading: keeps dark stripes/outlines solid black and light regions pure white while shading midtones with a separate dithering or halftone mode"
+                                }
+                            };
+                            ui.selectable_value(&mut tone.binarize, mode, mode.label())
+                                .on_hover_text(tip);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Choose how grayscale/color pixels convert into 1-bit thermal ink");
+            });
+
+            if tone.binarize == ptouch_render::image_loader::BinarizeMode::Hybrid {
+                ui.horizontal(|ui| {
+                    ui.label("Midtone shade:");
+                    egui::ComboBox::from_id_salt("image_hybrid_midtone_mode")
+                        .selected_text(tone.midtone_shade.label())
+                        .width((ui.available_width() - 8.0).max(100.0))
+                        .show_ui(ui, |ui| {
+                            for &m in ptouch_render::image_loader::MidtoneShadeMode::ALL {
+                                ui.selectable_value(&mut tone.midtone_shade, m, m.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text("Dithering or halftone shading applied only to midtone interior areas between Black clip and White clip");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Solid black ≤");
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut tone.black_clip, 0..=250)
+                                .show_value(true)
+                                .clamping(egui::SliderClamping::Always),
+                        )
+                        .on_hover_text("Pixels this dark or darker stay 100% solid black ink (stripes, eyes, outlines)")
+                        .changed()
+                        && tone.black_clip >= tone.white_clip
+                    {
+                        tone.white_clip = tone.black_clip.saturating_add(5);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Pure white ≥");
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut tone.white_clip, 5..=255)
+                                .show_value(true)
+                                .clamping(egui::SliderClamping::Always),
+                        )
+                        .on_hover_text("Pixels this bright or brighter stay 100% pure white paper (highlights & background)")
+                        .changed()
+                        && tone.white_clip <= tone.black_clip
+                    {
+                        tone.black_clip = tone.white_clip.saturating_sub(5);
+                    }
+                });
+            }
+
+            // Adjustable Blackpoint / Clip Threshold / Midtone Exposure slider (0..=255)
+            ui.horizontal(|ui| {
+                let mut thresh_val = tone.threshold.unwrap_or(128);
+                let label = match tone.binarize {
+                    ptouch_render::image_loader::BinarizeMode::Threshold => "Blackpoint:",
+                    ptouch_render::image_loader::BinarizeMode::Hybrid => "Midtone exp:",
+                    _ => "Exposure:",
+                };
+                ui.label(label);
+                let slider_resp = ui
+                    .add(
+                        egui::Slider::new(&mut thresh_val, 0..=255)
+                            .show_value(true)
+                            .clamping(egui::SliderClamping::Always),
+                    )
+                    .on_hover_text(
+                        "Adjust blackpoint / midtone exposure (higher = darker ink, lower = lighter ink)",
+                    );
+                if slider_resp.changed() {
+                    tone.threshold = Some(thresh_val);
+                    if tone.binarize == ptouch_render::image_loader::BinarizeMode::Auto {
+                        tone.binarize = ptouch_render::image_loader::BinarizeMode::Threshold;
+                    }
+                }
+                if tone.threshold.is_some()
+                    && ui
+                        .small_button("Auto")
+                        .on_hover_text("Reset back to neutral default")
+                        .clicked()
+                {
+                    tone.threshold = None;
+                }
+            });
+
+            let uses_halftone = tone.binarize
+                == ptouch_render::image_loader::BinarizeMode::Halftone
+                || (tone.binarize == ptouch_render::image_loader::BinarizeMode::Hybrid
+                    && tone.midtone_shade
+                        == ptouch_render::image_loader::MidtoneShadeMode::Halftone);
+            if uses_halftone {
+                ui.horizontal(|ui| {
+                    ui.label("Dot size:");
+                    ui.add(
+                        egui::Slider::new(&mut tone.halftone_cell, 3..=10)
+                            .suffix(" px")
+                            .clamping(egui::SliderClamping::Always),
+                    )
+                    .on_hover_text("Halftone dot cell pitch in pixels (smaller = finer dots, larger = bolder comic dots)");
+                });
+            }
+
+            ui.checkbox(&mut tone.clean_background, "Keep clean white/black background")
+                .on_hover_text(
+                    "Detect solid white or black backgrounds (and pure white/black areas) so dithering and halftone shading never speckle them",
+                );
+            ui.checkbox(&mut tone.invert, "Invert black / white")
+                .on_hover_text("Swap printed ink and white tape background for this image");
+
+            if *tone != before_tone {
                 *bitmap = None;
                 *coverage = None;
                 changed = true;
             }
+
+            ui.add_space(4.0);
             if ui.add_enabled(state.is_free_layout(), egui::Checkbox::new(preserve_alpha, "Use image transparency"))
                 .on_hover_text("Transparent pixels pass through; opaque white covers lower layers. Partial alpha becomes monochrome coverage.")
                 .changed() {
                 *bitmap = None; *coverage = None; changed = true;
             }
-            if let Some(path) = path.clone()
-                && ui.button("Reload").clicked()
-            {
-                if load_image_into(&path, image_data, bitmap) {
-                    *coverage = None;
-                    if *preserve_alpha {
+            ui.horizontal(|ui| {
+                if let Some(path) = path.clone()
+                    && ui
+                        .button("Reload")
+                        .on_hover_text("Reload image bytes from disk")
+                        .clicked()
+                {
+                    if load_image_into(&path, image_data, bitmap) {
+                        *coverage = None;
                         *bitmap = None;
+                        changed = true;
+                    } else {
+                        state.status_message = format!("Image load error: {}", path.display());
                     }
-                    changed = true;
-                } else {
-                    state.status_message = format!("Image load error: {}", path.display());
                 }
-            }
-            if ui.button("Change File...").clicked()
-                && let Some(new_path) = crate::widgets::image_file_dialog().pick_file()
-            {
-                if load_image_into(&new_path, image_data, bitmap) {
-                    *path = Some(new_path);
-                    *coverage = None;
-                    if *preserve_alpha {
+                if ui
+                    .button("Change File...")
+                    .on_hover_text("Replace this image with another file")
+                    .clicked()
+                    && let Some(new_path) = crate::widgets::image_file_dialog().pick_file()
+                {
+                    if load_image_into(&new_path, image_data, bitmap) {
+                        *path = Some(new_path);
+                        *coverage = None;
                         *bitmap = None;
+                        changed = true;
+                    } else {
+                        state.status_message = format!("Image load error: {}", new_path.display());
                     }
-                    changed = true;
-                } else {
-                    state.status_message = format!("Image load error: {}", new_path.display());
                 }
-            }
+            });
         }
         ObjectContent::Line { pattern } => {
             ui.label("Printed line");
@@ -1361,6 +2177,13 @@ fn show_object_properties(
             ui.small("Keeps its extent and can anchor relative objects. Use positions or gaps for new spacing.");
         }
     }
+    if let Some(va) = free_v_align_clicked {
+        changed |= crate::alignment::align_free_vertical(object, state.printable_height_mm(), va);
+    }
+    if let Some(ha) = free_h_align_clicked {
+        changed |=
+            crate::alignment::align_free_horizontal(object, state.active_usable_width_mm(), ha);
+    }
     if let Some((width_mm, height_mm)) = sync_table_box
         && let Some(content_box) = &mut object.content_box
     {
@@ -1372,14 +2195,7 @@ fn show_object_properties(
         ObjectContent::Text { .. } | ObjectContent::Image { .. }
     ) {
         ui.separator();
-        let mut enabled = object.border.is_some();
-        if ui.checkbox(&mut enabled, "Printed border").changed() {
-            object.border = enabled.then(Default::default);
-            if enabled {
-                object.content_box.get_or_insert_with(|| resolved.clone());
-            }
-            changed = true;
-        }
+        changed |= show_object_border_buttons(ui, object, &resolved);
         if let Some(border) = &mut object.border {
             let before = border.clone();
             for (label, value, min) in [
@@ -1397,7 +2213,30 @@ fn show_object_properties(
                     );
                 });
             }
-            changed |= show_stroke_pattern(ui, &mut border.pattern);
+            for (name, value, visible) in [
+                (
+                    "Dash length",
+                    &mut border.pattern.dash_mm,
+                    border.pattern.kind == ptouch_render::stroke::PatternKind::Dashed,
+                ),
+                (
+                    "Gap",
+                    &mut border.pattern.gap_mm,
+                    border.pattern.kind != ptouch_render::stroke::PatternKind::Solid,
+                ),
+            ] {
+                if visible {
+                    ui.horizontal(|ui| {
+                        ui.label(name);
+                        ui.add(
+                            crate::widgets::decimal_drag(value)
+                                .range(0.01..=1000.0)
+                                .speed(0.1)
+                                .suffix(" mm"),
+                        );
+                    });
+                }
+            }
             changed |= *border != before;
             ui.small("Follows this object. Spacing is inside the printed border.");
             if let (Some(c), Ok(inset)) = (&object.content_box, border.inset_mm(state.target_dpi()))
@@ -1430,7 +2269,17 @@ fn show_object_properties(
         }
     });
     if rotation_changed {
-        changed |= set_object_rotation(object, rotation, &resolved);
+        let pad = object.layout.as_ref().map_or(0.0, |p| p.padding_mm) * 2.0;
+        let avail_h = if object
+            .layout
+            .as_ref()
+            .is_some_and(|p| p.placement == ptouch_render::object_layout::Placement::Free)
+        {
+            (state.printable_height_mm() - pad).max(1.0)
+        } else {
+            (object.frame.height_mm - pad).max(1.0)
+        };
+        changed |= set_object_rotation_autofit(object, rotation, &resolved, avail_h);
     }
     changed |= show_flip_controls(ui, &mut object.flip_h, &mut object.flip_v);
     changed
@@ -1732,7 +2581,8 @@ fn show_table_properties(
         state.selected_element,
         active,
     ));
-    changed |= crate::rich_text_editor::show(
+    let mut cell_picked_font: Option<String> = None;
+    changed |= crate::rich_text_editor::show_with_base_size(
         ui,
         &mut cell.content,
         &mut cell.styles,
@@ -1740,24 +2590,35 @@ fn show_table_properties(
         &state.font_name,
         cell.font_size.unwrap_or(10.0),
         &state.available_fonts,
+        Some(&mut cell.font_size),
+        Some(&mut state.font_library),
+        crate::font_preview::FontPickerTarget::TableCell,
+        Some(&mut state.format_apply_all),
+        None,
+        None,
+        None,
+        Some(&mut cell_picked_font),
     );
-    changed |= show_font_properties(ui, &mut cell.font_size, &mut cell.align, true, state);
-    changed |= show_vertical_alignment(ui, &mut cell.vertical_align);
+    if let Some(font) = cell_picked_font {
+        state.remember_last_used_font(&font);
+    }
+    changed |=
+        show_unified_alignment_icons(ui, Some(&mut cell.align), &mut cell.vertical_align, None);
+    changed |= show_font_properties(
+        ui,
+        &mut cell.font_size,
+        &mut cell.align,
+        true,
+        false,
+        false,
+        true,
+        None,
+        state,
+    );
     changed |= ui
         .checkbox(&mut cell.vertical, "Vertical text (top-to-bottom)")
         .changed();
-    ui.horizontal(|ui| {
-        ui.label("Effect:");
-        egui::ComboBox::from_id_salt(("table_cell_effect", active))
-            .selected_text(cell.effect.label())
-            .show_ui(ui, |ui| {
-                for &option in ptouch_render::text::TextEffect::ALL {
-                    changed |= ui
-                        .selectable_value(&mut cell.effect, option, option.label())
-                        .changed();
-                }
-            });
-    });
+    changed |= show_text_effect_buttons(ui, &mut cell.effect);
 
     let new_box = sync_box.then(|| (table.total_width_mm(), table.total_height_mm()));
     (changed, new_box)
@@ -1823,6 +2684,44 @@ fn show_barcode_properties(
         changed |= ui.checkbox(&mut spec.bearer_bar, "Bearer bars").changed();
     }
     if spec.symbology == BarcodeSymbology::QrCode {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Quick format:");
+            if ui
+                .small_button("Wi-Fi")
+                .on_hover_text("Fill a standard WIFI:T:WPA;S:...;P:...;; template payload")
+                .clicked()
+            {
+                spec.data = ptouch_render::templates::wifi_qr_payload(
+                    "MyNetwork",
+                    "MyPassword",
+                    "WPA",
+                    false,
+                );
+                changed = true;
+            }
+            if ui
+                .small_button("URL")
+                .on_hover_text("Fill an https:// URL payload")
+                .clicked()
+            {
+                spec.data = "https://example.com".into();
+                changed = true;
+            }
+            if ui
+                .small_button("vCard")
+                .on_hover_text("Fill a standard vCard 3.0 contact QR payload")
+                .clicked()
+            {
+                spec.data = ptouch_render::templates::vcard_qr_payload(
+                    "Mike",
+                    Some("Workshop"),
+                    Some("+1-555-0100"),
+                    None,
+                    None,
+                );
+                changed = true;
+            }
+        });
         ui.horizontal(|ui| {
             ui.label("Error correction:");
             egui::ComboBox::from_id_salt("qr_ecc_level")
@@ -2171,7 +3070,12 @@ mod tests {
                 })
                 .unwrap()
                 .1;
-            let center = shapes.iter().find(|(text, _)| text == "Center").unwrap().1;
+            let align_label = shapes.iter().find(|(text, _)| text == "Align:").unwrap().1;
+            // Second Word-style justification icon right of "Align:" is Center.
+            let center_pos = egui::pos2(
+                align_label.max.x + 3.0 + 26.0 + 3.0 + 13.0,
+                align_label.center().y,
+            );
             frame(&context, &mut state, click(width.center()));
             frame(&context, &mut state, vec![]);
             frame(&context, &mut state, vec![egui::Event::Text("12.0".into())]);
@@ -2179,7 +3083,7 @@ mod tests {
                 state.elements[0].as_object().unwrap().content_box,
                 object.content_box
             );
-            frame(&context, &mut state, click(center.center()));
+            frame(&context, &mut state, click(center_pos));
             for _ in 0..4 {
                 frame(&context, &mut state, vec![]);
             }
@@ -2414,5 +3318,65 @@ mod multiple_selection_panel_tests {
         state.set_selected_indices(&[0, 1], Some(0));
         let text = frame(&ctx, &mut state, Vec::new());
         assert!(text.iter().any(|(text, _)| text == "Width"));
+    }
+
+    #[test]
+    fn rotating_auto_width_text_resizes_to_fit_printable_height() {
+        use ptouch_render::document::{LabelObject, ObjectContent};
+        use ptouch_render::object_layout::{LayoutOptions, Placement, WidthSizing};
+
+        let mut object = LabelObject {
+            frame: TextBox::default(),
+            content_box: None,
+            layout: Some(LayoutOptions {
+                placement: Placement::Free,
+                width: WidthSizing::Content,
+                padding_mm: 0.0,
+                ..LayoutOptions::default()
+            }),
+            sequence: None,
+            scene: None,
+            rotation: 0.0,
+            flip_h: false,
+            flip_v: false,
+            border: None,
+            content: ObjectContent::Text {
+                content: "LONG TEXT".into(),
+                font_size: None,
+                align: TextAlign::Left,
+                styles: Vec::new(),
+                line_spacing: ptouch_render::text::DEFAULT_LINE_SPACING,
+                vertical: false,
+                effect: ptouch_render::text::TextEffect::default(),
+            },
+        };
+        let resolved = ContentBox {
+            width_mm: 40.0,
+            height_mm: 16.0,
+            offset_x_mm: 0.0,
+            offset_y_mm: 0.0,
+        };
+        assert!(set_object_rotation_autofit(
+            &mut object,
+            90.0,
+            &resolved,
+            18.0
+        ));
+        let c = object.content_box.as_ref().unwrap();
+        assert!(
+            c.width_mm <= 18.01,
+            "expected rotated auto-width text to shrink to <=18mm, got {}",
+            c.width_mm
+        );
+        assert!(((c.width_mm / c.height_mm) - 2.5).abs() < 0.02);
+
+        assert!(set_object_rotation_autofit(
+            &mut object,
+            0.0,
+            &resolved,
+            18.0
+        ));
+        let c2 = object.content_box.as_ref().unwrap();
+        assert!((c2.height_mm - 18.0).abs() < 0.05);
     }
 }

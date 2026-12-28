@@ -55,18 +55,13 @@ impl DocumentSession {
     }
 
     /// Image render caches do not belong to the file's editable content.
-    pub fn header_changed(&self, document: &LabelDocument) -> bool {
+    pub fn is_modified(&self, document: &LabelDocument) -> bool {
         let saved = &self.saved_document;
-        document.tape_width_mm != saved.tape_width_mm
+        document.version != saved.version
+            || document.tape_width_mm != saved.tape_width_mm
             || document.dpi != saved.dpi
             || document.font_name != saved.font_name
             || document.font_margin != saved.font_margin
-    }
-
-    pub fn is_modified(&self, document: &LabelDocument) -> bool {
-        let saved = &self.saved_document;
-        self.header_changed(document)
-            || document.version != saved.version
             || document.flip_h != saved.flip_h
             || document.flip_v != saved.flip_v
             || document.elements.len() != saved.elements.len()
@@ -106,16 +101,31 @@ impl DocumentSession {
         selected_path: Option<&Path>,
         document: &LabelDocument,
     ) -> Result<Option<PathBuf>, SaveError> {
-        self.save_project(kind, selected_path, document, &[], 0)
+        if self.needs_save_path(kind)
+            && let Some(path) = selected_path
+            && (path.as_os_str().is_empty() || path.file_name().is_none() || path.is_dir())
+        {
+            return Err(SaveError::Write {
+                path: path.to_path_buf(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "Select a file name"),
+            });
+        }
+        if self.save_target(kind, selected_path).is_none() {
+            return Ok(None);
+        }
+        let text = document
+            .to_toml_string()
+            .map_err(SaveError::InvalidDocument)?;
+        self.save_with_toml(kind, selected_path, document, &text)
     }
 
-    pub fn save_project(
+    /// Save pre-serialized TOML (e.g. multi-label studio project) atomically.
+    pub fn save_with_toml(
         &mut self,
         kind: SaveKind,
         selected_path: Option<&Path>,
         document: &LabelDocument,
-        tracks: &[ptouch_render::studio_project::LoadedTrack],
-        active_track: usize,
+        text: &str,
     ) -> Result<Option<PathBuf>, SaveError> {
         if self.needs_save_path(kind)
             && let Some(path) = selected_path
@@ -129,9 +139,6 @@ impl DocumentSession {
         let Some(path) = self.save_target(kind, selected_path) else {
             return Ok(None);
         };
-        let text =
-            ptouch_render::studio_project::serialize_studio_project(document, tracks, active_track)
-                .map_err(|e| SaveError::InvalidDocument(ptouch_render::RenderError::Layout(e)))?;
         write_atomic(&path, text.as_bytes()).map_err(|source| SaveError::Write {
             path: path.clone(),
             source,
@@ -188,7 +195,7 @@ fn saved_content(document: &LabelDocument) -> LabelDocument {
     saved
 }
 
-pub(crate) fn same_saved_element(current: &LabelElement, saved: &LabelElement) -> bool {
+fn same_saved_element(current: &LabelElement, saved: &LabelElement) -> bool {
     match (current, saved) {
         (LabelElement::Object(current), LabelElement::Object(saved)) => {
             current.scene == saved.scene
@@ -240,15 +247,22 @@ fn same_saved_content(current: &ObjectContent, saved: &ObjectContent) -> bool {
                 path,
                 image_data,
                 preserve_alpha,
+                tone,
                 ..
             },
             ObjectContent::Image {
                 path: saved_path,
                 image_data: saved_data,
                 preserve_alpha: saved_alpha,
+                tone: saved_tone,
                 ..
             },
-        ) => path == saved_path && image_data == saved_data && preserve_alpha == saved_alpha,
+        ) => {
+            path == saved_path
+                && image_data == saved_data
+                && preserve_alpha == saved_alpha
+                && tone == saved_tone
+        }
         _ => current == saved,
     }
 }
