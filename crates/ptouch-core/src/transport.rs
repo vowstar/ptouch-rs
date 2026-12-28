@@ -408,6 +408,18 @@ impl PtouchDevice {
         self.session
             .print_raster_with_precut(lines, chain_print, quality)
     }
+    /// Print one page of a finite USB batch with a cut between labels.
+    /// Set `more_pages` only if another page will follow on this connection.
+    pub fn print_batch_page_with_precut(
+        &mut self,
+        lines: &[Vec<u8>],
+        more_pages: bool,
+        quality: protocol::PrintQuality,
+    ) -> Result<()> {
+        self.session
+            .print_batch_page_with_precut(lines, more_pages, quality)
+    }
+
     /// Feed tape forward and cut.
     pub fn feed_and_cut(&mut self) -> Result<()> {
         self.session.feed_and_cut()
