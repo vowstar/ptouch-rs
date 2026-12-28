@@ -136,7 +136,10 @@ impl<T: Transport> PrinterSession<T> {
     /// printer (PT-E560BT). Per Brother's E560BT Raster Reference §6.4,
     /// subsequent pages follow `Phase change: Waiting to receive` directly
     /// without injecting an intermediate `ESC i S` status query.
-    #[cfg(any(test, feature = "bluetooth"))]
+    #[cfg(any(
+        test,
+        all(feature = "bluetooth", any(target_os = "linux", target_os = "macos"))
+    ))]
     pub(crate) fn is_mid_chain(&self) -> bool {
         self.next_page && self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE)
     }
