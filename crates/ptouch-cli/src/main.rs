@@ -519,7 +519,11 @@ impl PrintDevice for CliDevice {
         match self {
             Self::Network(device, timeout) => device.send_job(lines, args.network_job(), *timeout),
             Self::Usb(device) if precut && !half_cut => {
-                device.print_raster_with_precut(lines, chain_print, quality)
+                if !args.chain && (args.csv.is_some() || args.copies > 1) {
+                    device.print_batch_page_with_precut(lines, chain_print, quality)
+                } else {
+                    device.print_raster_with_precut(lines, chain_print, quality)
+                }
             }
             Self::Usb(device) => device.print_raster_job(lines, opts),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
