@@ -551,6 +551,10 @@ enum BinarizeArg {
     Auto,
     Threshold,
     Dither,
+    Atkinson,
+    Bayer,
+    Halftone,
+    Hybrid,
 }
 
 impl BinarizeArg {
@@ -559,6 +563,10 @@ impl BinarizeArg {
             BinarizeArg::Auto => image_loader::BinarizeMode::Auto,
             BinarizeArg::Threshold => image_loader::BinarizeMode::Threshold,
             BinarizeArg::Dither => image_loader::BinarizeMode::Dither,
+            BinarizeArg::Atkinson => image_loader::BinarizeMode::Atkinson,
+            BinarizeArg::Bayer => image_loader::BinarizeMode::Bayer,
+            BinarizeArg::Halftone => image_loader::BinarizeMode::Halftone,
+            BinarizeArg::Hybrid => image_loader::BinarizeMode::Hybrid,
         }
     }
 }
@@ -1494,11 +1502,11 @@ fn build_label(
     // Load and append image if provided
     if let Some(ref img_path) = args.image {
         debug!("Loading image: {}", img_path);
-        let options = image_loader::ImageLoadOptions {
+        let options = image_loader::ImageToneOptions {
             binarize: args.binarize.to_binarize_mode(),
-            target_height: Some(print_width),
-            ..image_loader::ImageLoadOptions::default()
-        };
+            ..Default::default()
+        }
+        .to_load_options(Some(print_width));
         let img_bitmap = image_loader::load_image(Path::new(img_path), &options)?;
         result = Some(append_bitmap(result, img_bitmap));
     }

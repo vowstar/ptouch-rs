@@ -978,6 +978,57 @@ fn show_content_box(
     changed
 }
 
+fn show_image_shading(ui: &mut egui::Ui, tone: &mut image_loader::ImageToneOptions) -> bool {
+    use image_loader::BinarizeMode;
+    let before = *tone;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Shading");
+        egui::ComboBox::from_id_salt("image_shading")
+            .selected_text(tone.binarize.label())
+            .show_ui(ui, |ui| {
+                for &mode in BinarizeMode::ALL {
+                    ui.selectable_value(&mut tone.binarize, mode, mode.label());
+                }
+            });
+    });
+    if tone.binarize != before.binarize {
+        tone.threshold = None;
+        tone.halftone_cell = image_loader::DEFAULT_HALFTONE_CELL;
+        if tone.binarize == BinarizeMode::Auto {
+            *tone = Default::default();
+        }
+    }
+    if tone.is_default() {
+        ui.small("Auto chooses a method for this image. Try Threshold for line art.");
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut tone.invert, "Invert");
+            if ui.button("Reset shading").clicked() {
+                *tone = Default::default();
+            }
+        });
+        if !tone.is_default() {
+            ui.collapsing("Shading settings", |ui| {
+                let mut manual = tone.threshold.is_some();
+                if ui.checkbox(&mut manual, "Custom threshold").changed() {
+                    tone.threshold = manual.then_some(128);
+                }
+                if let Some(threshold) = &mut tone.threshold {
+                    ui.add(egui::Slider::new(threshold, 1..=254));
+                }
+                if tone.binarize == BinarizeMode::Halftone {
+                    ui.add(egui::Slider::new(&mut tone.halftone_cell, 2..=16).text("Cell size"));
+                }
+                if tone.binarize != BinarizeMode::Threshold {
+                    ui.checkbox(&mut tone.clean_background, "Keep backgrounds clean");
+                }
+            });
+            ui.small("Custom shading requires layout v16. The original image is preserved.");
+        }
+    }
+    *tone != before
+}
+
 /// Objects have independent content geometry and a fixed template slot.
 fn show_object_properties(
     ui: &mut egui::Ui,
@@ -1127,7 +1178,7 @@ fn show_object_properties(
             bitmap,
             preserve_alpha,
             coverage,
-            ..
+            tone,
         } => {
             ui.label("Image");
             let filename = path.as_ref().and_then(|path| path.file_name()).map_or_else(
@@ -1145,6 +1196,11 @@ fn show_object_properties(
             ui.small(
                 "The image keeps its aspect ratio inside the object box, then rotates with it.",
             );
+            if !image_data.is_empty() && show_image_shading(ui, tone) {
+                *bitmap = None;
+                *coverage = None;
+                changed = true;
+            }
             if ui.add_enabled(state.is_free_layout(), egui::Checkbox::new(preserve_alpha, "Use image transparency"))
                 .on_hover_text("Transparent pixels pass through; opaque white covers lower layers. Partial alpha becomes monochrome coverage.")
                 .changed() {
