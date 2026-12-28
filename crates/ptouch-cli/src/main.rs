@@ -304,6 +304,9 @@ fn usb_precut_warning(args: &PrintArgs, device: &DeviceInfo) -> Option<String> {
     // Some manual-cutter profiles also set HAS_PRECUT for the mode command.
     let model = device.name;
     match model {
+        "PT-E310BT" if args.is_finite_batch() => {
+            Some("Use the PT-E310BT manual cutter at each prompt to continue printing.".into())
+        }
         "PT-1230PC" | "PT-D410" | "PT-D450" | "PT-D460BT" | "PT-E310BT" => Some(format!(
             "The {model} has a manual cutter. Cut the tape by hand after printing."
         )),
@@ -453,6 +456,10 @@ impl CliDevice {
 }
 
 impl PrintArgs {
+    fn is_finite_batch(&self) -> bool {
+        !self.chain && (self.csv.is_some() || self.copies > 1)
+    }
+
     fn network_job(&self) -> NetworkJob {
         NetworkJob {
             copies: self.copies,
@@ -519,7 +526,7 @@ impl PrintDevice for CliDevice {
         match self {
             Self::Network(device, timeout) => device.send_job(lines, args.network_job(), *timeout),
             Self::Usb(device) if precut && !half_cut => {
-                if !args.chain && (args.csv.is_some() || args.copies > 1) {
+                if args.is_finite_batch() {
                     device.print_batch_page_with_precut(lines, chain_print, quality)
                 } else {
                     device.print_raster_with_precut(lines, chain_print, quality)
@@ -3041,6 +3048,15 @@ mod tests {
                 .unwrap()
                 .contains("unverified")
         );
+        for batch in ["--copies=2", "--csv=labels.csv"] {
+            let prompt = warning(0x2201, &["--precut", batch]).unwrap();
+            assert!(prompt.contains("at each prompt"));
+            assert!(
+                !warning(0x2201, &["--precut", batch, "--chain"])
+                    .unwrap()
+                    .contains("at each prompt")
+            );
+        }
         for pid in [0x202c, 0x20df, 0x2073, 0x20e0, 0x2201] {
             assert!(
                 warning(pid, &["--precut"])

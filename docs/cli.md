@@ -209,6 +209,8 @@ For identical labels, use `ptouch print --precut --copies 3 "Adapters"`.
 With CSV input, `--precut` requests a cut before every copy of every row.
 The printer can cut off a short blank strip before the first label.
 
+On the **PT-E310BT over USB**, use `--precut` with `--copies` or `--csv` and omit `--chain`. Use the manual cutter whenever the printer prompts you. The printer feeds the tape at the end of the batch. You may still see a short blank strip at the start, but there should be no extra strip between labels.
+
 ## Print options
 
 | Flag | Long | Description |
