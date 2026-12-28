@@ -1,14 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Industry-standard printable label & identifier tag generators shared by
-//! `ptouch-gui` (Templates studio dialog) and `ptouch-mcp` (`ptouch_generate_template`).
-//!
-//! Every template emits normal editable [`LoadedTrack`]s composed of native
-//! `Text`, `Barcode`, `Image`, `Frame`, `Shape`, and `Line` objects so users
-//! can tweak, drag, resize, and batch-print them directly in `ptouch-gui`.
+//! Editable labels built from native ptouch-render objects.
 
 use std::io::Cursor;
-use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -107,7 +101,7 @@ pub fn wifi_qr_payload(ssid: &str, password: &str, security: &str, hidden: bool)
         "NONE" | "OPEN" | "NOPASS" => "nopass",
         other => other,
     };
-    let s = escape_wifi_field(ssid.trim());
+    let s = escape_wifi_field(ssid);
     let p = escape_wifi_field(password);
     let mut payload = format!("WIFI:T:{sec};S:{s};");
     if sec != "nopass" && !p.is_empty() {
@@ -277,8 +271,8 @@ pub fn make_barcode_object(
         position: PositionMode::Absolute,
         x_mm,
         y_mm,
-        width_mm: width_mm.max(4.0),
-        height_mm: height_mm.max(4.0),
+        width_mm,
+        height_mm,
         gap_mm: 0.0,
         vertical_align: VerticalAlign::Center,
     };
@@ -417,7 +411,7 @@ pub fn make_icon_object(
     };
     let mut obj = LabelObject::text("", frame);
     obj.content = ObjectContent::Image {
-        path: Some(PathBuf::from(format!("{}.svg", icon.id))),
+        path: None,
         image_data: bytes,
         bitmap: Some(layer.ink),
         preserve_alpha: true,
@@ -466,7 +460,7 @@ fn make_fitted_text(
             x_mm: 0.0,
             y_mm: 0.0,
             width_mm: 20.0,
-            height_mm: h.max(2.0),
+            height_mm: h,
             gap_mm: 0.0,
             vertical_align: VerticalAlign::Center,
         };
@@ -474,7 +468,7 @@ fn make_fitted_text(
             frame,
             content_box: Some(ContentBox {
                 width_mm: 20.0,
-                height_mm: h.max(2.0),
+                height_mm: h,
                 offset_x_mm: 0.0,
                 offset_y_mm: 0.0,
             }),
@@ -503,7 +497,7 @@ fn make_fitted_text(
             obj = resolved;
         }
         let w = obj.frame.width_mm.max(2.0);
-        let rh = obj.frame.height_mm.max(2.0);
+        let rh = obj.frame.height_mm;
         Ok((obj, w, rh))
     };
 
@@ -513,7 +507,7 @@ fn make_fitted_text(
         && limit >= 3.0
     {
         let scale = (limit / w) * 0.94;
-        let shrunk_h = (target_h_mm * scale).max(2.0);
+        let shrunk_h = (target_h_mm * scale).max(target_h_mm.min(2.0));
         let (o2, w2, h2) = build(shrunk_h, renderer)?;
         obj = o2;
         w = w2;
@@ -648,7 +642,7 @@ pub enum LabelTemplate {
         #[serde(default = "default_font")]
         font_name: String,
     },
-    /// ANSI Z535 / ISO 7010 safety & hazard warning tag.
+    /// Editable warning sign. No standards compliance is implied.
     SafetyTag {
         /// `"DANGER"`, `"WARNING"`, `"CAUTION"`, `"NOTICE"`, `"LOCKOUT"`.
         signal_word: String,
@@ -702,6 +696,16 @@ pub enum LabelTemplate {
     },
 }
 
+fn checked_count(count: usize, start: usize, digits: usize) -> Result<usize, String> {
+    if count == 0 || count > 1000 {
+        return Err("Choose 1 to 1000 labels per batch. Split larger jobs into batches.".into());
+    }
+    if digits > 128 || start.checked_add(count - 1).is_none() {
+        return Err("Reduce the start number or the number of digits.".into());
+    }
+    Ok(count)
+}
+
 fn format_serial(prefix: &str, num: usize, pad_digits: usize, suffix: &str) -> String {
     if pad_digits > 1 {
         format!("{prefix}{num:0pad_digits$}{suffix}")
@@ -733,8 +737,22 @@ pub fn generate_template_tracks(
     tape_width_mm: u8,
     dpi: u16,
 ) -> Result<Vec<LoadedTrack>, String> {
-    let dpi = if matches!(dpi, 180 | 360) { dpi } else { 180 };
-    let (_, h_mm) = printable_height_mm(tape_width_mm, dpi);
+    let tape = tape::find_tape(tape_width_mm, dpi)
+        .ok_or_else(|| format!("Unknown tape width {tape_width_mm} mm at {dpi} dpi"))?;
+    generate_for_height(template, tape_width_mm, dpi, u32::from(tape.pixels))
+}
+
+/// Use the connected printer's actual printable dots, including narrow TZe heads.
+pub fn generate_for_height(
+    template: &LabelTemplate,
+    tape_width_mm: u8,
+    dpi: u16,
+    dots: u32,
+) -> Result<Vec<LoadedTrack>, String> {
+    if dots == 0 || dpi == 0 {
+        return Err("Select a tape and resolution".into());
+    }
+    let h_mm = f64::from(dots) * 25.4 / f64::from(dpi);
     let mut renderer = TextRenderer::new();
 
     match template {
@@ -758,7 +776,7 @@ pub fn generate_template_tracks(
                 .unwrap_or(Some(FrameKind::Rounded));
             let inset = if frame_kind.is_some() { 1.4 } else { 0.4 };
             let inner_h = (h_mm - 2.0 * inset).max(4.0);
-            let qr_side = inner_h.clamp(6.0, 26.0);
+            let qr_side = inner_h.clamp(6.0, 26.0).min(h_mm);
             let payload = wifi_qr_payload(ssid, password, security, *hidden);
             let mut spec = BarcodeSpec::for_symbology(BarcodeSymbology::QrCode);
             spec.data = payload;
@@ -772,8 +790,14 @@ pub fn generate_template_tracks(
             if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 lines.push(t.to_string());
             }
-            lines.push(format!("Wi-Fi: {}", ssid.trim()));
-            if *show_password && !password.is_empty() {
+            lines.push(format!("Wi-Fi: {ssid}"));
+            if *show_password
+                && !password.is_empty()
+                && !matches!(
+                    security.trim().to_ascii_lowercase().as_str(),
+                    "open" | "none" | "nopass"
+                )
+            {
                 lines.push(format!("Pass: {password}"));
             } else if security.eq_ignore_ascii_case("none")
                 || security.eq_ignore_ascii_case("nopass")
@@ -837,7 +861,7 @@ pub fn generate_template_tracks(
             if asset_id.trim().is_empty() {
                 return Err("Asset ID cannot be empty".into());
             }
-            let count = (*count).clamp(1, 50);
+            let count = checked_count(*count, *start, *pad_digits)?;
             let sym = symbology
                 .as_deref()
                 .and_then(parse_symbology)
@@ -884,7 +908,7 @@ pub fn generate_template_tracks(
                 txt_obj.frame.x_mm = inset + 1.0;
                 txt_obj.frame.y_mm = ((h_mm - txt_h) * 0.5).max(0.0);
 
-                let bc_h = (inner_h * 0.92).max(5.0);
+                let bc_h = (inner_h * 0.92).max(5.0).min(h_mm);
                 let bc_w = if sym.is_2d() {
                     bc_h
                 } else {
@@ -1047,7 +1071,10 @@ pub fn generate_template_tracks(
             if label.is_empty() {
                 return Err("Cable wrap text cannot be empty".into());
             }
-            let count = (*repeats).clamp(2, 6);
+            let count = *repeats;
+            if count == 0 || count > (dots / 6) as usize {
+                return Err("Use fewer rows or wider tape for this cable wrap.".into());
+            }
             let usable_w = width_mm.clamp(16.0, 120.0);
             let doc = base_doc(tape_width_mm, dpi, font_name);
             let row_h = h_mm / (count as f64);
@@ -1059,7 +1086,7 @@ pub fn generate_template_tracks(
                     label,
                     true,
                     TextAlign::Center,
-                    (row_h * 0.80).max(2.0),
+                    row_h * 0.80,
                     Some((usable_w - 2.0).max(6.0)),
                     &doc,
                     &mut renderer,
@@ -1113,110 +1140,123 @@ pub fn generate_template_tracks(
             });
             let pitch = pitch_mm
                 .or_else(|| matched_preset.map(|p| p.pitch_mm))
-                .unwrap_or(13.8)
-                .clamp(4.0, 50.0);
-            let port_count = if !custom_labels.is_empty() {
-                custom_labels.len().clamp(1, 48)
+                .unwrap_or(13.8);
+            if !pitch.is_finite() || !(4.0..=50.0).contains(&pitch) {
+                return Err("Choose a port pitch between 4 and 50 mm.".into());
+            }
+            let total = if custom_labels.is_empty() {
+                checked_count(*count, *start, *pad_digits)?
             } else {
-                (*count).clamp(1, 48)
+                custom_labels.len()
             };
-            let strip_w = pitch * (port_count as f64);
-            let doc = base_doc(tape_width_mm, dpi, font_name);
-            let inset_y = if *outer_frame { 1.2 } else { 0.4 };
-            let inner_h = (h_mm - 2.0 * inset_y).max(3.0);
+            // Split between complete ports without altering pitch or numbering.
+            let per_strip = (crate::studio_project::MAX_MANUAL_WIDTH_MM / pitch).floor() as usize;
+            let mut strips = Vec::new();
+            for first in (0..total).step_by(per_strip) {
+                let port_count = (total - first).min(per_strip);
+                let strip_w = pitch * port_count as f64;
+                let doc = base_doc(tape_width_mm, dpi, font_name);
+                let inset_y = if *outer_frame { 1.2 } else { 0.4 };
+                let inner_h = (h_mm - 2.0 * inset_y).max(3.0);
 
-            let mut elements = Vec::new();
-            if *outer_frame {
-                elements.push(LabelElement::Object(make_outer_frame_object(
-                    FrameKind::Simple,
-                    0.0,
-                    0.0,
-                    strip_w,
-                    h_mm,
-                    0.35,
-                )));
-            }
-
-            let max_cell_w = (pitch - 1.4).max(2.5);
-            let cell_texts: Vec<String> = (0..port_count)
-                .map(|i| {
-                    if let Some(custom) = custom_labels.get(i) {
-                        custom.trim().to_string()
-                    } else {
-                        format_serial(prefix, start + i, *pad_digits, suffix)
-                    }
-                })
-                .collect();
-
-            // Pre-pass: find the uniform text height that fits the widest cell
-            // so e.g. "P01" and "P02..P06" render at identical font size.
-            let mut uniform_h: Option<f64> = None;
-            for cell_text in &cell_texts {
-                if cell_text.is_empty() {
-                    continue;
-                }
-                let target_h = if cell_text.lines().count() >= 2 {
-                    inner_h * 0.86
-                } else {
-                    (inner_h * 0.62).min(pitch * 0.72)
-                };
-                let (_, _, th) = make_fitted_text(
-                    cell_text,
-                    true,
-                    TextAlign::Center,
-                    target_h.max(2.2),
-                    Some(max_cell_w),
-                    &doc,
-                    &mut renderer,
-                )?;
-                uniform_h = Some(match uniform_h {
-                    Some(prev) => prev.min(th),
-                    None => th,
-                });
-            }
-            let shared_h = uniform_h
-                .unwrap_or((inner_h * 0.62).min(pitch * 0.72))
-                .max(2.2);
-
-            for (i, cell_text) in cell_texts.iter().enumerate() {
-                let cell_x = (i as f64) * pitch;
-                if *dividers && i > 0 {
-                    elements.push(LabelElement::Object(make_vertical_rule(
-                        cell_x, 0.0, h_mm, 0.30,
+                let mut elements = Vec::new();
+                if *outer_frame {
+                    elements.push(LabelElement::Object(make_outer_frame_object(
+                        FrameKind::Simple,
+                        0.0,
+                        0.0,
+                        strip_w,
+                        h_mm,
+                        0.35,
                     )));
                 }
-                if cell_text.is_empty() {
-                    continue;
-                }
-                let (mut txt_obj, tw, th) = make_fitted_text(
-                    cell_text,
-                    true,
-                    TextAlign::Center,
-                    shared_h,
-                    Some(max_cell_w),
-                    &doc,
-                    &mut renderer,
-                )?;
-                txt_obj.frame.x_mm = cell_x + ((pitch - tw) * 0.5).max(0.3);
-                txt_obj.frame.y_mm = ((h_mm - th) * 0.5).max(0.0);
-                elements.push(LabelElement::Object(txt_obj));
-            }
 
-            let strip_name = matched_preset
-                .map(|p| format!("{} ×{port_count}", p.label))
-                .unwrap_or_else(|| format!("Port Strip ({pitch:.2} mm ×{port_count})"));
-            Ok(vec![LoadedTrack {
-                name: strip_name,
-                manual_width_mm: Some((strip_w * 10.0).round() / 10.0),
-                custom_margins: false,
-                equal_margins: true,
-                margin_left_mm: 0.0,
-                margin_right_mm: 0.0,
-                joined_with_next: false,
-                flip_h: false,
-                flip_v: false,
-                elements,
-            }])
+                let max_cell_w = (pitch - 1.4).max(2.5);
+                let cell_texts: Vec<String> = (0..port_count)
+                    .map(|i| {
+                        if let Some(custom) = custom_labels.get(first + i) {
+                            custom.trim().to_string()
+                        } else {
+                            format_serial(prefix, start + first + i, *pad_digits, suffix)
+                        }
+                    })
+                    .collect();
+
+                // Pre-pass: find the uniform text height that fits the widest cell
+                // so e.g. "P01" and "P02..P06" render at identical font size.
+                let mut uniform_h: Option<f64> = None;
+                for cell_text in &cell_texts {
+                    if cell_text.is_empty() {
+                        continue;
+                    }
+                    let target_h = if cell_text.lines().count() >= 2 {
+                        inner_h * 0.86
+                    } else {
+                        (inner_h * 0.62).min(pitch * 0.72)
+                    };
+                    let (_, _, th) = make_fitted_text(
+                        cell_text,
+                        true,
+                        TextAlign::Center,
+                        target_h.max(2.2),
+                        Some(max_cell_w),
+                        &doc,
+                        &mut renderer,
+                    )?;
+                    uniform_h = Some(match uniform_h {
+                        Some(prev) => prev.min(th),
+                        None => th,
+                    });
+                }
+                let shared_h = uniform_h
+                    .unwrap_or((inner_h * 0.62).min(pitch * 0.72))
+                    .max(2.2);
+
+                for (i, cell_text) in cell_texts.iter().enumerate() {
+                    let cell_x = (i as f64) * pitch;
+                    if *dividers && i > 0 {
+                        elements.push(LabelElement::Object(make_vertical_rule(
+                            cell_x, 0.0, h_mm, 0.30,
+                        )));
+                    }
+                    if cell_text.is_empty() {
+                        continue;
+                    }
+                    let (mut txt_obj, tw, th) = make_fitted_text(
+                        cell_text,
+                        true,
+                        TextAlign::Center,
+                        shared_h,
+                        Some(max_cell_w),
+                        &doc,
+                        &mut renderer,
+                    )?;
+                    txt_obj.frame.x_mm = cell_x + ((pitch - tw) * 0.5).max(0.3);
+                    txt_obj.frame.y_mm = ((h_mm - th) * 0.5).max(0.0);
+                    elements.push(LabelElement::Object(txt_obj));
+                }
+
+                let strip_name = matched_preset
+                    .map(|p| format!("{} ×{port_count}", p.label))
+                    .unwrap_or_else(|| format!("Port Strip ({pitch:.2} mm ×{port_count})"));
+                strips.push(LoadedTrack {
+                    name: if total > port_count {
+                        format!("{strip_name} ({}–{})", first + 1, first + port_count)
+                    } else {
+                        strip_name
+                    },
+                    manual_width_mm: Some(strip_w),
+                    custom_margins: false,
+                    equal_margins: true,
+                    margin_left_mm: 0.0,
+                    margin_right_mm: 0.0,
+                    joined_with_next: false,
+                    flip_h: false,
+                    flip_v: false,
+                    elements,
+                });
+            }
+            Ok(strips)
         }
 
         LabelTemplate::SafetyTag {
@@ -1266,7 +1306,7 @@ pub fn generate_template_tracks(
                     }
                 });
 
-            let icon_h = (inner_h * 0.90).max(4.0);
+            let icon_h = (inner_h * 0.90).max(4.0).min(h_mm);
             let (ico_obj, ico_w) =
                 make_icon_object(chosen_icon, inset + 1.0, (h_mm - icon_h) * 0.5, icon_h, dpi)?;
 
@@ -1343,7 +1383,7 @@ pub fn generate_template_tracks(
             let gap = 2.2;
 
             if let Some(id) = icon_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let ih = (inner_h * 0.84).max(4.0);
+                let ih = (inner_h * 0.84).max(4.0).min(h_mm);
                 let (ico, iw) = make_icon_object(id, cursor_x, (h_mm - ih) * 0.5, ih, dpi)?;
                 elements.push(LabelElement::Object(ico));
                 cursor_x += iw + gap;
@@ -1380,7 +1420,7 @@ pub fn generate_template_tracks(
                 spec.data = code.to_string();
                 spec.human_readable = !sym.is_2d();
                 spec.quiet_zone = true;
-                let bh = (inner_h * 0.90).max(5.0);
+                let bh = (inner_h * 0.90).max(5.0).min(h_mm);
                 let bw = if sym.is_2d() {
                     bh
                 } else {
@@ -1432,7 +1472,7 @@ pub fn generate_template_tracks(
             uniform_width_mm,
             font_name,
         } => {
-            let count = (*count).clamp(1, 50);
+            let count = checked_count(*count, *start, *pad_digits)?;
             let doc = base_doc(tape_width_mm, dpi, font_name);
             let sym = symbology.as_deref().and_then(parse_symbology);
             let frame_kind = frame.as_deref().and_then(parse_frame_kind);
@@ -1473,7 +1513,7 @@ pub fn generate_template_tracks(
                     spec.data = code.clone();
                     spec.human_readable = !s.is_2d();
                     spec.quiet_zone = true;
-                    let bh = (inner_h * 0.90).max(5.0);
+                    let bh = (inner_h * 0.90).max(5.0).min(h_mm);
                     let bw = if s.is_2d() {
                         bh
                     } else {
@@ -1485,7 +1525,7 @@ pub fn generate_template_tracks(
                     cursor_x += bw;
                 } else if let Some(id) = icon_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 {
-                    let ih = (inner_h * 0.84).max(4.0);
+                    let ih = (inner_h * 0.84).max(4.0).min(h_mm);
                     cursor_x += gap;
                     let (ico, iw) = make_icon_object(id, cursor_x, (h_mm - ih) * 0.5, ih, dpi)?;
                     elements.push(LabelElement::Object(ico));
@@ -1589,9 +1629,8 @@ mod tests {
         assert_eq!(p, r#"WIFI:T:WPA;S:Lab\;Net\:5G;P:p@ss\,w\\ord\"1;H:true;;"#);
     }
 
-    #[test]
-    fn all_eight_industry_templates_generate_and_render_cleanly() {
-        let templates = vec![
+    fn samples() -> Vec<LabelTemplate> {
+        vec![
             LabelTemplate::WifiQr {
                 ssid: "Workshop-Guest".into(),
                 password: "SolderFlux42".into(),
@@ -1671,8 +1710,58 @@ mod tests {
                 uniform_width_mm: None,
                 font_name: "DejaVuSans".into(),
             },
-        ];
+        ]
+    }
 
+    #[test]
+    fn batches_keep_every_number_and_port_in_order() {
+        let mut samples = samples();
+        let LabelTemplate::SerializedBatch { count, .. } = &mut samples[7] else {
+            unreachable!()
+        };
+        *count = 51;
+        let batch = generate_template_tracks(&samples[7], 24, 180).unwrap();
+        assert_eq!(batch.len(), 51);
+        assert!(batch.last().unwrap().name.contains("051"));
+        let LabelTemplate::PortStrip { custom_labels, .. } = &mut samples[4] else {
+            unreachable!()
+        };
+        let expected: Vec<_> = (1..=49).map(|i| format!("P{i}")).collect();
+        custom_labels.clone_from(&expected);
+        let strips = generate_template_tracks(&samples[4], 24, 180).unwrap();
+        assert_eq!(strips.len(), 2);
+        let names: Vec<_> = strips
+            .iter()
+            .flat_map(|t| &t.elements)
+            .filter_map(|e| match &e.as_object()?.content {
+                ObjectContent::Text { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, expected);
+        assert!(
+            (strips
+                .iter()
+                .map(|t| t.manual_width_mm.unwrap())
+                .sum::<f64>()
+                - 49.0 * 13.8)
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn narrow_tape_fits_codes_and_repeated_rows() {
+        let templates = samples();
+        for (i, mm) in [(0, 6), (1, 6), (3, 6), (3, 9), (6, 6), (7, 6)] {
+            let tracks = generate_template_tracks(&templates[i], mm, 180).unwrap();
+            assert_renders_nonempty(&tracks, mm, 180);
+        }
+    }
+
+    #[test]
+    fn all_eight_industry_templates_generate_and_render_cleanly() {
+        let templates = samples();
         for tpl in &templates {
             let tracks = generate_template_tracks(tpl, 24, 180).unwrap();
             assert!(!tracks.is_empty());
