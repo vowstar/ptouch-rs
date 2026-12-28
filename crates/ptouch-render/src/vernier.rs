@@ -95,16 +95,13 @@ pub fn render_vernier_strip(
     };
 
     // Scale vertical typography to fit cleanly on any tape width (6 mm .. 36 mm).
-    let sy: u32 = if h >= 96 {
-        2
-    } else {
-        1
-    };
+    let sy: u32 = if h >= 96 { 2 } else { 1 };
     let sx: u32 = sy * x_ratio;
     let glyph_h = 6 * sy;
 
     let major_tick_h = ((h as f32 * 0.34).round() as u32).clamp(6, h / 2);
-    let minor_tick_h = ((h as f32 * 0.20).round() as u32).clamp(4, major_tick_h.saturating_sub(2).max(4));
+    let minor_tick_h =
+        ((h as f32 * 0.20).round() as u32).clamp(4, major_tick_h.saturating_sub(2).max(4));
     let zero_tick_h = ((h as f32 * 0.42).round() as u32).clamp(major_tick_h, h / 2 + 2);
 
     // Draw ticks in upright viewer orientation first:
@@ -293,7 +290,12 @@ mod tests {
 
     /// Simulate physical tape printing with leading margin `m_l_mm` and
     /// trailing margin `m_r_mm`.
-    fn simulate_printed_tape(bmp: &LabelBitmap, feed_dpi: u16, m_l_mm: f64, m_r_mm: f64) -> LabelBitmap {
+    fn simulate_printed_tape(
+        bmp: &LabelBitmap,
+        feed_dpi: u16,
+        m_l_mm: f64,
+        m_r_mm: f64,
+    ) -> LabelBitmap {
         let lead = (m_l_mm * f64::from(feed_dpi) / 25.4).round() as u32;
         let trail = (m_r_mm * f64::from(feed_dpi) / 25.4).round() as u32;
         let mut tape = LabelBitmap::new(lead + bmp.width() + trail, bmp.height());
@@ -335,11 +337,11 @@ mod tests {
 
             // Test positive, zero, and negative margin asymmetries (m_R - m_L).
             for (m_l, m_r) in [
-                (2.0, 2.0), // delta = 0.0 mm -> tick 0.0
-                (2.0, 4.0), // delta = +2.0 mm -> tick +4.0
+                (2.0, 2.0),  // delta = 0.0 mm -> tick 0.0
+                (2.0, 4.0),  // delta = +2.0 mm -> tick +4.0
                 (2.0, 3.25), // delta = +1.25 mm -> tick +2.5
-                (4.5, 2.0), // delta = -2.5 mm -> tick -5.0
-                (5.0, 1.5), // delta = -3.5 mm -> tick -7.0
+                (4.5, 2.0),  // delta = -2.5 mm -> tick -5.0
+                (5.0, 1.5),  // delta = -3.5 mm -> tick -7.0
             ] {
                 let printed_top = simulate_printed_tape(&top_bmp, feed_dpi, m_l, m_r);
                 let printed_bot = simulate_printed_tape(&bot_bmp, feed_dpi, m_l, m_r);
@@ -348,7 +350,11 @@ mod tests {
 
                 let top_ticks = tick_centers_on_row(&printed_top, printed_top.height() - 1);
                 let bot_ticks = tick_centers_on_row(&rotated_bot, 0);
-                assert_eq!(top_ticks.len(), 41, "expected 41 half-unit ticks (-10..+10)");
+                assert_eq!(
+                    top_ticks.len(),
+                    41,
+                    "expected 41 half-unit ticks (-10..+10)"
+                );
                 assert_eq!(bot_ticks.len(), 41);
 
                 // Find the tick index (0..41 -> -10.0..+10.0) with minimum horizontal mismatch.
