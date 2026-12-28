@@ -2194,44 +2194,57 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                                 // Magnetic Snap-to-Center guides (horizontal & vertical) when dragging!
                                 if is_free_move {
                                     let (margin_l, _) = state.effective_margins_mm();
-                                    let usable_w = state.active_usable_width_mm();
                                     let printable_h_mm = state.printable_height_mm();
                                     let px_per_mm = f64::from(ppm) * f64::from(state.zoom);
                                     let snap_tol = (7.0 / px_per_mm.max(0.001)).max(0.6);
                                     let guide_col = egui::Color32::from_rgb(0x38, 0xd9, 0xf5);
 
-                                    // Snap horizontal center to middle of usable label area.
-                                    let target_cx = usable_w * 0.5;
-                                    let obj_cx = object.frame.x_mm + object.frame.width_mm * 0.5;
-                                    if (state.manual_width_mm.is_some()
-                                        || usable_w > object.frame.width_mm + 0.5)
-                                        && (obj_cx - target_cx).abs() <= snap_tol
-                                    {
-                                        object.frame.x_mm =
-                                            (target_cx - object.frame.width_mm * 0.5).max(0.0);
-                                        let gx = label_rect.left()
-                                            + ((margin_l + target_cx) * px_per_mm) as f32;
-                                        let mut y = tape_rect.top();
-                                        while y < tape_rect.bottom() {
-                                            let y2 = (y + 5.0).min(tape_rect.bottom());
-                                            painter.line_segment(
-                                                [egui::pos2(gx, y), egui::pos2(gx, y2)],
-                                                egui::Stroke::new(1.5, guide_col),
+                                    // Compute a stationary horizontal reference width so dragging
+                                    // the rightmost object on an Auto-width label never causes a
+                                    // snap -> resize -> unsnap oscillation loop.
+                                    let stable_usable_w = if state.manual_width_mm.is_some() {
+                                        Some(state.active_usable_width_mm())
+                                    } else {
+                                        let other_right = (0..state.elements.len())
+                                            .filter(|&i| i != drag.element)
+                                            .filter_map(|i| state.element_rect_mm(i))
+                                            .map(|(x, _, w, _)| x + w)
+                                            .fold(0.0_f64, f64::max);
+                                        (other_right > object.frame.width_mm + 0.5)
+                                            .then_some(other_right)
+                                    };
+
+                                    // Snap horizontal center to middle of stationary usable label area.
+                                    if let Some(usable_w) = stable_usable_w {
+                                        let target_cx = usable_w * 0.5;
+                                        let obj_cx = object.frame.x_mm + object.frame.width_mm * 0.5;
+                                        if (obj_cx - target_cx).abs() <= snap_tol {
+                                            object.frame.x_mm =
+                                                (target_cx - object.frame.width_mm * 0.5).max(0.0);
+                                            let gx = label_rect.left()
+                                                + ((margin_l + target_cx) * px_per_mm) as f32;
+                                            let mut y = tape_rect.top();
+                                            while y < tape_rect.bottom() {
+                                                let y2 = (y + 5.0).min(tape_rect.bottom());
+                                                painter.line_segment(
+                                                    [egui::pos2(gx, y), egui::pos2(gx, y2)],
+                                                    egui::Stroke::new(1.5, guide_col),
+                                                );
+                                                y += 8.0;
+                                            }
+                                            let badge = egui::Rect::from_center_size(
+                                                egui::pos2(gx, tape_rect.top() - 8.0),
+                                                egui::vec2(46.0, 14.0),
                                             );
-                                            y += 8.0;
+                                            painter.rect_filled(badge, 3.0, guide_col);
+                                            painter.text(
+                                                badge.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                "Center",
+                                                egui::FontId::proportional(9.5),
+                                                egui::Color32::from_rgb(0x0b, 0x15, 0x1a),
+                                            );
                                         }
-                                        let badge = egui::Rect::from_center_size(
-                                            egui::pos2(gx, tape_rect.top() - 8.0),
-                                            egui::vec2(46.0, 14.0),
-                                        );
-                                        painter.rect_filled(badge, 3.0, guide_col);
-                                        painter.text(
-                                            badge.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            "Center",
-                                            egui::FontId::proportional(9.5),
-                                            egui::Color32::from_rgb(0x0b, 0x15, 0x1a),
-                                        );
                                     }
 
                                     // Snap vertical center to middle of printable tape height.

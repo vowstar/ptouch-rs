@@ -217,6 +217,7 @@ pub fn handle(ui: &egui::Ui, state: &mut AppState, input: Input<'_>) -> bool {
             }
             Gesture::Move {
                 start,
+                selection,
                 clicked,
                 applied,
                 moved,
@@ -251,10 +252,9 @@ pub fn handle(ui: &egui::Ui, state: &mut AppState, input: Input<'_>) -> bool {
                     // Magnetic Snap-to-Center based on combined bounding box width & height.
                     let mut snapped_x = false;
                     let mut snapped_y = false;
-                    let usable_w = state.active_usable_width_mm();
                     let printable_h = state.printable_height_mm();
-                    let target_cx = usable_w * 0.5;
                     let target_cy = printable_h * 0.5;
+                    let mut target_cx = 0.0_f64;
                     if let (Some(guides), Some((min_x, min_y, max_x, max_y))) =
                         (input.center_guides, *initial_bounds)
                     {
@@ -263,13 +263,27 @@ pub fn handle(ui: &egui::Ui, state: &mut AppState, input: Input<'_>) -> bool {
                         let init_cy = (min_y + max_y) * 0.5;
                         let snap_tol = (7.0 / (*scale).max(0.001)).max(0.6);
 
+                        // Use a stationary horizontal reference so dragging on an Auto-width
+                        // label cannot oscillate as the label length changes with the group.
+                        let stable_usable_w = if state.manual_width_mm.is_some() {
+                            Some(state.active_usable_width_mm())
+                        } else {
+                            let other_right = (0..state.elements.len())
+                                .filter(|i| !selection.contains(i))
+                                .filter_map(|i| state.element_rect_mm(i))
+                                .map(|(x, _, w, _)| x + w)
+                                .fold(0.0_f64, f64::max);
+                            (other_right > combined_w + 0.5).then_some(other_right)
+                        };
+
                         let cand_cx = init_cx + f64::from(total.x);
-                        if (state.manual_width_mm.is_some() || usable_w > combined_w + 0.5)
-                            && (cand_cx - target_cx).abs() <= snap_tol
-                        {
-                            let snapped_dx = (target_cx - init_cx).max(-min_x);
-                            total.x = snapped_dx as f32;
-                            snapped_x = true;
+                        if let Some(usable_w) = stable_usable_w {
+                            target_cx = usable_w * 0.5;
+                            if (cand_cx - target_cx).abs() <= snap_tol {
+                                let snapped_dx = (target_cx - init_cx).max(-min_x);
+                                total.x = snapped_dx as f32;
+                                snapped_x = true;
+                            }
                         }
 
                         let cand_cy = init_cy + f64::from(total.y);
