@@ -233,6 +233,8 @@ pub struct AppState {
     pub available_fonts: Vec<String>,
     /// The rendered preview bitmap (1-bit).
     pub preview_bitmap: Option<LabelBitmap>,
+    /// The 360 dpi feed raster. Editor coordinates remain on the 180 dpi grid.
+    pub high_res_raster: Option<LabelBitmap>,
     /// The preview texture uploaded to the GPU.
     pub preview_texture: Option<egui::TextureHandle>,
     /// Bounds in original print pixels, independent of preview downsampling.
@@ -353,6 +355,7 @@ impl Default for AppState {
             overall_flip_v: false,
             available_fonts: Vec::new(),
             preview_bitmap: None,
+            high_res_raster: None,
             preview_texture: None,
             preview_bounds: Vec::new(),
             preview_content_bounds: Vec::new(),
@@ -1073,6 +1076,16 @@ impl AppState {
             "{phase} object {} · {name}: {consequence}{action}",
             target.element + 1
         ))
+    }
+
+    pub fn bluetooth_high_res(&self) -> bool {
+        self.printer_target.is_bluetooth() && self.print_quality == PrintQuality::HighRes
+    }
+
+    pub fn laminated_tape(&self) -> bool {
+        self.preview_status
+            .as_ref()
+            .is_some_and(|s| s.media_type == 0x01)
     }
 
     pub fn target_dpi(&self) -> u16 {

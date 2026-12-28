@@ -122,7 +122,7 @@ struct PrintArgs {
     allow_missing: bool,
 
     /// Print one uncorrected 75 mm calibration strip. Use top and bottom separately.
-    #[arg(long, value_enum, conflicts_with_all = ["layout", "text", "image", "range", "flip_h", "flip_v", "calibration", "offset_mm", "chain", "cut", "pad", "copies", "quality"])]
+    #[arg(long, value_enum, conflicts_with_all = ["layout", "text", "image", "range", "flip_h", "flip_v", "calibration", "offset_mm", "chain", "cut", "pad", "copies"])]
     vernier: Option<StripArg>,
 
     /// Print an image file
@@ -389,6 +389,7 @@ impl CliDevice {
                     args,
                     device.supports_chain(),
                     device.supports_precut(),
+                    device.flags().contains(DeviceFlags::HOST_CUT_MODE),
                 )?;
                 device.set_job_timeout(timeout)?;
                 device.init()
@@ -423,6 +424,15 @@ impl CliDevice {
         }
     }
 
+    fn dpi(&self) -> u16 {
+        match self {
+            Self::Network(device, _) => device.info().dpi,
+            Self::Usb(device) => device.device_info().dpi,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Bluetooth(device) => device.dpi(),
+        }
+    }
+
     fn raster_width_px(&self) -> u16 {
         match self {
             Self::Network(device, _) => device.info().raster_width_px,
@@ -454,7 +464,7 @@ impl PrintArgs {
 
 /// Operations used by label output, separate from discovery and connection setup.
 trait PrintDevice {
-    fn dpi(&self) -> u16;
+    fn feed_dpi(&self, args: &PrintArgs) -> u16;
     fn supports_chain(&self) -> bool;
     fn print_raster(
         &mut self,
@@ -465,12 +475,17 @@ trait PrintDevice {
 }
 
 impl PrintDevice for CliDevice {
-    fn dpi(&self) -> u16 {
-        match self {
-            Self::Network(device, _) => device.info().dpi,
-            Self::Usb(device) => device.device_info().dpi,
+    fn feed_dpi(&self, args: &PrintArgs) -> u16 {
+        let flags = match self {
+            Self::Network(..) => DeviceFlags::empty(),
+            Self::Usb(device) => device.device_info().flags,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Bluetooth(device) => device.dpi(),
+            Self::Bluetooth(device) => device.flags(),
+        };
+        if args.quality == QualityArg::High && flags.contains(DeviceFlags::HOST_CUT_MODE) {
+            360
+        } else {
+            self.dpi()
         }
     }
 
@@ -1054,7 +1069,7 @@ fn execute_print(args: &PrintArgs, ignored: &[String]) -> Result<(), Box<dyn std
     // macOS supports one Bluetooth profile and can reject its options before connecting.
     #[cfg(target_os = "macos")]
     if args.bluetooth.is_some() {
-        validate_bluetooth_print_options(args, false, false)?;
+        validate_bluetooth_print_options(args, false, false, false)?;
     }
 
     if let Some(layout_path) = args.layout.as_deref() {
@@ -1111,6 +1126,10 @@ fn execute_print(args: &PrintArgs, ignored: &[String]) -> Result<(), Box<dyn std
         };
 
     let dpi = device.as_ref().map_or(180, |dev| dev.dpi());
+    let feed_dpi = device
+        .as_ref()
+        .filter(|_| args.output.is_none())
+        .map_or(dpi, |dev| dev.feed_dpi(args));
     let bitmap = if let Some(strip) = args.vernier {
         use ptouch_render::vernier::{VernierStrip, render_vernier_strip};
         if !(24..=4096).contains(&print_width) {
@@ -1120,11 +1139,11 @@ fn execute_print(args: &PrintArgs, ignored: &[String]) -> Result<(), Box<dyn std
             StripArg::Top => VernierStrip::TopNormal,
             StripArg::Bottom => VernierStrip::BottomRotated180,
         };
-        render_vernier_strip(strip, print_width, dpi, dpi)
+        render_vernier_strip(strip, print_width, dpi, feed_dpi)
     } else {
-        build_label(args, print_width)?.mirrored(args.flip_h, args.flip_v)
+        build_label(args, print_width, feed_dpi != dpi)?.mirrored(args.flip_h, args.flip_v)
     };
-    emit_label(&bitmap, args, max_px, dpi, device.as_mut())?;
+    emit_label(&bitmap, args, max_px, feed_dpi, device.as_mut())?;
 
     if let Some(dev) = device {
         dev.close()?;
@@ -1179,6 +1198,7 @@ fn validate_bluetooth_print_options(
     args: &PrintArgs,
     supports_chain: bool,
     supports_precut: bool,
+    supports_high_res: bool,
 ) -> Result<(), PtouchError> {
     if args.chain && !supports_chain {
         return Err(PtouchError::UnsupportedOperation(
@@ -1190,9 +1210,10 @@ fn validate_bluetooth_print_options(
             "This printer has a manual cutter (--precut)",
         ));
     }
-    if args.quality != QualityArg::Standard {
+    if args.quality == QualityArg::Draft || (args.quality == QualityArg::High && !supports_high_res)
+    {
         return Err(PtouchError::UnsupportedOperation(
-            "Bluetooth printing supports standard quality only",
+            "This Bluetooth printer does not support the selected quality. Use --quality standard.",
         ));
     }
     Ok(())
@@ -1267,8 +1288,9 @@ fn print_layout(args: &PrintArgs, layout_path: &str) -> Result<(), Box<dyn std::
 
     let (print_width, max_px, mut device) = resolve_layout_target(args, &doc)?;
     let target_dpi = device.as_ref().map_or(doc.dpi, |dev| dev.dpi());
-    let bitmap = render_layout(&doc, print_width, target_dpi)?;
-    emit_label(&bitmap, args, max_px, target_dpi, device.as_mut())?;
+    let feed_dpi = device.as_ref().map_or(target_dpi, |dev| dev.feed_dpi(args));
+    let bitmap = render_layout(&doc, print_width, target_dpi, feed_dpi)?;
+    emit_label(&bitmap, args, max_px, feed_dpi, device.as_mut())?;
 
     if let Some(dev) = device {
         dev.close()?;
@@ -1307,6 +1329,7 @@ fn print_layout_batch(
 
     let (print_width, max_px, mut device) = resolve_layout_target(args, &doc)?;
     let target_dpi = device.as_ref().map_or(doc.dpi, |dev| dev.dpi());
+    let feed_dpi = device.as_ref().map_or(target_dpi, |dev| dev.feed_dpi(args));
 
     let labels = rdr.records().enumerate().map(|(index, record)| {
         let record = record?;
@@ -1314,8 +1337,8 @@ fn print_layout_batch(
         let values = build_row_values(&base, &headers, &row);
         let mut row_doc = doc.clone();
         row_doc.apply_values(&values);
-        let bitmap = render_layout(&row_doc, print_width, target_dpi)?;
-        prepare_output(&bitmap, args, target_dpi)
+        let bitmap = render_layout(&row_doc, print_width, target_dpi, feed_dpi)?;
+        prepare_output(&bitmap, args, feed_dpi)
             .map_err(|error| format!("CSV row {}: {error}", index + 1).into())
     });
     let count = emit_batch(labels, args, max_px, device.as_mut())?;
@@ -1382,15 +1405,19 @@ fn render_layout(
     doc: &LabelDocument,
     print_width: u32,
     target_dpi: u16,
+    feed_dpi: u16,
 ) -> Result<LabelBitmap, Box<dyn std::error::Error>> {
     let mut renderer = TextRenderer::new();
-    let rendered = document::render_document(doc, print_width, target_dpi, &mut renderer)?;
-    for diagnostic in rendered.diagnostics {
+    let (bitmap, diagnostics) = if feed_dpi != target_dpi {
+        ptouch_render::layout::render_high_res(doc.clone(), print_width, &mut renderer)?
+    } else {
+        let rendered = document::render_document(doc, print_width, target_dpi, &mut renderer)?;
+        (rendered.bitmap, rendered.diagnostics)
+    };
+    for diagnostic in diagnostics {
         eprintln!("WARN: {diagnostic}");
     }
-    Ok(rendered
-        .bitmap
-        .ok_or_else(|| PtouchError::SendFailed("layout produced no output".to_string()))?)
+    Ok(bitmap.ok_or_else(|| PtouchError::SendFailed("layout produced no output".to_string()))?)
 }
 
 /// Resolve the print width, max pixels, and optional device for a layout.
@@ -1487,7 +1514,11 @@ fn emit_label(
 fn build_label(
     args: &PrintArgs,
     print_width: u32,
+    high_res: bool,
 ) -> Result<LabelBitmap, Box<dyn std::error::Error>> {
+    // Compose at square pixels, then reduce only the axis across the print head.
+    let scale = if high_res { 2 } else { 1 };
+    let print_width = print_width * scale;
     let mut result: Option<LabelBitmap> = None;
 
     // Render text if provided
@@ -1509,8 +1540,8 @@ fn build_label(
             &lines,
             print_width,
             &args.font,
-            args.size,
-            args.margin,
+            args.size.map(|size| size * scale as f32),
+            args.margin.saturating_mul(scale),
             align,
         )?;
 
@@ -1539,13 +1570,15 @@ fn build_label(
     // Add padding if requested
     if let Some(pad_px) = args.pad {
         debug!("Adding {} px padding", pad_px);
-        let pad = make_padding(print_width, pad_px);
+        let pad = make_padding(print_width, pad_px.saturating_mul(scale));
         result = Some(append_bitmap(result, pad));
     }
 
-    result.ok_or_else(|| {
-        Box::new(PtouchError::SendFailed("No content to render".to_string()))
-            as Box<dyn std::error::Error>
+    let label = result.ok_or_else(|| PtouchError::SendFailed("No content to render".into()))?;
+    Ok(if high_res {
+        label.downsample_vertical_2x(print_width / 2)
+    } else {
+        label
     })
 }
 
@@ -1625,7 +1658,7 @@ fn print_to_device(
         dev.print_raster(&raster_lines, chain_print, args)?;
     }
 
-    let tape_mm = bitmap.width() as f64 / f64::from(dev.dpi()) * 25.4;
+    let tape_mm = bitmap.width() as f64 / f64::from(dev.feed_dpi(args)) * 25.4;
     println!(
         "Printed {} cop{} ({:.1} mm of tape each)",
         total_copies,
@@ -1899,7 +1932,8 @@ mod tests {
                     let mut resolved = document.clone();
                     resolved.apply_values(&BTreeMap::from([("name".into(), "PORT 01".into())]));
                     let full =
-                        render_layout(&resolved, if dpi == 180 { 76 } else { 150 }, dpi).unwrap();
+                        render_layout(&resolved, if dpi == 180 { 76 } else { 150 }, dpi, dpi)
+                            .unwrap();
                     let bounds = OutputRange::new(10.0, 30.0)
                         .unwrap()
                         .pixel_bounds(dpi, full.width())
@@ -2072,7 +2106,7 @@ mod tests {
                 LabelDocument::from_toml_str(&doc.to_toml_string().unwrap()).unwrap();
             resolved.apply_values(&BTreeMap::from([("port".into(), "PORT 01".into())]));
             let expected =
-                render_layout(&resolved, if dpi == 180 { 76 } else { 150 }, dpi).unwrap();
+                render_layout(&resolved, if dpi == 180 { 76 } else { 150 }, dpi, dpi).unwrap();
             let actual = load_export(&output);
             assert_eq!(
                 (actual.width(), actual.height(), actual.data()),
@@ -2517,7 +2551,7 @@ mod tests {
         ]));
         for dpi in [180, 360] {
             let height = u32::from(dpi) / 180 * 76;
-            let cli = render_layout(&doc, height, dpi).unwrap();
+            let cli = render_layout(&doc, height, dpi, dpi).unwrap();
             let shared =
                 document::render_document(&doc, height, dpi, &mut TextRenderer::new()).unwrap();
             let expected = shared.bitmap.unwrap();
@@ -2683,7 +2717,7 @@ mod tests {
         };
         assert_eq!(print.bluetooth.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
         assert_eq!(print.text, ["Hello"]);
-        assert!(validate_bluetooth_print_options(&print, false, false).is_ok());
+        assert!(validate_bluetooth_print_options(&print, false, false, false).is_ok());
     }
 
     #[test]
@@ -2704,9 +2738,9 @@ mod tests {
             "12",
         ]);
         assert_eq!(args.timeout, 12);
-        assert!(validate_bluetooth_print_options(&args, true, true).is_ok());
+        assert!(validate_bluetooth_print_options(&args, true, true, false).is_ok());
         let draft = batch_args(&["--quality", "draft"]);
-        assert!(validate_bluetooth_print_options(&draft, true, true).is_err());
+        assert!(validate_bluetooth_print_options(&draft, true, true, false).is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -2729,6 +2763,17 @@ mod tests {
     }
 
     #[test]
+    fn e560bt_high_resolution_uses_twice_the_feed_columns() {
+        let args = batch_args(&["--quality", "high", "--pad", "9", "--size", "34", "Test"]);
+        assert!(validate_bluetooth_print_options(&args, true, true, true).is_ok());
+        assert!(validate_bluetooth_print_options(&args, true, true, false).is_err());
+        let standard = build_label(&args, 76, false).unwrap();
+        let fine = build_label(&args, 76, true).unwrap();
+        assert_eq!(fine.height(), standard.height());
+        assert!(fine.width().abs_diff(2 * standard.width()) <= 2);
+    }
+
+    #[test]
     fn manual_bluetooth_printers_reject_unsupported_options() {
         for option in ["--chain", "--precut", "--quality=high"] {
             let cli = Cli::try_parse_from([
@@ -2745,7 +2790,7 @@ mod tests {
             };
             assert!(
                 matches!(
-                    validate_bluetooth_print_options(&print, false, false),
+                    validate_bluetooth_print_options(&print, false, false, false),
                     Err(PtouchError::UnsupportedOperation(_))
                 ),
                 "option was unexpectedly accepted: {option}"
@@ -2861,7 +2906,7 @@ mod tests {
     }
 
     impl PrintDevice for RecordingPrinter {
-        fn dpi(&self) -> u16 {
+        fn feed_dpi(&self, _args: &PrintArgs) -> u16 {
             180
         }
 
@@ -2942,7 +2987,7 @@ mod tests {
                         rotation = 0.0"#,
                 )?;
                 doc.apply_values(&BTreeMap::from([("name".into(), record[0].into())]));
-                render_layout(&doc, 76, 180)
+                render_layout(&doc, 76, 180, 180)
             })
     }
 

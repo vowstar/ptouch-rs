@@ -24,12 +24,21 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &mut AppState) {
         ui.separator();
 
         // Label dimensions
-        if let Some(ref bmp) = state.preview_bitmap {
+        if let Some(bmp) = state
+            .high_res_raster
+            .as_ref()
+            .or(state.preview_bitmap.as_ref())
+        {
+            let feed_dpi = if state.high_res_raster.is_some() {
+                360
+            } else {
+                state.target_dpi()
+            };
             ui.label(format!(
                 "{}x{} px | {:.1} mm long",
                 bmp.width(),
                 bmp.height(),
-                f64::from(bmp.width()) * 25.4 / f64::from(state.target_dpi())
+                f64::from(bmp.width()) * 25.4 / f64::from(feed_dpi)
             ));
         } else {
             ui.label("-- x -- px");

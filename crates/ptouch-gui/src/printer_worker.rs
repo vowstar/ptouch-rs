@@ -364,7 +364,7 @@ fn do_print(
         }
         #[cfg(target_os = "linux")]
         PrinterTarget::Bluetooth { address, .. } => {
-            linux::print(address, raster_lines, preview_status)
+            linux::print(address, raster_lines, preview_status, opts)
         }
         #[cfg(target_os = "macos")]
         PrinterTarget::Bluetooth { address, .. } => print_bluetooth(address, raster_lines)

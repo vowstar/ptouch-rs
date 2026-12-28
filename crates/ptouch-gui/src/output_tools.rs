@@ -68,14 +68,44 @@ pub fn prepare(state: &AppState, calibrated: bool) -> Result<Cow<'_, LabelBitmap
         .preview_bitmap
         .as_ref()
         .ok_or("The label has no printable pixels.")?;
-    let range = state.output_range.range().map_err(|e| e.to_string())?;
-    let cropped =
-        apply_output_range(bitmap, state.target_dpi(), range).map_err(|e| e.to_string())?;
+    prepare_bitmap(state, bitmap, state.target_dpi(), calibrated)
+}
+
+/// The range and calibration are physical lengths along the feed axis.
+pub fn prepare_print(state: &AppState) -> Result<Cow<'_, LabelBitmap>, String> {
+    if state.bluetooth_high_res() {
+        let raster = state
+            .high_res_raster
+            .as_ref()
+            .ok_or("Updating high-resolution preview.")?;
+        prepare_bitmap(state, raster, 360, true)
+    } else {
+        prepare(state, true)
+    }
+}
+
+fn prepare_bitmap<'a>(
+    state: &AppState,
+    bitmap: &'a LabelBitmap,
+    feed_dpi: u16,
+    calibrated: bool,
+) -> Result<Cow<'a, LabelBitmap>, String> {
+    let mut range = state.output_range.range().map_err(|e| e.to_string())?;
+    // The automatic End value is the right edge on the editor grid. Rounding
+    // at 360 dpi can put that same edge a column earlier or later.
+    if feed_dpi != state.target_dpi()
+        && let (Some(selection), Some(preview)) = (range, &state.preview_bitmap)
+        && selection.end_mm() == f64::from(preview.width()) * 25.4 / f64::from(state.target_dpi())
+    {
+        let end = f64::from(bitmap.width()) * 25.4 / f64::from(feed_dpi);
+        range = Some(OutputRange::new(selection.start_mm(), end).map_err(|e| e.to_string())?);
+    }
+    let cropped = apply_output_range(bitmap, feed_dpi, range).map_err(|e| e.to_string())?;
     if calibrated {
         let offset = state
             .calibration_enabled
             .then_some(state.calibration.offset_mm);
-        apply_calibration(&cropped, state.target_dpi(), offset)
+        apply_calibration(&cropped, feed_dpi, offset)
             .map(Cow::Owned)
             .map_err(|e| e.to_string())
     } else {
@@ -231,6 +261,20 @@ mod tests {
         state.output_range.start_mm = 10.0;
         state.output_range.end_mm = 20.0;
         state
+    }
+
+    #[test]
+    fn high_resolution_range_keeps_the_right_edge_across_rounding() {
+        let mut state = state(180);
+        state.output_range = OutputSelection::default();
+        state
+            .output_range
+            .enable(state.preview_bitmap.as_ref(), 180);
+        for width in [599, 600, 601] {
+            let raster = LabelBitmap::new(width, 12);
+            let selected = prepare_bitmap(&state, &raster, 360, false).unwrap();
+            assert_eq!(selected.width(), width);
+        }
     }
 
     #[test]

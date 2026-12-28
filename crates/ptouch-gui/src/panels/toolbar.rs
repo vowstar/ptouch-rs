@@ -453,7 +453,7 @@ pub(crate) fn submit(state: &mut AppState, network_job: NetworkJob) {
     if !state.printer_ready_for_output() || state.needs_rerender {
         return;
     }
-    let output = match crate::output_tools::prepare(state, true) {
+    let output = match crate::output_tools::prepare_print(state) {
         Ok(output) => output,
         Err(error) => {
             state.status_message = error.to_string();
@@ -478,9 +478,16 @@ pub(super) fn print_vernier(state: &mut AppState, strip: ptouch_render::vernier:
         return;
     }
     let dpi = state.target_dpi();
-    let output = ptouch_render::vernier::render_vernier_strip(strip, state.tape_width_px, dpi, dpi);
+    let feed = if state.bluetooth_high_res() { 360 } else { dpi };
+    let output =
+        ptouch_render::vernier::render_vernier_strip(strip, state.tape_width_px, dpi, feed);
     let options = ptouch_core::protocol::JobOptions {
         media_width: state.tape_width_mm,
+        quality: if state.bluetooth_high_res() {
+            ptouch_core::PrintQuality::HighRes
+        } else {
+            ptouch_core::PrintQuality::Standard
+        },
         ..Default::default()
     };
     let raster_lines = raster::bitmap_to_raster_lines(&output, state.printer_max_px);

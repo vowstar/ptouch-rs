@@ -223,6 +223,36 @@ pub fn render_document(
     render_document_with_width(doc, tape_width_px, target_dpi, renderer, None)
 }
 
+/// Render a PT-E560BT label at 360 dpi along the tape and 180 dpi across it.
+/// Only legacy dimensions are stored in dots. Physical objects scale with DPI.
+pub fn render_high_res(
+    mut document: LabelDocument,
+    printable_dots: u32,
+    renderer: &mut TextRenderer,
+) -> Result<(Option<LabelBitmap>, Vec<String>)> {
+    document.font_margin = document.font_margin.saturating_mul(2);
+    for element in &mut document.elements {
+        match element {
+            LabelElement::Text {
+                text_box: None,
+                font_size: Some(pixels),
+                ..
+            } => *pixels *= 2.0,
+            LabelElement::Padding { pixels }
+            | LabelElement::Image {
+                target_height: Some(pixels),
+                ..
+            } => *pixels = pixels.saturating_mul(2),
+            _ => {}
+        }
+    }
+    let rendered = render_document(&document, printable_dots.saturating_mul(2), 360, renderer)?;
+    let raster = rendered
+        .bitmap
+        .map(|bitmap| bitmap.downsample_vertical_2x(printable_dots));
+    Ok((raster, rendered.diagnostics))
+}
+
 /// Render a document with an optional explicit manual label width in millimeters.
 ///
 /// When `manual_width_mm` is `Some(mm)`, the output bitmap uses that exact

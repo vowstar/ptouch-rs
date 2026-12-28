@@ -90,6 +90,7 @@ impl PtouchApp {
     /// Re-render the preview bitmap from the current element list.
     pub fn update_preview(&mut self, ctx: &egui::Context) {
         self.state.needs_rerender = false;
+        self.state.high_res_raster = None;
 
         let mut resolved = self.state.document();
         if let Err(error) = resolved
@@ -111,12 +112,24 @@ impl PtouchApp {
             return;
         }
 
-        let result = match ptouch_render::document::render_document(
-            &self.state.document(),
+        let document = self.state.document();
+        let rendered = ptouch_render::document::render_document(
+            &document,
             self.state.tape_width_px,
             self.state.target_dpi(),
             &mut self.renderer,
-        ) {
+        );
+        let result = match rendered.and_then(|mut result| {
+            if self.state.bluetooth_high_res() && result.bitmap.is_some() {
+                (self.state.high_res_raster, result.diagnostics) =
+                    ptouch_render::layout::render_high_res(
+                        document,
+                        self.state.tape_width_px,
+                        &mut self.renderer,
+                    )?;
+            }
+            Ok(result)
+        }) {
             Ok(result) => {
                 if self.state.status_message.starts_with("Render error:") {
                     self.state.status_message = "Preview updated".to_string();
@@ -137,7 +150,10 @@ impl PtouchApp {
         };
 
         if let Some(ref bitmap) = result {
-            let rgba = bitmap.to_rgba_image();
+            let rgba = match &self.state.high_res_raster {
+                Some(raster) => raster.to_rgba_image_stretched_y(2),
+                None => bitmap.to_rgba_image(),
+            };
             let max_side = ctx.input(|i| i.max_texture_side);
 
             let rgba = if rgba.width() as usize > max_side || rgba.height() as usize > max_side {
@@ -239,6 +255,9 @@ impl PtouchApp {
                             .is_modified(&self.state.document());
                     let old_dpi = self.state.target_dpi();
                     let old_width_mm = self.state.tape_width_mm;
+                    if self.state.connecting && self.state.printer_target.is_bluetooth() {
+                        self.state.status_message = format!("Connected to {model_name}");
+                    }
                     self.state.printer_connected = true;
                     self.state.preview_status = preview_status;
                     self.state.printer_device = None;
@@ -251,7 +270,13 @@ impl PtouchApp {
                     self.state.printer_quality_modes = quality_modes;
                     // A stale non-standard quality from a previous printer
                     // would make every print fail with the selector hidden.
-                    if !quality_modes {
+                    if !quality_modes
+                        || (self.state.printer_target.is_bluetooth()
+                            && !self.state.laminated_tape())
+                    {
+                        if self.state.bluetooth_high_res() {
+                            self.state.needs_rerender = true;
+                        }
                         self.state.print_quality = ptouch_core::protocol::PrintQuality::Standard;
                     }
                     let width = if media_width == 4 {

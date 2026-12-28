@@ -58,7 +58,7 @@ fn connection(info: PrinterInfo) -> Result<PrinterResponse, String> {
         media_type: status.media_type_name().into(),
         max_px: info.raster_width_px,
         dpi: info.dpi,
-        quality_modes: false,
+        quality_modes: info.model_name == "PT-E560BT",
         tape_width_px,
         preview_status: Some(status),
     })
@@ -68,12 +68,13 @@ pub(super) fn print(
     address: &str,
     lines: &[Vec<u8>],
     expected: Option<&PrinterStatus>,
+    options: ptouch_core::protocol::JobOptions,
 ) -> Result<PrintOutcome, PrintFailure> {
     let expected =
         expected.ok_or_else(|| PrintFailure::before_print("Refresh before printing."))?;
     let mut printer = open(address).map_err(PrintFailure::before_print)?;
     printer.init().map_err(PrintFailure::before_print)?;
-    let result = match printer.print_raster_for_tape(lines, expected) {
+    let result = match printer.print_raster_job(lines, Some(expected), options) {
         Ok(()) => Ok(PrintOutcome::Completed),
         Err(PtouchError::CompletionUnknown) => Ok(PrintOutcome::SubmittedUnconfirmed),
         Err(error) => Err(PrintFailure {
@@ -125,7 +126,7 @@ mod tests {
             );
         }
         assert!(poll("bad address").is_err());
-        let failure = print("bad address", &[], None).unwrap_err();
+        let failure = print("bad address", &[], None, Default::default()).unwrap_err();
         assert!(!failure.needs_check && failure.message.contains("Refresh"));
     }
 }

@@ -151,6 +151,32 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
         state.request_printer_status();
         info!("Manual printer refresh requested");
     }
+
+    if state.printer_quality_modes && state.printer_target.is_bluetooth() {
+        let before = state.print_quality;
+        let laminated = state.laminated_tape();
+        ui.label("Print quality (dpi)");
+        ui.radio_value(
+            &mut state.print_quality,
+            PrintQuality::Standard,
+            "Standard  180 × 180",
+        );
+        ui.add_enabled_ui(laminated, |ui| {
+            ui.radio_value(
+                &mut state.print_quality,
+                PrintQuality::HighRes,
+                "High  180 × 360",
+            );
+        });
+        if !laminated {
+            ui.label("For High, load laminated tape and click Refresh.");
+        } else if state.bluetooth_high_res() {
+            ui.small("Finer detail along the tape. Label size stays the same.");
+        }
+        if before != state.print_quality {
+            state.needs_rerender = true;
+        }
+    }
 }
 
 fn show_network(ui: &mut egui::Ui, state: &mut AppState) {
@@ -333,7 +359,11 @@ fn show_tape_section(ui: &mut egui::Ui, state: &mut AppState) {
     } else {
         "design"
     };
-    ui.label(format!("Preview: {} DPI ({source})", state.target_dpi()));
+    if state.bluetooth_high_res() {
+        ui.label("Preview: 180 × 360 dpi");
+    } else {
+        ui.label(format!("Preview: {} DPI ({source})", state.target_dpi()));
+    }
     ui.small(format!("Printable height: {:.2} mm", state.printable_height_mm()))
         .on_hover_text("The printable area is narrower than the nominal tape. Layout Y coordinates start at its top edge.");
     if !state.printer_connected
@@ -371,7 +401,7 @@ fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
         });
     }
 
-    if state.printer_quality_modes {
+    if state.printer_quality_modes && !state.printer_target.is_bluetooth() {
         let quality_label = |q: PrintQuality| match q {
             PrintQuality::Standard => "Standard",
             PrintQuality::HighRes => "High resolution",
@@ -403,7 +433,7 @@ fn show_calibration(ui: &mut egui::Ui, state: &mut AppState) {
         ui.add_enabled_ui(!state.is_printer_busy(), |ui| {
             ui.collapsing("Measure with two strips", |ui| {
                 use ptouch_render::vernier::{VernierStrip, mm_to_vernier_units, vernier_units_to_mm};
-                ui.small("Use the same tape and cut settings. Each button prints one 75 mm strip at standard quality without correction.");
+                ui.small("Use the same tape for both strips. Each button prints 75 mm without correction.");
                 let ready = state.printer_ready_for_output() && (24..=4096).contains(&state.tape_width_px);
                 ui.horizontal_wrapped(|ui| {
                     for (label, strip) in [("Print top", VernierStrip::TopNormal), ("Print bottom", VernierStrip::BottomRotated180)] {
