@@ -51,8 +51,21 @@ pub fn save(state: &mut AppState, kind: SaveKind) -> bool {
 
 pub fn save_to(state: &mut AppState, kind: SaveKind, selected: Option<&Path>) -> bool {
     let document = state.document();
-    match state.document_session.save(kind, selected, &document) {
+    state.project.sync(&document);
+    let result = if state.project.labels.is_empty() {
+        state.document_session.save(kind, selected, &document)
+    } else {
+        state.document_session.save_project(
+            kind,
+            selected,
+            &document,
+            &state.project.labels,
+            state.project.active,
+        )
+    };
+    match result {
         Ok(Some(path)) => {
+            state.project.saved(&document);
             state.recent_files.remember(&path);
             set_file_status(state, "Saved", &path);
             true
@@ -92,10 +105,19 @@ pub fn open_path(state: &mut AppState, path: &Path) -> Result<(), String> {
     {
         return import_lbx_path(state, path);
     }
-    let document = std::fs::read_to_string(path)
-        .map_err(|error| error.to_string())
-        .and_then(|text| LabelDocument::from_toml_str(&text).map_err(|error| error.to_string()))?;
-    crate::panels::toolbar::apply_layout(state, document)?;
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let project = ptouch_render::studio_project::parse_studio_project(&text)?;
+    let standard = project.tracks.len() == 1
+        && project.tracks[0].name == "Label 1"
+        && project.tracks[0].page() == Default::default()
+        && !project.tracks[0].joined_with_next;
+    crate::panels::toolbar::apply_layout(state, project.document)?;
+    state.project = if standard {
+        Default::default()
+    } else {
+        crate::project::Project::open(project.tracks, project.active_track)
+    };
+    state.project.saved(&state.document());
     state
         .document_session
         .opened(path.to_path_buf(), &state.document());
@@ -124,6 +146,7 @@ pub fn import_lbx_path(state: &mut AppState, path: &Path) -> Result<(), String> 
         ));
     }
     crate::panels::toolbar::apply_layout(state, result.document)?;
+    state.project = Default::default();
     state.document_session.reset(&state.document());
     state.file_baseline_pending = false;
     state.history = Default::default();
@@ -157,6 +180,7 @@ pub fn new_document(state: &mut AppState) {
     state.select_canvas_target(None);
     state.selection.clear();
     crate::output_tools::reset(state);
+    state.project = Default::default();
     state.document_session.reset(&state.document());
     state.file_baseline_pending = false;
     state.history = Default::default();
@@ -170,6 +194,7 @@ pub fn finish_open(state: &mut AppState) {
         state.file_baseline_pending = false;
         if let Some(path) = state.document_session.current_path().map(Path::to_path_buf) {
             state.document_session.opened(path, &state.document());
+            state.project.saved(&state.document());
         }
     }
 }
@@ -326,7 +351,7 @@ fn open_or_report(state: &mut AppState, path: &Path) {
 
 #[cfg(test)]
 pub fn window_title(state: &AppState) -> String {
-    title_with_modified(state, state.document_session.is_modified(&state.document()))
+    title_with_modified(state, state.file_modified())
 }
 
 fn title_with_modified(state: &AppState, is_modified: bool) -> String {
@@ -364,7 +389,7 @@ fn is_modified(ctx: &egui::Context, state: &AppState) -> bool {
     {
         return modified;
     }
-    let modified = state.document_session.is_modified(&state.document());
+    let modified = state.file_modified();
     ctx.data_mut(|data| data.insert_temp(key, (revision.0, revision.1, modified)));
     modified
 }
@@ -386,7 +411,7 @@ mod output_range_tests {
         assert!(state.selected_indices().is_empty());
         assert!(state.elements.is_empty());
         assert!(!state.history.can_undo());
-        assert!(!state.document_session.is_modified(&state.document()));
+        assert!(!state.file_modified());
     }
 
     #[test]

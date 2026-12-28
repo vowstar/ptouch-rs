@@ -27,6 +27,7 @@ mod positioning;
 #[cfg(test)]
 mod positioning_tests;
 mod printer_worker;
+mod project;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod query_process;
 mod recent_files;
