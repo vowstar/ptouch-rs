@@ -182,7 +182,7 @@ impl BluetoothDevice {
     /// A failed job is never automatically resubmitted. After a communication
     /// failure, inspect the printer before submitting another label.
     pub fn print_raster(&mut self, lines: &[Vec<u8>]) -> Result<()> {
-        self.print_raster_with_options(lines, false, false, false, false, PrintQuality::Standard)
+        self.print_raster_with_options(lines, false, false, PrintQuality::Standard)
     }
 
     /// Print one label with the default finishing on the tape used for a preview.
@@ -243,13 +243,11 @@ impl BluetoothDevice {
         lines: &[Vec<u8>],
         chain_print: bool,
         precut: bool,
-        half_cut: bool,
-        special_tape: bool,
         quality: PrintQuality,
     ) -> Result<()> {
         self.check_raster(lines, None)?;
         self.session
-            .print_raster(lines, chain_print, precut, half_cut, special_tape, quality)
+            .print_raster(lines, chain_print, precut, false, false, quality)
     }
 
     fn check_raster(&mut self, lines: &[Vec<u8>], expected: Option<&PrinterStatus>) -> Result<()> {

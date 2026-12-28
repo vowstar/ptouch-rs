@@ -362,24 +362,24 @@ impl PtouchDevice {
                 error => Err(error),
             })
     }
+    /// Print using all supported finishing and quality options.
+    pub fn print_raster_job(
+        &mut self,
+        lines: &[Vec<u8>],
+        opts: protocol::JobOptions,
+    ) -> Result<()> {
+        self.session.print_raster_with_job_options(lines, opts)
+    }
     /// Submit a job and distinguish physical completion from an unconfirmed send.
     pub fn print_raster_outcome(
         &mut self,
         lines: &[Vec<u8>],
         chain_print: bool,
         precut: bool,
-        half_cut: bool,
-        special_tape: bool,
         quality: protocol::PrintQuality,
     ) -> Result<crate::PrintOutcome> {
-        self.session.print_raster_outcome(
-            lines,
-            chain_print,
-            precut,
-            half_cut,
-            special_tape,
-            quality,
-        )
+        self.session
+            .print_raster_outcome(lines, chain_print, precut, false, false, quality)
     }
     /// Request and read the printer status.
     pub fn get_status(&mut self) -> Result<&PrinterStatus> {
@@ -391,12 +391,10 @@ impl PtouchDevice {
         lines: &[Vec<u8>],
         chain_print: bool,
         precut: bool,
-        half_cut: bool,
-        special_tape: bool,
         quality: protocol::PrintQuality,
     ) -> Result<()> {
         self.session
-            .print_raster(lines, chain_print, precut, half_cut, special_tape, quality)
+            .print_raster(lines, chain_print, precut, false, false, quality)
     }
     /// Send the precut command for this USB page even if the profile lacks
     /// [`DeviceFlags::HAS_PRECUT`]. Use only on an explicit user request.

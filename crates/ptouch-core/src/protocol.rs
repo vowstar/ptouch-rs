@@ -388,12 +388,12 @@ pub fn rasterline_blank(max_px: u16) -> Vec<u8> {
 /// (such as PT-E560BT) or multi-label print jobs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CutMode {
-    /// Mode 1 (default): half-cut between labels, single full cut after the last label.
-    #[default]
+    /// Mode 1: half-cut between labels, single full cut after the last label.
     HalfCutCoil,
     /// Mode 2: full cut after every label.
     FullCutEach,
     /// Mode 3: continuous strip with no half-cuts between labels and one full cut at the end.
+    #[default]
     ContinuousStrip,
     /// Special tape / no cutting: disables both half-cuts and full cuts (scissors required).
     NoCut,
@@ -408,8 +408,7 @@ pub struct JobOptions {
     pub chain_print: bool,
     /// Request the precut command (only sent if the device supports it).
     pub precut: bool,
-    /// Half-cut between labels instead of a full cut. Only acted on
-    /// by devices using TZE page settings; ignored elsewhere. Unavailable on
+    /// Request half cuts on TZe page or host-controlled devices. Unavailable on
     /// fabric iron-on, heat shrink and non-laminated tapes (Brother manual).
     pub half_cut: bool,
     /// Special tape mode: disables all cutting (ESC i K bit 4). Use for
@@ -498,6 +497,8 @@ pub(crate) fn build_print_page(
 
     let effective_cut_mode = if opts.special_tape {
         CutMode::NoCut
+    } else if opts.half_cut && opts.cut_mode == CutMode::ContinuousStrip {
+        CutMode::HalfCutCoil
     } else {
         opts.cut_mode
     };
@@ -582,7 +583,7 @@ pub(crate) fn build_print_page(
     }
 
     if tze_page {
-        job.push(cmd_precut(opts.precut));
+        job.push(cmd_precut(opts.precut && !opts.special_tape));
         if flags.contains(DeviceFlags::E550W_RASTER) {
             job.push(vec![0x1b, 0x69, 0x41, 1]); // Cut each label when enabled.
         }
@@ -590,7 +591,7 @@ pub(crate) fn build_print_page(
             PrintQuality::Standard,
             opts.special_tape,
             !opts.chain_print,
-            opts.half_cut,
+            opts.half_cut && !opts.special_tape,
         ));
         job.push(vec![0x1b, 0x69, 0x64, 14, 0]); // 180 dpi minimum feed margin.
     } else if flags.contains(DeviceFlags::HAS_PRECUT) && opts.precut {
@@ -757,7 +758,7 @@ mod tests {
             (false, false, 0x08u8), // full cut after the label (default behavior)
             (true, false, 0x0cu8),  // perf (half cut) instead of a full cut
             (false, true, 0x18u8),  // special tape: firmware disables all cutting
-            (true, true, 0x1cu8),   // both bits set; special tape takes precedence
+            (true, true, 0x18u8),   // special tape suppresses the half-cut bit
         ] {
             let job = build_print_job(
                 &[vec![0xff; 16]],
@@ -782,6 +783,7 @@ mod tests {
             flags,
             &JobOptions {
                 media_width: 24,
+                cut_mode: CutMode::HalfCutCoil,
                 ..Default::default()
             },
         );
@@ -847,6 +849,7 @@ mod tests {
         let opts = JobOptions {
             media_width: 24,
             chain_print: true,
+            cut_mode: CutMode::HalfCutCoil,
             ..Default::default()
         };
         let job = build_print_job(&[vec![0x01]], flags, &opts);
@@ -885,6 +888,25 @@ mod tests {
             [0x0c],
             "intermediate rows finalize with 0C so no end-of-page cut fires"
         );
+    }
+
+    #[test]
+    fn e560bt_only_requests_half_cuts_when_selected() {
+        for (half_cut, special_tape, k) in [
+            (false, false, 0x08),
+            (true, false, 0x0c),
+            (false, true, 0x18),
+        ] {
+            let opts = JobOptions {
+                half_cut,
+                special_tape,
+                media_width: 24,
+                ..Default::default()
+            };
+            let job = build_print_job(&[vec![0xff; 16]], crate::device::PT_E560BT.flags, &opts);
+            assert!(job.contains(&vec![0x1b, b'i', b'K', k]));
+            assert!(job.contains(&vec![0x1b, b'i', b'M', if special_tape { 0 } else { 0x40 }]));
+        }
     }
 
     #[test]

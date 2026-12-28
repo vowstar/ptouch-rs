@@ -520,22 +520,6 @@ impl<T: Transport> PrinterSession<T> {
         Ok(self.status.as_ref().unwrap())
     }
 
-    /// Print one label with explicit cut options.
-    ///
-    /// # Arguments
-    /// * `lines` - Raster image data, one byte-slice per line.
-    /// * `chain_print` - If true, don't cut the tape (chain mode).
-    /// * `precut` - If true AND device supports precut, send precut command.
-    /// * `half_cut` - If true, perf-cut between labels instead of a full cut
-    ///   (TZE page-settings devices only; ignored elsewhere).
-    /// * `special_tape` - If true, disable all cutting (scissors-required tapes).
-    /// * `quality` - Print quality mode (device must support non-standard).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PtouchError::NotInitialized`] if [`init`](Self::init) was
-    /// not called, or [`PtouchError::UnsupportedQuality`] if a non-standard
-    /// quality is requested on a device without quality modes.
     /// Print one label using a complete [`protocol::JobOptions`] specification.
     pub fn print_raster_with_job_options(
         &mut self,
@@ -598,6 +582,34 @@ impl<T: Transport> PrinterSession<T> {
             return Err(PtouchError::NotInitialized);
         }
 
+        let host_cut = job_flags.contains(DeviceFlags::HOST_CUT_MODE);
+        let special = opts.special_tape || opts.cut_mode == protocol::CutMode::NoCut;
+        let half = opts.half_cut || opts.cut_mode == protocol::CutMode::HalfCutCoil;
+        if (special && (opts.precut || half)) || (half && opts.precut) {
+            return Err(PtouchError::UnsupportedOperation(
+                "Conflicting cutting options",
+            ));
+        }
+        if (half || special) && !host_cut && !job_flags.uses_tze_page_settings() {
+            return Err(PtouchError::UnsupportedOperation(
+                "This printer cannot apply the selected cutting option",
+            ));
+        }
+        if !host_cut && opts.cut_mode != protocol::CutMode::ContinuousStrip {
+            return Err(PtouchError::UnsupportedOperation(
+                "This printer does not support host cutting modes",
+            ));
+        }
+        if half
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|s| matches!(s.media_type, 0x03 | 0x04 | 0x11 | 0x17))
+        {
+            return Err(PtouchError::UnsupportedOperation(
+                "This tape does not support half cuts",
+            ));
+        }
         if self.profile.flags.uses_tze_page_settings()
             && (lines.len() > 7086 || lines.iter().any(|line| line.len() != 16))
         {
@@ -3118,7 +3130,7 @@ mod tests {
                 &[vec![0xFF; 16]],
                 true,
                 false,
-                false,
+                true,
                 false,
                 protocol::PrintQuality::Standard,
             )
@@ -3149,7 +3161,7 @@ mod tests {
                 &[vec![0xAA; 16]],
                 false,
                 false,
-                false,
+                true,
                 false,
                 protocol::PrintQuality::Standard,
             )

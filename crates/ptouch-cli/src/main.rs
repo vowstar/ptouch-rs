@@ -85,7 +85,7 @@ struct PrintArgs {
     #[arg(long, value_name = "INSTANCE_ID", conflicts_with_all = ["bluetooth", "usb"])]
     usbprint: Option<String>,
 
-    /// Print to a paired PT-P710BT or PT-D610BT on Linux, or PT-P300BT on macOS
+    /// Print to a paired PT-P710BT, PT-D610BT or PT-E560BT on Linux, or PT-P300BT on macOS
     #[arg(long, value_name = "ADDRESS")]
     bluetooth: Option<String>,
 
@@ -199,11 +199,11 @@ struct PrintArgs {
     /// Half-cut between labels (keep backing intact) on PT-P900W Wi-Fi and
     /// TZe page-settings printers (PT-E560BT / PT-P710BT / PT-E550W class).
     /// Unavailable on fabric iron-on, heat shrink, and non-laminated tapes.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "precut")]
     half_cut: bool,
 
-    /// Special tape mode: disable all cutting (tapes that need scissors)
-    #[arg(long)]
+    /// Disable cutting on supported USB or Bluetooth printers for tapes that need scissors
+    #[arg(long, conflicts_with_all = ["network", "precut", "half_cut"])]
     special_tape: bool,
 
     /// Print quality (high and draft need a printer with quality modes)
@@ -489,23 +489,25 @@ impl PrintDevice for CliDevice {
         let precut = args.precut;
         let half_cut = args.half_cut;
         let special_tape = args.special_tape;
+        let opts = ptouch_core::protocol::JobOptions {
+            chain_print,
+            precut,
+            half_cut,
+            special_tape,
+            quality,
+            ..Default::default()
+        };
         match self {
+            Self::Network(_, _) if special_tape => Err(PtouchError::UnsupportedOperation(
+                "PT-P900W Wi-Fi cannot guarantee disabled cutting",
+            )),
             Self::Network(device, timeout) => device.send_job(lines, args.network_job(), *timeout),
-            Self::Usb(device) if precut && !half_cut && !special_tape => {
+            Self::Usb(device) if precut => {
                 device.print_raster_with_precut(lines, chain_print, quality)
             }
-            Self::Usb(device) => {
-                device.print_raster(lines, chain_print, precut, half_cut, special_tape, quality)
-            }
+            Self::Usb(device) => device.print_raster_job(lines, opts),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::Bluetooth(device) => device.print_raster_with_options(
-                lines,
-                chain_print,
-                precut,
-                half_cut,
-                special_tape,
-                quality,
-            ),
+            Self::Bluetooth(device) => device.print_raster_job(lines, None, opts),
         }
     }
 }
@@ -2543,6 +2545,18 @@ mod tests {
 
     fn print_matches(argv: &[&str]) -> ArgMatches {
         Cli::command().get_matches_from(argv)
+    }
+
+    #[test]
+    fn incompatible_cutter_requests_fail_before_opening_a_printer() {
+        let special = ["ptouch", "print", "--special-tape", "Test"];
+        assert!(Cli::try_parse_from(special).is_ok());
+        for option in ["--network=192.0.2.10", "--precut", "--half-cut"] {
+            assert!(Cli::try_parse_from(special.into_iter().chain([option])).is_err());
+        }
+        assert!(
+            Cli::try_parse_from(["ptouch", "print", "--half-cut", "--precut", "Test"]).is_err()
+        );
     }
 
     #[test]
