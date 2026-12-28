@@ -352,7 +352,10 @@ impl PtouchDevice {
             .map(|()| crate::PrintOutcome::Completed)
             .or_else(|error| match error {
                 PtouchError::CompletionUnknown
-                    if self.session.flags().contains(crate::device::DeviceFlags::E550W_RASTER) =>
+                    if self
+                        .session
+                        .flags()
+                        .contains(crate::device::DeviceFlags::E550W_RASTER) =>
                 {
                     Ok(crate::PrintOutcome::SubmittedUnconfirmed)
                 }

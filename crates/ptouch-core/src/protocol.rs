@@ -801,7 +801,9 @@ mod tests {
         let col = job
             .iter()
             .position(|c| *c == [0x1b, 0x69, 0x43, 0x01, 0xff, 0xff, 0xff]);
-        let d = job.iter().position(|c| *c == [0x1b, 0x69, 0x64, 0x18, 0x00]);
+        let d = job
+            .iter()
+            .position(|c| *c == [0x1b, 0x69, 0x64, 0x18, 0x00]);
         let tiff = job.iter().position(|c| *c == [0x4d, 0x02]);
         assert!(r.is_some(), "ESC i a 01 missing");
         assert!(notif.is_some(), "ESC i ! 00 missing");
@@ -813,9 +815,22 @@ mod tests {
         assert!(col.is_some(), "ESC i C (black color) missing");
         assert!(d.is_some(), "ESC i d margin missing");
         assert!(tiff.is_some(), "M 0x02 TIFF compression missing");
-        assert!(r < notif && notif < m && m < a && a < k && k < p && p < l && l < col && col < d && d < tiff);
+        assert!(
+            r < notif
+                && notif < m
+                && m < a
+                && a < k
+                && k < p
+                && p < l
+                && l < col
+                && col < d
+                && d < tiff
+        );
         assert_eq!(*job.last().unwrap(), [0x1a]);
-        assert!(tiff < Some(job.len() - 1), "mode commands must precede raster/finalize");
+        assert!(
+            tiff < Some(job.len() - 1),
+            "mode commands must precede raster/finalize"
+        );
     }
 
     #[test]
@@ -834,7 +849,7 @@ mod tests {
             chain_print: true,
             ..Default::default()
         };
-        let job = build_print_job(&vec![vec![0x01]], flags, &opts);
+        let job = build_print_job(&[vec![0x01]], flags, &opts);
         assert!(
             job.contains(&vec![0x1b, 0x69, 0x4d, 0x00]),
             "ESC i M 0x00 (auto-cut off) required on intermediate pages — \
