@@ -887,9 +887,44 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                     );
                 }
                 if tg.joined {
-                    // Subtle horizontal dashed trim & join seam between top and bottom strips.
+                    // Show the physical unprintable edge-margin overlap zone (±(tape - printable)/2,
+                    // ~3.0 mm on 24 mm tape) that overlaps over adjacent ink on clear tape or must
+                    // be trimmed away on opaque tape for seamless 2x text alignment.
                     let mid_y = tg.label_rect.center().y;
-                    let seam_col = egui::Color32::from_rgba_unmultiplied(0xe3, 0xa8, 0x3f, 200);
+                    let edge_margin_disp =
+                        ((single_physical_h - single_printable_h) * 0.5).max(0.0) * state.zoom;
+                    let edge_margin_mm = ((physical_mm - single_printable_h / ppm) * 0.5).max(0.0);
+                    if edge_margin_disp > 1.0 {
+                        let overlap_rect = egui::Rect::from_min_max(
+                            egui::pos2(
+                                tg.label_rect.left(),
+                                (mid_y - edge_margin_disp).max(tg.label_rect.top()),
+                            ),
+                            egui::pos2(
+                                tg.label_rect.right(),
+                                (mid_y + edge_margin_disp).min(tg.label_rect.bottom()),
+                            ),
+                        );
+                        painter.rect_filled(
+                            overlap_rect,
+                            0.0,
+                            egui::Color32::from_rgba_unmultiplied(110, 118, 130, 56),
+                        );
+                        let edge_stroke = egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(110, 118, 130, 135),
+                        );
+                        painter.line_segment(
+                            [overlap_rect.left_top(), overlap_rect.right_top()],
+                            edge_stroke,
+                        );
+                        painter.line_segment(
+                            [overlap_rect.left_bottom(), overlap_rect.right_bottom()],
+                            edge_stroke,
+                        );
+                    }
+                    // Subtle horizontal dashed trim & join seam between top and bottom strips.
+                    let seam_col = egui::Color32::from_rgba_unmultiplied(0xe3, 0xa8, 0x3f, 220);
                     let mut x = tg.label_rect.left();
                     while x < tg.label_rect.right() {
                         let x2 = (x + 6.0).min(tg.label_rect.right());
@@ -899,10 +934,17 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                         );
                         x += 10.0;
                     }
-                    painter.text(
+                    let seam_label = if edge_margin_mm >= 0.5 {
+                        format!(
+                            "✂ Join seam · ±{edge_margin_mm:.1} mm overlap margin (trim or use clear tape)"
+                        )
+                    } else {
+                        "✂ Trim & join seam (prints as Top + Bottom strips)".to_string()
+                    };
+                    painter.with_clip_rect(tg.label_rect).text(
                         egui::pos2(tg.label_rect.left() + 6.0, mid_y - 2.0),
                         egui::Align2::LEFT_BOTTOM,
-                        "✂ Trim & join seam (prints as Top + Bottom strips)",
+                        seam_label,
                         egui::FontId::proportional(9.5),
                         seam_col,
                     );
@@ -3382,22 +3424,18 @@ fn paint_active_text_cursor_and_ghost(
     }
 
     if content.is_empty() {
-        let stretch_y = if state.is_high_res_180x360() {
-            2.0
-        } else {
-            1.0
-        };
+        // `preview_bounds` is already in `preview_render_dpi()` pixel coordinates
+        // matching `label_rect` (no extra stretch_y factor).
         let resolved_bound_rect = state
             .preview_bounds
             .iter()
             .find(|b| b.element_index == sel_idx)
             .map(|b| {
                 egui::Rect::from_min_size(
-                    label_rect.min
-                        + egui::vec2(b.x as f32 * state.zoom, b.y as f32 * stretch_y * state.zoom),
+                    label_rect.min + egui::vec2(b.x as f32 * state.zoom, b.y as f32 * state.zoom),
                     egui::vec2(
                         (b.width as f32 * state.zoom).max(2.0),
-                        (b.height as f32 * stretch_y * state.zoom).max(4.0),
+                        (b.height as f32 * state.zoom).max(4.0),
                     ),
                 )
             });
@@ -3470,19 +3508,15 @@ fn paint_active_text_cursor_and_ghost(
         return;
     }
 
-    let stretch_y = if state.is_high_res_180x360() {
-        2.0
-    } else {
-        1.0
-    };
+    // `preview_content_bounds` and `preview_bounds` are already in
+    // `preview_render_dpi()` pixel coordinates matching `label_rect`.
     let quad_opt: Option<[egui::Pos2; 4]> = state
         .preview_content_bounds
         .iter()
         .find(|b| b.element_index == sel_idx)
         .map(|g| {
-            g.corners.map(|[cx, cy]| {
-                label_rect.min + egui::vec2(cx * state.zoom, cy * stretch_y * state.zoom)
-            })
+            g.corners
+                .map(|[cx, cy]| label_rect.min + egui::vec2(cx * state.zoom, cy * state.zoom))
         })
         .or_else(|| {
             state
@@ -3492,13 +3526,10 @@ fn paint_active_text_cursor_and_ghost(
                 .map(|b| {
                     let r = egui::Rect::from_min_size(
                         label_rect.min
-                            + egui::vec2(
-                                b.x as f32 * state.zoom,
-                                b.y as f32 * stretch_y * state.zoom,
-                            ),
+                            + egui::vec2(b.x as f32 * state.zoom, b.y as f32 * state.zoom),
                         egui::vec2(
                             (b.width as f32 * state.zoom).max(2.0),
-                            (b.height as f32 * stretch_y * state.zoom).max(4.0),
+                            (b.height as f32 * state.zoom).max(4.0),
                         ),
                     );
                     [
