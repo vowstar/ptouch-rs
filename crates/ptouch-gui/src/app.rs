@@ -44,7 +44,6 @@ impl PtouchApp {
         smoke_test: bool,
         offline: bool,
         network: Option<std::net::IpAddr>,
-        initial_layout: Option<std::path::PathBuf>,
     ) -> Self {
         crate::graphics::notify_wayland_startup(cc);
         crate::theme::apply(&cc.egui_ctx);
@@ -98,11 +97,6 @@ impl PtouchApp {
         let auto_poll = session_prefs.apply_to(&mut app.state, enable_printer, network);
         if auto_poll {
             app.state.request_printer_status();
-        }
-        if let Some(path) = initial_layout
-            && let Err(error) = crate::file_workflow::open_path(&mut app.state, &path)
-        {
-            app.state.status_message = format!("Cannot open {}: {error}", path.display());
         }
         if std::env::var_os("PTOUCH_GUI_HIGH_RES").is_some()
             && app.state.can_use_quality_modes()

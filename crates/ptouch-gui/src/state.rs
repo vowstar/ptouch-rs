@@ -383,8 +383,7 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
-        let default_font = ptouch_render::font::resolve_installed_family("DejaVu Sans")
-            .unwrap_or_else(|| "DejaVu Sans".into());
+        let default_font = ptouch_render::font::default_latin_family();
         let initial = LabelDocument {
             version: DEFAULT_DOCUMENT_VERSION,
             tape_width_mm: 12,
