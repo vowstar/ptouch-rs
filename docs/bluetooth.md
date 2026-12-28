@@ -22,7 +22,11 @@ The PT-P710BT and PT-D610BT have automatic cutters. The CLI requests a final cut
 Use `--chain` to skip that cut or `--precut` to request a cut before printing.
 See [CSV batches and copies](cli.md#layout-templates-and-batch-printing).
 
-The **PT-E560BT** also uses the Serial Port Profile on Linux. [A contributor](https://github.com/vowstar/ptouch-rs/pull/96) tested consecutive labels on hardware. The CLI and editor use standard quality over Bluetooth. High-resolution output currently requires the Rust API and a raster prepared at 360 dots per inch along the feed direction.
+The **PT-E560BT** also uses the Serial Port Profile on Linux. [A contributor](https://github.com/vowstar/ptouch-rs/pull/96) tested consecutive labels and high resolution on hardware.
+
+For finer detail along the tape, load [laminated tape](https://download.brother.com/welcome/docp100901/cv_pte3e5_eng_raster_100.pdf#page=42) and choose **High (180 × 360 dpi)** under **Connection**. After changing the cassette, click **Refresh**. Standard (180 × 180 dpi) is the default. Both modes use the same label dimensions.
+
+In the CLI, add `--quality high` to the print command. For example, `ptouch print --bluetooth AA:BB:CC:DD:EE:FF --quality high "Panel A"` prints a high-resolution label on the PT-E560BT.
 
 Use `--half-cut` for peelable labels on compatible tape. For tape that needs scissors, use `--special-tape` without `--precut` or `--half-cut`. Try a single label before printing a batch.
 

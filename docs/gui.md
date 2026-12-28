@@ -78,8 +78,9 @@ For fabric iron-on or extra-strength adhesive tapes on the PT-D600, select
 **No cut**, avoid **Feed & Cut** and follow
 [Brother's special tape instructions](https://support.brother.com/g/b/faqend.aspx?c=us&faqid=faqp00001298_004&lang=en&prod=d600eus).
 
-Models with quality modes support high resolution (360 × 720 dpi) and draft (360 × 180 dpi).
-Bluetooth printing uses standard quality.
+Supported USB models offer high resolution (360 × 720 dpi) and draft (360 × 180 dpi).
+
+On Linux, connect a [PT-E560BT over Bluetooth](bluetooth.md#linux) to see **Print quality** below **Refresh**. Choose **Standard** (180 × 180 dpi) or **High** (180 × 360 dpi). High adds detail along the tape without changing label size. If High is unavailable, load laminated tape and click **Refresh**.
 
 ## Print or export a range
 
@@ -104,7 +105,7 @@ blank space. The editor rejects a correction that clips printed content. Correct
 is rounded to the output DPI and moves all label content together. It cannot
 remove a printer's mechanical feed margin.
 
-To measure the correction, expand **Measure with two strips**. Print the top strip and then the bottom strip. Each button sends one uncorrected label at standard quality. Rotate the bottom strip 180 degrees and align the left cut edges. Compare matching values only. Enter the signed reading in **Reading** and check the converted offset in millimeters. Test a label before saving.
+To measure the correction, expand **Measure with two strips**. Print the top strip and then the bottom strip. Each button sends one uncorrected label. On the Bluetooth PT-E560BT, select the same quality for both strips and your labels. Rotate the bottom strip 180 degrees and align the left cut edges. Compare matching values only. Enter the signed reading in **Reading** and check the converted offset in millimeters. Test a label before saving.
 
 Calibration starts disabled and resets when choosing another connection. Save
 named profiles for individual printers and cut modes. **Default** disables the
