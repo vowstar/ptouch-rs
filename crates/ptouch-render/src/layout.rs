@@ -206,7 +206,15 @@ pub fn render_document_with_width(
     renderer: &mut TextRenderer,
     manual_width_mm: Option<f64>,
 ) -> Result<RenderedLabel> {
-    render_document_with_margins(doc, tape_width_px, target_dpi, renderer, manual_width_mm, 0.0, 0.0)
+    render_document_with_margins(
+        doc,
+        tape_width_px,
+        target_dpi,
+        renderer,
+        manual_width_mm,
+        0.0,
+        0.0,
+    )
 }
 
 /// Render a document with optional manual label width and custom left/right
@@ -591,10 +599,14 @@ pub fn render_document_with_margins(
     }
     for rect in &mut bounds {
         if doc.flip_h {
-            rect.x = total_width.saturating_sub(rect.x).saturating_sub(rect.width);
+            rect.x = total_width
+                .saturating_sub(rect.x)
+                .saturating_sub(rect.width);
         }
         if doc.flip_v {
-            rect.y = tape_width_px.saturating_sub(rect.y).saturating_sub(rect.height);
+            rect.y = tape_width_px
+                .saturating_sub(rect.y)
+                .saturating_sub(rect.height);
         }
     }
     for geometry in &mut content_bounds {
@@ -1159,13 +1171,15 @@ fn render_object_content(
             } else {
                 match bitmap {
                     Some(bitmap) => Cow::Borrowed(bitmap),
-                    None if !image_data.is_empty() => Cow::Owned(
-                        image_loader::load_image_from_reader(
+                    None if !image_data.is_empty() => {
+                        Cow::Owned(image_loader::load_image_from_reader(
                             Cursor::new(image_data),
                             &tone.to_load_options(None),
-                        )?,
-                    ),
-                    None => return Err(RenderError::Layout("image object has no image data".into())),
+                        )?)
+                    }
+                    None => {
+                        return Err(RenderError::Layout("image object has no image data".into()));
+                    }
                 }
             };
             let (bitmap, geometry) = render_contained(

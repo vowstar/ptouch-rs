@@ -87,12 +87,7 @@ pub enum MidtoneShadeMode {
 }
 
 impl MidtoneShadeMode {
-    pub const ALL: &'static [Self] = &[
-        Self::Dither,
-        Self::Atkinson,
-        Self::Halftone,
-        Self::Bayer,
-    ];
+    pub const ALL: &'static [Self] = &[Self::Dither, Self::Atkinson, Self::Halftone, Self::Bayer];
 
     pub fn is_default(&self) -> bool {
         *self == Self::Atkinson
@@ -171,10 +166,16 @@ pub struct ImageToneOptions {
     #[serde(default, skip_serializing_if = "MidtoneShadeMode::is_default")]
     pub midtone_shade: MidtoneShadeMode,
     /// Luma values `<= black_clip` lock to solid black ink in `Hybrid` mode.
-    #[serde(default = "default_black_clip", skip_serializing_if = "is_default_black_clip")]
+    #[serde(
+        default = "default_black_clip",
+        skip_serializing_if = "is_default_black_clip"
+    )]
     pub black_clip: u8,
     /// Luma values `>= white_clip` lock to pure white paper in `Hybrid` mode.
-    #[serde(default = "default_white_clip", skip_serializing_if = "is_default_white_clip")]
+    #[serde(
+        default = "default_white_clip",
+        skip_serializing_if = "is_default_white_clip"
+    )]
     pub white_clip: u8,
 }
 
@@ -551,8 +552,10 @@ fn convert_to_layer(
             let l = f32::from(p.0[0]) * a + 255.0 * (1.0 - a);
             matte.put_pixel(x, y, image::Luma([l.round().clamp(0.0, 255.0) as u8]));
         }
-        let resized_gray = image::imageops::resize(&matte, target_w, target_height, FilterType::Triangle);
-        let resized_la = image::imageops::resize(&pixels, target_w, target_height, FilterType::Nearest);
+        let resized_gray =
+            image::imageops::resize(&matte, target_w, target_height, FilterType::Triangle);
+        let resized_la =
+            image::imageops::resize(&pixels, target_w, target_height, FilterType::Nearest);
         let mut cov = LabelBitmap::new(target_w, target_height);
         for (x, y, p) in resized_la.enumerate_pixels() {
             if p.0[1] >= 128 {
@@ -698,9 +701,13 @@ fn binarize_gray(
         BinarizeMode::Atkinson => {
             atkinson_dither(gray, threshold.unwrap_or(128), inverted, mask_ref)
         }
-        BinarizeMode::Halftone => {
-            halftone_screen(gray, threshold.unwrap_or(128), halftone_cell, inverted, mask_ref)
-        }
+        BinarizeMode::Halftone => halftone_screen(
+            gray,
+            threshold.unwrap_or(128),
+            halftone_cell,
+            inverted,
+            mask_ref,
+        ),
         BinarizeMode::Bayer => bayer_dither(gray, threshold.unwrap_or(128), inverted, mask_ref),
         BinarizeMode::Hybrid => unreachable!(),
     }
@@ -984,7 +991,11 @@ fn floyd_steinberg_dither(
         for x in 0..w {
             let idx = y * w + x;
             if let Some(Some(locked_black)) = bg_mask.and_then(|m| m.get(idx)).copied() {
-                let is_fg = if inverted { !locked_black } else { locked_black };
+                let is_fg = if inverted {
+                    !locked_black
+                } else {
+                    locked_black
+                };
                 if is_fg {
                     bmp.set_pixel(x as u32, y as u32, true);
                 }
@@ -1039,7 +1050,11 @@ fn atkinson_dither(
         for x in 0..w {
             let idx = y * w + x;
             if let Some(Some(locked_black)) = bg_mask.and_then(|m| m.get(idx)).copied() {
-                let is_fg = if inverted { !locked_black } else { locked_black };
+                let is_fg = if inverted {
+                    !locked_black
+                } else {
+                    locked_black
+                };
                 if is_fg {
                     bmp.set_pixel(x as u32, y as u32, true);
                 }
@@ -1088,7 +1103,11 @@ fn halftone_screen(
         for x in 0..w {
             let idx = y as usize * w_us + x as usize;
             if let Some(Some(locked_black)) = bg_mask.and_then(|m| m.get(idx)).copied() {
-                let is_fg = if inverted { !locked_black } else { locked_black };
+                let is_fg = if inverted {
+                    !locked_black
+                } else {
+                    locked_black
+                };
                 if is_fg {
                     bmp.set_pixel(x, y, true);
                 }
@@ -1105,9 +1124,8 @@ fn halftone_screen(
             // Classic PostScript Euclidean halftone spot function:
             // circular black dots in highlights, exact 50% checkerboard at midtones,
             // circular white holes in shadows.
-            let spot = 0.5
-                - 0.25
-                    * ((u * std::f32::consts::PI).cos() + (v * std::f32::consts::PI).cos());
+            let spot =
+                0.5 - 0.25 * ((u * std::f32::consts::PI).cos() + (v * std::f32::consts::PI).cos());
             let darkness = 1.0 - luma;
             if darkness > spot && darkness > 0.02 {
                 bmp.set_pixel(x, y, true);
@@ -1125,12 +1143,7 @@ fn bayer_dither(
     inverted: bool,
     bg_mask: Option<&[Option<bool>]>,
 ) -> LabelBitmap {
-    const BAYER4: [[u8; 4]; 4] = [
-        [0, 8, 2, 10],
-        [12, 4, 14, 6],
-        [3, 11, 1, 9],
-        [15, 7, 13, 5],
-    ];
+    const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
     let (w, h) = gray.dimensions();
     let w_us = w as usize;
     let mut bmp = LabelBitmap::new(w, h);
@@ -1139,14 +1152,19 @@ fn bayer_dither(
         for x in 0..w {
             let idx = y as usize * w_us + x as usize;
             if let Some(Some(locked_black)) = bg_mask.and_then(|m| m.get(idx)).copied() {
-                let is_fg = if inverted { !locked_black } else { locked_black };
+                let is_fg = if inverted {
+                    !locked_black
+                } else {
+                    locked_black
+                };
                 if is_fg {
                     bmp.set_pixel(x, y, true);
                 }
                 continue;
             }
             let luma = apply_exposure(gray.get_pixel(x, y).0[0], threshold);
-            let mat = (f32::from(BAYER4[(y & 3) as usize][(x & 3) as usize]) + 0.5) * (255.0 / 16.0);
+            let mat =
+                (f32::from(BAYER4[(y & 3) as usize][(x & 3) as usize]) + 0.5) * (255.0 / 16.0);
             let is_black = luma < mat;
             let is_fg = if inverted { !is_black } else { is_black };
             if is_fg {
@@ -1736,7 +1754,10 @@ mod tests {
         // Raising blackpoint threshold increases black ink density.
         let low = density(&halftone_screen(&mid, 64, 4, false, None));
         let high = density(&halftone_screen(&mid, 200, 4, false, None));
-        assert!(high > low + 0.3, "expected higher threshold to darken: {low} vs {high}");
+        assert!(
+            high > low + 0.3,
+            "expected higher threshold to darken: {low} vs {high}"
+        );
 
         // Clean background detection keeps near-white background 100% spotless even at high exposure!
         let mut with_bg = GrayImage::from_pixel(40, 40, Luma([245u8]));

@@ -316,6 +316,7 @@ fn independent_box_edits_cover_rotations_mirrors_and_every_content_type() {
             bitmap: None,
             preserve_alpha: true,
             coverage: None,
+            tone: Default::default(),
         },
         ObjectContent::Line {
             pattern: Default::default(),

@@ -434,6 +434,7 @@ fn every_content_type_and_multiple_attachments_keep_size_content_and_pixels() {
             bitmap: None,
             preserve_alpha: false,
             coverage: None,
+            tone: Default::default(),
         },
         ObjectContent::Line {
             pattern: StrokePattern {

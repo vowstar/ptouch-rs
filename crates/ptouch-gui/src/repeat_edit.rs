@@ -1025,6 +1025,7 @@ mod tests {
             bitmap: None,
             preserve_alpha: true,
             coverage: None,
+            tone: Default::default(),
         };
         let opts = RepeatOptions {
             total_items: 1000,
@@ -1133,6 +1134,7 @@ mod tests {
             bitmap: None,
             preserve_alpha: true,
             coverage: None,
+            tone: Default::default(),
         };
         for content in [
             image.clone(),
