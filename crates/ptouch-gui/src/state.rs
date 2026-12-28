@@ -173,6 +173,7 @@ pub enum PrinterResponse {
         preview_status: Option<ptouch_core::PrinterStatus>,
     },
     /// Tape cartridge changed before printing; already refreshed to the new media.
+    #[cfg(target_os = "linux")]
     TapeChanged {
         model_name: String,
         media_width: u8,

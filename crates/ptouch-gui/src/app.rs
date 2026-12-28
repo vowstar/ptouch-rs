@@ -412,6 +412,7 @@ impl PtouchApp {
                         false,
                     );
                 }
+                #[cfg(target_os = "linux")]
                 PrinterResponse::TapeChanged {
                     model_name,
                     media_width,
