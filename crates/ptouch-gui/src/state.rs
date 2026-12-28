@@ -182,6 +182,7 @@ pub use crate::scene_edit::LayerMove;
 /// Central application state shared across all panels.
 pub struct AppState {
     pub project: crate::project::Project,
+    pub catalog: Option<crate::catalog::Catalog>,
     pub document_session: crate::document_session::DocumentSession,
     pub pending_file_action: Option<crate::file_workflow::FileAction>,
     pub recent_files: crate::recent_files::RecentFiles,
@@ -325,6 +326,7 @@ impl Default for AppState {
         };
         Self {
             project: Default::default(),
+            catalog: None,
             document_session: crate::document_session::DocumentSession::new(&initial),
             pending_file_action: None,
             recent_files: Default::default(),

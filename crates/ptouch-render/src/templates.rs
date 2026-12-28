@@ -749,11 +749,21 @@ pub fn generate_for_height(
     dpi: u16,
     dots: u32,
 ) -> Result<Vec<LoadedTrack>, String> {
+    generate_with_renderer(template, tape_width_mm, dpi, dots, &mut TextRenderer::new())
+}
+
+/// Reuse the editor's font cache across live previews.
+pub fn generate_with_renderer(
+    template: &LabelTemplate,
+    tape_width_mm: u8,
+    dpi: u16,
+    dots: u32,
+    renderer: &mut TextRenderer,
+) -> Result<Vec<LoadedTrack>, String> {
     if dots == 0 || dpi == 0 {
         return Err("Select a tape and resolution".into());
     }
     let h_mm = f64::from(dots) * 25.4 / f64::from(dpi);
-    let mut renderer = TextRenderer::new();
 
     match template {
         LabelTemplate::WifiQr {
@@ -814,7 +824,7 @@ pub fn generate_for_height(
                 text_h,
                 Some(90.0),
                 &doc,
-                &mut renderer,
+                renderer,
             )?;
             let gap = 2.2;
             txt_obj.frame.x_mm = inset + 0.6 + qr_side + gap;
@@ -903,7 +913,7 @@ pub fn generate_for_height(
                     (inner_h * 0.90).max(3.0),
                     Some(62.0),
                     &doc,
-                    &mut renderer,
+                    renderer,
                 )?;
                 txt_obj.frame.x_mm = inset + 1.0;
                 txt_obj.frame.y_mm = ((h_mm - txt_h) * 0.5).max(0.0);
@@ -1003,7 +1013,7 @@ pub fn generate_for_height(
                 (inner_h * 0.86).max(2.5),
                 Some(max_text_w),
                 &doc,
-                &mut renderer,
+                renderer,
             )?;
             l_obj.frame.x_mm = ((wing_w - lw) * 0.5).max(inset);
             l_obj.frame.y_mm = ((h_mm - lh) * 0.5).max(0.0);
@@ -1015,7 +1025,7 @@ pub fn generate_for_height(
                 (inner_h * 0.86).max(2.5),
                 Some(max_text_w),
                 &doc,
-                &mut renderer,
+                renderer,
             )?;
             let right_origin = wing_w + gap_w;
             r_obj.frame.x_mm = right_origin + ((wing_w - rw) * 0.5).max(inset);
@@ -1089,7 +1099,7 @@ pub fn generate_for_height(
                     row_h * 0.80,
                     Some((usable_w - 2.0).max(6.0)),
                     &doc,
-                    &mut renderer,
+                    renderer,
                 )?;
                 txt_obj.frame.x_mm = ((usable_w - tw) * 0.5).max(0.5);
                 txt_obj.frame.y_mm = y0 + ((row_h - th) * 0.5).max(0.0);
@@ -1201,7 +1211,7 @@ pub fn generate_for_height(
                         target_h.max(2.2),
                         Some(max_cell_w),
                         &doc,
-                        &mut renderer,
+                        renderer,
                     )?;
                     uniform_h = Some(match uniform_h {
                         Some(prev) => prev.min(th),
@@ -1229,7 +1239,7 @@ pub fn generate_for_height(
                         shared_h,
                         Some(max_cell_w),
                         &doc,
-                        &mut renderer,
+                        renderer,
                     )?;
                     txt_obj.frame.x_mm = cell_x + ((pitch - tw) * 0.5).max(0.3);
                     txt_obj.frame.y_mm = ((h_mm - th) * 0.5).max(0.0);
@@ -1324,7 +1334,7 @@ pub fn generate_for_height(
                 (inner_h * 0.90).max(3.0),
                 Some(95.0),
                 &doc,
-                &mut renderer,
+                renderer,
             )?;
             let gap = 2.4;
             txt_obj.frame.x_mm = inset + 1.0 + ico_w + gap;
@@ -1400,7 +1410,7 @@ pub fn generate_for_height(
                 (inner_h * 0.90).max(3.0),
                 Some(65.0),
                 &doc,
-                &mut renderer,
+                renderer,
             )?;
             txt_obj.frame.x_mm = cursor_x;
             txt_obj.frame.y_mm = ((h_mm - th) * 0.5).max(0.0);
@@ -1499,7 +1509,7 @@ pub fn generate_for_height(
                     target_h.max(3.0),
                     Some(65.0),
                     &doc,
-                    &mut renderer,
+                    renderer,
                 )?;
                 let mut cursor_x = inset + 1.0;
                 txt_obj.frame.x_mm = cursor_x;

@@ -1893,6 +1893,13 @@ mod tests {
             let svg = icon.to_svg();
             let bmp = load_image_from_reader(svg.as_bytes(), &opts)
                 .unwrap_or_else(|e| panic!("icon '{}' failed to render: {e}", icon.id));
+            let thumbnail = crate::image_loader::icon_thumbnail(icon).unwrap();
+            assert_eq!(
+                bmp.to_rgba_image(),
+                thumbnail.to_rgba_image(),
+                "{}",
+                icon.id
+            );
             let bmp_ref = &bmp;
             let black = (0..bmp.height())
                 .flat_map(|y| (0..bmp.width()).map(move |x| bmp_ref.get_pixel(x, y)))

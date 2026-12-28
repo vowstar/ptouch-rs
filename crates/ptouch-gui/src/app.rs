@@ -412,6 +412,7 @@ impl PtouchApp {
             .set_selection(self.state.selected_element);
         if ctx.input(|input| input.viewport().close_requested()) && !self.state.close_approved {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.state.catalog = None;
             self.state.network_dialog = None;
             panels::repeat_tools::close(&ctx);
             crate::file_workflow::request(&mut self.state, crate::file_workflow::FileAction::Close);
@@ -428,6 +429,7 @@ impl PtouchApp {
         let mut replayed = false;
         let rich_focused = ctx.memory(|m| m.has_focus(rich_id));
         let file_action = if self.state.network_dialog.is_none()
+            && self.state.catalog.is_none()
             && self.state.pending_file_action.is_none()
             && self.state.file_open_error.is_none()
             && !crate::rich_text_editor::is_composing(&ctx, rich_id)
@@ -439,6 +441,7 @@ impl PtouchApp {
         if self.state.pending_file_action.is_none()
             && self.state.file_open_error.is_none()
             && self.state.network_dialog.is_none()
+            && self.state.catalog.is_none()
             && !panels::repeat_tools::is_open(&ctx)
             && (!ctx.text_edit_focused() || rich_focused)
             && !crate::rich_text_editor::is_composing(&ctx, rich_id)
@@ -538,7 +541,7 @@ impl PtouchApp {
                 });
             });
 
-        if self.state.network_dialog.is_none() {
+        if self.state.network_dialog.is_none() && self.state.catalog.is_none() {
             duplicate_shortcut(&ctx, &mut self.state);
             crate::selection_canvas::shortcuts(&ctx, &mut self.state);
         }
@@ -607,6 +610,7 @@ impl PtouchApp {
         crate::file_workflow::finish_open(&mut self.state);
         panels::repeat_tools::show(&ctx, &mut self.state);
         panels::toolbar::network_dialog(&ctx, &mut self.state);
+        crate::catalog::show(&ctx, &mut self.state, &mut self.renderer);
         if self.state.needs_rerender {
             self.update_preview(&ctx);
         }

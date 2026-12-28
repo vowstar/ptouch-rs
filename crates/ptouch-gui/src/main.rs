@@ -16,6 +16,7 @@ mod alignment;
 mod app;
 mod batch_edit;
 mod canvas_zoom;
+mod catalog;
 mod document_session;
 mod editor_navigation;
 mod file_workflow;
