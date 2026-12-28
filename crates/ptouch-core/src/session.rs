@@ -585,7 +585,7 @@ impl<T: Transport> PrinterSession<T> {
         let host_cut = job_flags.contains(DeviceFlags::HOST_CUT_MODE);
         let special = opts.special_tape || opts.cut_mode == protocol::CutMode::NoCut;
         let half = opts.half_cut || opts.cut_mode == protocol::CutMode::HalfCutCoil;
-        if (special && (opts.precut || half)) || (half && opts.precut) {
+        if special && (opts.precut || half) {
             return Err(PtouchError::UnsupportedOperation(
                 "Conflicting cutting options",
             ));

@@ -775,6 +775,23 @@ mod tests {
     }
 
     #[test]
+    fn tze_precut_and_half_cut_are_independent() {
+        let flags = crate::device::find_device(0x04f9, 0x2060).unwrap().flags;
+        let job = build_print_job(
+            &[vec![0xff; 16]],
+            flags,
+            &JobOptions {
+                media_width: 12,
+                precut: true,
+                half_cut: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(job[2], cmd_precut(true));
+        assert_eq!(job[4], [0x1b, b'i', b'K', 0x0c]);
+    }
+
+    #[test]
     fn host_cut_mode_sends_autocut_and_cut_at_end_before_raster() {
         let flags = crate::device::find_device(0x04f9, 0x2203).unwrap().flags; // PT-E560BT
         assert!(flags.contains(crate::device::DeviceFlags::HOST_CUT_MODE));

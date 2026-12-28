@@ -203,7 +203,7 @@ struct PrintArgs {
     /// Half-cut between labels (keep backing intact) on PT-P900W Wi-Fi and
     /// TZe page-settings printers (PT-E560BT / PT-P710BT / PT-E550W class).
     /// Unavailable on fabric iron-on, heat shrink, and non-laminated tapes.
-    #[arg(long, conflicts_with = "precut")]
+    #[arg(long)]
     half_cut: bool,
 
     /// Disable cutting on supported USB or Bluetooth printers for tapes that need scissors
@@ -502,11 +502,8 @@ impl PrintDevice for CliDevice {
             ..Default::default()
         };
         match self {
-            Self::Network(_, _) if special_tape => Err(PtouchError::UnsupportedOperation(
-                "PT-P900W Wi-Fi cannot guarantee disabled cutting",
-            )),
             Self::Network(device, timeout) => device.send_job(lines, args.network_job(), *timeout),
-            Self::Usb(device) if precut => {
+            Self::Usb(device) if precut && !half_cut => {
                 device.print_raster_with_precut(lines, chain_print, quality)
             }
             Self::Usb(device) => device.print_raster_job(lines, opts),
@@ -2601,9 +2598,7 @@ mod tests {
         for option in ["--network=192.0.2.10", "--precut", "--half-cut"] {
             assert!(Cli::try_parse_from(special.into_iter().chain([option])).is_err());
         }
-        assert!(
-            Cli::try_parse_from(["ptouch", "print", "--half-cut", "--precut", "Test"]).is_err()
-        );
+        assert!(Cli::try_parse_from(["ptouch", "print", "--half-cut", "--precut", "Test"]).is_ok());
     }
 
     #[test]
