@@ -935,11 +935,9 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                         x += 10.0;
                     }
                     let seam_label = if edge_margin_mm >= 0.5 {
-                        format!(
-                            "✂ Join seam · ±{edge_margin_mm:.1} mm overlap margin (trim or use clear tape)"
-                        )
+                        format!("✂ Join seam · ±{edge_margin_mm:.1} mm tape overlap")
                     } else {
-                        "✂ Trim & join seam (prints as Top + Bottom strips)".to_string()
+                        "✂ Join seam (prints as Top + Bottom strips)".to_string()
                     };
                     painter.with_clip_rect(tg.label_rect).text(
                         egui::pos2(tg.label_rect.left() + 6.0, mid_y - 2.0),
