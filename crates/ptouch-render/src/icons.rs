@@ -3,9 +3,7 @@
 
 //! Shared monochrome P-Touch vector icon (SVG) and Unicode symbol catalog.
 //!
-//! Used by both `ptouch-gui` (Symbols & Icons picker) and `ptouch-mcp`
-//! (`ptouch_list_icons` / `ptouch_compose_labels`) so icons are always
-//! razor-sharp at 180 and 360 DPI with a single source of truth.
+//! Embedded SVGs are stored directly in layouts.
 
 /// Symbol & icon filter categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
