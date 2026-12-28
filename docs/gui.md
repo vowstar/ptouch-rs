@@ -17,6 +17,18 @@ Offline previews use the saved design DPI.
 To open a Brother P-touch Editor design, see [Import Brother files](layouts.md#import-brother-files).
 To use a paired printer, see [Bluetooth printing](bluetooth.md).
 
+## Templates and multiple labels
+
+Select the tape width first. Open **Templates** and choose a panel strip, asset tag, serial numbers, cable flag, cable wrap, parts bin, Wi-Fi QR code or warning sign. Change the example values and review the preview. For a panel strip, measure the distance between port centers and set **Pitch**. Long runs split into strips of up to 500 mm with continuous numbering.
+
+**Create** opens editable labels on an empty canvas. **Add** keeps your existing work and appends the new labels. For a project without a template, use **File > Add blank label** or **File > Duplicate label**. Select a tab to edit that label. **Edit label** changes its name, length and margins, or restores the most recently removed label. If a new object extends past a fixed length, increase the length or choose **Use automatic length**.
+
+**Icons** searches 77 embedded vector icons and 196 text symbols. Click an icon to add a scalable image. Click a symbol to append it to selected text or start a new text object. Check the preview for characters your font may lack.
+
+**Save** stores the whole project, including the selected tab. **Print current** and **Export Image** use only that tab. All tabs share a tape width and design DPI. Use **Save As** to keep a copy of an older single-label file. [Project files](layouts.md#layout-format-and-compatibility) require v0.21.0 or later.
+
+A Wi-Fi QR code contains the network password even when the password text is hidden. Share the saved project and printed code only with intended users. Check a sample barcode with your scanner before printing a batch.
+
 ## PT-P900W over Wi-Fi
 
 Experimental since v0.18.0. Connect the printer to a trusted local network

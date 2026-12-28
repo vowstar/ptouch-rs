@@ -41,6 +41,9 @@ ptouch print --layout label.ptl
 # Render a layout to an image without a printer (uses the saved tape width)
 ptouch print --layout label.ptl -o label.png
 
+# Export the second label of a multi-label project
+ptouch print --layout project.ptl --track 2 -o second.png
+
 # Convert a Brother P-touch Editor 5.x .lbx file to a native .ptl layout
 ptouch import label.lbx -o label.ptl
 
@@ -55,6 +58,8 @@ ptouch list
 ```
 
 For device selection, see [USB diagnostics](troubleshooting.md#usb-diagnostics-and-device-selection).
+For a [multi-label project](gui.md#templates-and-multiple-labels), `--layout` uses the tab selected at the last save. Use `--track N` to choose another label, counting from 1. Printing and image export use one label at a time and honor its length and margins.
+
 See [Import Brother files](layouts.md#import-brother-files) for sheet selection and conversion limits.
 
 ## PT-P900W over Wi-Fi

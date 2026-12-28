@@ -54,6 +54,7 @@ The [CLI guide](docs/cli.md) covers images, saved layouts, print options and CSV
 - Arrange text, images, shapes, frames, tables and barcodes on independent layers.
 - Position objects in millimeters or repeat them at fixed intervals for patch panels.
 - Format text within a label, use vertical writing or mirror the design.
+- Start from [eight editable templates](docs/gui.md#templates-and-multiple-labels), search built-in icons and keep several labels in one file.
 - Save self-contained `.ptl` files or import Brother P-touch Editor 5.x `.lbx` files.
 - Print templates from CSV, chain labels or export PNG, JPEG, BMP, GIF, TIFF and WebP images.
 
