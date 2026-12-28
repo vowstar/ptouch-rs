@@ -55,13 +55,18 @@ impl DocumentSession {
     }
 
     /// Image render caches do not belong to the file's editable content.
-    pub fn is_modified(&self, document: &LabelDocument) -> bool {
+    pub fn header_changed(&self, document: &LabelDocument) -> bool {
         let saved = &self.saved_document;
-        document.version != saved.version
-            || document.tape_width_mm != saved.tape_width_mm
+        document.tape_width_mm != saved.tape_width_mm
             || document.dpi != saved.dpi
             || document.font_name != saved.font_name
             || document.font_margin != saved.font_margin
+    }
+
+    pub fn is_modified(&self, document: &LabelDocument) -> bool {
+        let saved = &self.saved_document;
+        self.header_changed(document)
+            || document.version != saved.version
             || document.flip_h != saved.flip_h
             || document.flip_v != saved.flip_v
             || document.elements.len() != saved.elements.len()
@@ -101,6 +106,17 @@ impl DocumentSession {
         selected_path: Option<&Path>,
         document: &LabelDocument,
     ) -> Result<Option<PathBuf>, SaveError> {
+        self.save_project(kind, selected_path, document, &[], 0)
+    }
+
+    pub fn save_project(
+        &mut self,
+        kind: SaveKind,
+        selected_path: Option<&Path>,
+        document: &LabelDocument,
+        tracks: &[ptouch_render::studio_project::LoadedTrack],
+        active_track: usize,
+    ) -> Result<Option<PathBuf>, SaveError> {
         if self.needs_save_path(kind)
             && let Some(path) = selected_path
             && (path.as_os_str().is_empty() || path.file_name().is_none() || path.is_dir())
@@ -113,9 +129,9 @@ impl DocumentSession {
         let Some(path) = self.save_target(kind, selected_path) else {
             return Ok(None);
         };
-        let text = document
-            .to_toml_string()
-            .map_err(SaveError::InvalidDocument)?;
+        let text =
+            ptouch_render::studio_project::serialize_studio_project(document, tracks, active_track)
+                .map_err(|e| SaveError::InvalidDocument(ptouch_render::RenderError::Layout(e)))?;
         write_atomic(&path, text.as_bytes()).map_err(|source| SaveError::Write {
             path: path.clone(),
             source,
@@ -172,7 +188,7 @@ fn saved_content(document: &LabelDocument) -> LabelDocument {
     saved
 }
 
-fn same_saved_element(current: &LabelElement, saved: &LabelElement) -> bool {
+pub(crate) fn same_saved_element(current: &LabelElement, saved: &LabelElement) -> bool {
     match (current, saved) {
         (LabelElement::Object(current), LabelElement::Object(saved)) => {
             current.scene == saved.scene

@@ -113,19 +113,24 @@ impl PtouchApp {
         }
 
         let document = self.state.document();
-        let rendered = ptouch_render::document::render_document(
+        let page = self.state.project.page();
+        let rendered = ptouch_render::document::render_document_with_margins(
             &document,
             self.state.tape_width_px,
             self.state.target_dpi(),
             &mut self.renderer,
+            page.width_mm,
+            page.left_mm,
+            page.right_mm,
         );
         let result = match rendered.and_then(|mut result| {
             if self.state.bluetooth_high_res() && result.bitmap.is_some() {
                 (self.state.high_res_raster, result.diagnostics) =
-                    ptouch_render::layout::render_high_res(
+                    ptouch_render::layout::render_high_res_page(
                         document,
                         self.state.tape_width_px,
                         &mut self.renderer,
+                        page,
                     )?;
             }
             Ok(result)
@@ -248,6 +253,7 @@ impl PtouchApp {
                     preview_status,
                 } => {
                     let initial_blank = self.state.elements.is_empty()
+                        && self.state.project.labels.is_empty()
                         && self.state.document_session.current_path().is_none()
                         && !self
                             .state
@@ -490,12 +496,22 @@ impl PtouchApp {
         let toolbar_action = egui::Panel::top("toolbar")
             .show(ui, |ui| panels::toolbar::show_toolbar(ui, &self.state))
             .inner;
-        let toolbar_action = file_action.or(toolbar_action);
+        let tab = if !self.state.project.labels.is_empty() {
+            egui::Panel::top("project_tabs")
+                .show(ui, |ui| crate::project::tabs(ui, &mut self.state))
+                .inner
+        } else {
+            None
+        };
+        let toolbar_action = file_action
+            .or(toolbar_action)
+            .or(tab.map(panels::toolbar::ToolbarAction::Label));
         if toolbar_action.as_ref().is_some_and(|action| {
             matches!(
                 action,
                 panels::toolbar::ToolbarAction::Save
                     | panels::toolbar::ToolbarAction::SaveAs
+                    | panels::toolbar::ToolbarAction::Label(_)
                     | panels::toolbar::ToolbarAction::New
                     | panels::toolbar::ToolbarAction::Open
             )

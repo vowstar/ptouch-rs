@@ -29,6 +29,7 @@ const SYMBOL_GROUPS: &[(&str, &[&str])] = &[
 /// Toolbar actions run after properties commit pending keyboard edits.
 #[derive(Clone)]
 pub enum ToolbarAction {
+    Label(crate::project::Command),
     Undo,
     Redo,
     Convert,
@@ -78,6 +79,14 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
         ui.menu_button("File", |ui| {
             for (label, command) in [
                 ("New", ToolbarAction::New),
+                (
+                    "Add blank label",
+                    ToolbarAction::Label(crate::project::Command::Blank),
+                ),
+                (
+                    "Duplicate label",
+                    ToolbarAction::Label(crate::project::Command::Duplicate),
+                ),
                 ("Open", ToolbarAction::Open),
                 ("Import .lbx...", ToolbarAction::ImportLbx),
             ] {
@@ -251,6 +260,8 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
                 ready && bitmap,
                 egui::Button::new(if state.printer_target.is_network() {
                     "Print…"
+                } else if state.project.labels.len() > 1 {
+                    "Print current"
                 } else {
                     "Print"
                 }),
@@ -528,6 +539,7 @@ fn send_raster(
 pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
     match action {
         ToolbarAction::Info => state.info_open = true,
+        ToolbarAction::Label(cmd) => state.label_command(cmd),
         ToolbarAction::Undo => state.history_step(false),
         ToolbarAction::Redo => state.history_step(true),
         ToolbarAction::Convert => match state.convert_to_free_layout() {

@@ -181,6 +181,7 @@ pub use crate::scene_edit::LayerMove;
 
 /// Central application state shared across all panels.
 pub struct AppState {
+    pub project: crate::project::Project,
     pub document_session: crate::document_session::DocumentSession,
     pub pending_file_action: Option<crate::file_workflow::FileAction>,
     pub recent_files: crate::recent_files::RecentFiles,
@@ -323,6 +324,7 @@ impl Default for AppState {
             elements: Vec::new(),
         };
         Self {
+            project: Default::default(),
             document_session: crate::document_session::DocumentSession::new(&initial),
             pending_file_action: None,
             recent_files: Default::default(),
@@ -1753,6 +1755,7 @@ impl AppState {
         error: Option<String>,
     ) {
         let initial_blank = self.elements.is_empty()
+            && self.project.labels.is_empty()
             && self.document_session.current_path().is_none()
             && !self.document_session.is_modified(&self.document());
         let old_geometry = (self.target_dpi(), self.tape_width_mm, self.tape_width_px);
