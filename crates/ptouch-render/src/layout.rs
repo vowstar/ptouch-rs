@@ -226,9 +226,18 @@ pub fn render_document(
 /// Render a PT-E560BT label at 360 dpi along the tape and 180 dpi across it.
 /// Only legacy dimensions are stored in dots. Physical objects scale with DPI.
 pub fn render_high_res(
+    document: LabelDocument,
+    printable_dots: u32,
+    renderer: &mut TextRenderer,
+) -> Result<(Option<LabelBitmap>, Vec<String>)> {
+    render_high_res_page(document, printable_dots, renderer, Default::default())
+}
+
+pub fn render_high_res_page(
     mut document: LabelDocument,
     printable_dots: u32,
     renderer: &mut TextRenderer,
+    page: crate::studio_project::Page,
 ) -> Result<(Option<LabelBitmap>, Vec<String>)> {
     document.font_margin = document.font_margin.saturating_mul(2);
     for element in &mut document.elements {
@@ -246,7 +255,15 @@ pub fn render_high_res(
             _ => {}
         }
     }
-    let rendered = render_document(&document, printable_dots.saturating_mul(2), 360, renderer)?;
+    let rendered = render_document_with_margins(
+        &document,
+        printable_dots.saturating_mul(2),
+        360,
+        renderer,
+        page.width_mm,
+        page.left_mm,
+        page.right_mm,
+    )?;
     let raster = rendered
         .bitmap
         .map(|bitmap| bitmap.downsample_vertical_2x(printable_dots));

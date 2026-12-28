@@ -102,6 +102,12 @@ impl LabelDocument {
     /// into its render cache, so the returned document is ready to render.
     pub fn from_toml_str(text: &str) -> Result<Self> {
         let mut doc: LabelDocument = toml::from_str(text)?;
+        doc.validate_and_decode()?;
+        Ok(doc)
+    }
+
+    pub(crate) fn validate_and_decode(&mut self) -> Result<()> {
+        let doc = self;
         if doc.version == 0 || doc.version > DOCUMENT_VERSION {
             return Err(RenderError::Layout(format!(
                 "unsupported layout version {} (this build supports up to {})",
@@ -159,7 +165,7 @@ impl LabelDocument {
         crate::sequence::validate(&doc.elements, doc.version)?;
         crate::scene::validate(&doc.elements, doc.version)?;
         doc.decode_image_caches()?;
-        Ok(doc)
+        Ok(())
     }
 
     fn has_text_boxes(&self) -> bool {
