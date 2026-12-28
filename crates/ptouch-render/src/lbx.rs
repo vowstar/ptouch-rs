@@ -19,7 +19,7 @@ use roxmltree::{Document as XmlDocument, Node};
 use crate::{
     RenderError, Result,
     barcode::{BarcodeSpec, BarcodeSymbology, QrEccLevel},
-    document::{DOCUMENT_VERSION, LabelDocument, LabelElement, LabelObject, ObjectContent},
+    document::{LabelDocument, LabelElement, LabelObject, ObjectContent},
     frame::{FrameFill, FrameKind, FrameStyle},
     layout::{ContentBox, PositionMode, TextBox, VerticalAlign},
     object_layout::{LayoutOptions, Placement, WidthSizing},
@@ -325,7 +325,7 @@ pub fn import_lbx_bytes_with_options(
     }
 
     let document = LabelDocument {
-        version: DOCUMENT_VERSION,
+        version: 15,
         tape_width_mm: tape.width_mm,
         dpi: 180,
         font_name: ctx
@@ -2335,7 +2335,7 @@ mod tests {
 
         let result = import_lbx_bytes(&zip).unwrap();
         assert_eq!(result.sheet_name, "Sheet 1");
-        assert_eq!(result.document.version, DOCUMENT_VERSION);
+        assert_eq!(result.document.version, 15);
         assert_eq!(result.document.tape_width_mm, 24);
         assert_eq!(result.document.font_name, "TestFont");
 

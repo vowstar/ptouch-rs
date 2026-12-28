@@ -94,7 +94,7 @@ impl LabelBitmap {
     /// `target_height`) while preserving every horizontal column at full
     /// resolution. Used for 180×360 DPI High-Res printing on 128-dot heads
     /// (such as PT-E560BT): preserves 1-pixel horizontal lines while maintaining
-    /// exact 50% tonal density on dithered / halftone regions.
+    /// balanced density on alternating rows and checkerboards.
     pub fn downsample_vertical_2x(&self, target_height: u32) -> LabelBitmap {
         let w = self.width;
         let h = target_height.max(1);
@@ -113,7 +113,12 @@ impl LabelBitmap {
                         // so dither/halftone gradients stay balanced instead of darkening.
                         let above = sy0 > 0 && self.get_pixel(x, sy0 - 1);
                         let below = sy1 + 1 < self.height && self.get_pixel(x, sy1 + 1);
-                        if !above && !below {
+                        // Look one period farther at the boundary. A repeated
+                        // screen otherwise looks like an isolated last stroke.
+                        let ink_y = if p0 { sy0 } else { sy1 };
+                        let repeats = (ink_y >= 2 && self.get_pixel(x, ink_y - 2))
+                            || (ink_y + 2 < self.height && self.get_pixel(x, ink_y + 2));
+                        if !above && !below && !repeats {
                             true
                         } else {
                             ((x ^ y) & 1) == 0
@@ -516,6 +521,28 @@ impl LabelBitmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_halving_keeps_screen_density_and_single_lines() {
+        for pattern in [0, 1, 2] {
+            let mut source = LabelBitmap::new(8, 4);
+            for y in 0..4 {
+                for x in 0..8 {
+                    let ink = match pattern {
+                        0 => y % 2 == 0,
+                        1 => (x + y) % 2 == 0,
+                        _ => y == 3,
+                    };
+                    source.set_pixel(x, y, ink);
+                }
+            }
+            let result = source.downsample_vertical_2x(2);
+            assert_eq!(result.data().iter().map(|v| v.count_ones()).sum::<u32>(), 8);
+            if pattern == 2 {
+                assert!((0..8).all(|x| result.get_pixel(x, 1)));
+            }
+        }
+    }
 
     #[test]
     fn test_new_bitmap_is_white() {

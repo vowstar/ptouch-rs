@@ -137,27 +137,56 @@ fn check_size(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
-/// Use the same quadrant snapping and bounds calculation as LabelBitmap::rotate,
-/// but reject an oversized intermediate image before allocating or scanning it.
-fn checked_rotate(source: &LabelBitmap, rotation: f32) -> Result<LabelBitmap> {
+fn rotated_size(w: u32, h: u32, rotation: f32) -> Result<(u32, u32)> {
     if !rotation.is_finite() {
         return Err(RenderError::Layout("rotation must be finite".into()));
     }
     let norm = ((rotation % 360.0) + 360.0) % 360.0;
     let (width, height) =
         if norm.abs() < 0.5 || (norm - 180.0).abs() < 0.5 || (norm - 360.0).abs() < 0.5 {
-            (source.width(), source.height())
+            (w, h)
         } else if (norm - 90.0).abs() < 0.5 || (norm - 270.0).abs() < 0.5 {
-            (source.height(), source.width())
+            (h, w)
         } else {
             let radians = norm.to_radians();
-            let width = source.width() as f32;
-            let height = source.height() as f32;
+            let width = w as f32;
+            let height = h as f32;
             (
                 (width * radians.cos().abs() + height * radians.sin().abs()).ceil() as u32,
                 (width * radians.sin().abs() + height * radians.cos().abs()).ceil() as u32,
             )
         };
+    Ok((width, height))
+}
+
+/// Fit from intrinsic dimensions, even before the first preview fills the image cache.
+fn shading_height(data: &[u8], rotation: f32, width: u32, height: u32) -> Result<u32> {
+    let (w, h) = if let Ok(format) = image::guess_format(data) {
+        image::ImageReader::with_format(Cursor::new(data), format)
+            .into_dimensions()
+            .map_err(|err| RenderError::Layout(format!("invalid image dimensions: {err}")))?
+    } else {
+        // SVG and SVGZ use the same bounded decoder as transparent images.
+        let layer = image_loader::load_layer_from_reader(Cursor::new(data), &Default::default())?;
+        (layer.ink.width(), layer.ink.height())
+    };
+    if w == 0 || h == 0 {
+        return Err(RenderError::Layout("empty image dimensions".into()));
+    }
+    let (rw, rh) = rotated_size(w, h, rotation)?;
+    let scale = (f64::from(width) / f64::from(rw)).min(f64::from(height) / f64::from(rh));
+    let target_h = (f64::from(h) * scale).round().clamp(1.0, 2048.0) as u32;
+    let target_w = (f64::from(w) * f64::from(target_h) / f64::from(h))
+        .round()
+        .max(1.0) as u32;
+    check_size(target_w, target_h)?;
+    Ok(target_h)
+}
+
+/// Use the same quadrant snapping and bounds calculation as LabelBitmap::rotate,
+/// but reject an oversized intermediate image before allocating or scanning it.
+fn checked_rotate(source: &LabelBitmap, rotation: f32) -> Result<LabelBitmap> {
+    let (width, height) = rotated_size(source.width(), source.height(), rotation)?;
     check_size(width, height).map_err(|_| {
         // Auto text sizing treats this as a failed size candidate and can try
         // smaller sizes; fixed text/images get an actionable error instead.
@@ -513,24 +542,23 @@ pub fn render_document_with_margins(
         segments.push((index, segment, left, top));
         bounds.push(rect);
     }
-    let left_margin_px = if margin_left_mm.is_finite() && margin_left_mm > 0.0 {
-        (margin_left_mm * ppm).round() as u32
-    } else {
-        0
-    };
-    let right_margin_px = if margin_right_mm.is_finite() && margin_right_mm > 0.0 {
-        (margin_right_mm * ppm).round() as u32
-    } else {
-        0
-    };
+    let left_margin_px = boundary(margin_left_mm, target_dpi)?;
+    let right_margin_px = boundary(margin_right_mm, target_dpi)?;
     let manual_width_px = manual_width_mm
-        .filter(|w| w.is_finite() && *w > 0.0)
-        .map(|w| (w * ppm).round().max(1.0) as u32);
+        .map(|w| boundary(w, target_dpi))
+        .transpose()?;
+    let margins = left_margin_px.saturating_add(right_margin_px);
+    if let Some(limit) = manual_width_px
+        && (limit <= margins || total_width > limit - margins)
+    {
+        return Err(RenderError::Layout(
+            "label is too short for the content and margins; increase its length or reduce the margins".into(),
+        ));
+    }
     if bounds.is_empty() {
         if let Some(width_px) = manual_width_px {
-            let final_w = width_px.max(left_margin_px.saturating_add(right_margin_px).max(1));
-            check_size(final_w, tape_width_px)?;
-            let bitmap = LabelBitmap::new(final_w, tape_width_px);
+            check_size(width_px, tape_width_px)?;
+            let bitmap = LabelBitmap::new(width_px, tape_width_px);
             return Ok(RenderedLabel {
                 bitmap: Some(bitmap),
                 bounds,
@@ -562,7 +590,7 @@ pub fn render_document_with_margins(
         .saturating_add(left_margin_px)
         .saturating_add(right_margin_px);
     if let Some(width_px) = manual_width_px {
-        total_width = width_px.max(left_margin_px.saturating_add(right_margin_px).max(1));
+        total_width = width_px;
     }
     check_size(total_width, tape_width_px)?;
     let mut bitmap = LabelBitmap::new(total_width, tape_width_px);
@@ -1102,16 +1130,7 @@ fn render_object_content(
             // dither/halftone directly on the thermal dot grid (avoiding Moiré /
             // giant checkerboard artifacts from nearest-neighbor downscaling!).
             let target_h = if !tone.is_default() && !image_data.is_empty() {
-                if let Some(bm) = bitmap.as_ref()
-                    && bm.width() > 0
-                    && bm.height() > 0
-                {
-                    let scale = (f64::from(width) / f64::from(bm.width()))
-                        .min(f64::from(height) / f64::from(bm.height()));
-                    Some(((f64::from(bm.height()) * scale).round() as u32).clamp(1, 2048))
-                } else {
-                    Some(height.clamp(1, 2048))
-                }
+                Some(shading_height(image_data, rotation, width, height)?)
             } else {
                 None
             };
@@ -1150,16 +1169,7 @@ fn render_object_content(
             ..
         } => {
             let target_h = if !tone.is_default() && !image_data.is_empty() {
-                if let Some(bm) = bitmap.as_ref()
-                    && bm.width() > 0
-                    && bm.height() > 0
-                {
-                    let scale = (f64::from(width) / f64::from(bm.width()))
-                        .min(f64::from(height) / f64::from(bm.height()));
-                    Some(((f64::from(bm.height()) * scale).round() as u32).clamp(1, 2048))
-                } else {
-                    Some(height.clamp(1, 2048))
-                }
+                Some(shading_height(image_data, rotation, width, height)?)
             } else {
                 None
             };
@@ -2337,6 +2347,62 @@ mod tests {
                 assert!(rotated.diagnostics.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn custom_shading_round_trips_and_ignores_cached_size() {
+        let mut png = Cursor::new(Vec::new());
+        image::GrayImage::from_pixel(400, 100, image::Luma([120]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let data = png.into_inner();
+        assert_eq!(shading_height(&data, 0.0, 100, 100).unwrap(), 25);
+        assert_eq!(shading_height(&data, 90.0, 100, 200).unwrap(), 50);
+        for alpha in [false, true] {
+            let mut obj = LabelObject::image_from_bytes(None, data.clone(), TextBox::default());
+            let legacy = document(vec![LabelElement::Object(obj.clone())])
+                .to_toml_string()
+                .unwrap();
+            assert!(!legacy.contains("tone"));
+            assert_eq!(LabelDocument::from_toml_str(&legacy).unwrap().version, 3);
+            if let ObjectContent::Image {
+                bitmap,
+                tone,
+                preserve_alpha,
+                ..
+            } = &mut obj.content
+            {
+                *bitmap = None;
+                *preserve_alpha = alpha;
+                tone.binarize = image_loader::BinarizeMode::Bayer;
+            }
+            assert!(obj.validate_features(15).is_err());
+            let mut doc = document(vec![LabelElement::Object(obj)]);
+            let saved = doc.to_toml_string().unwrap();
+            let loaded = LabelDocument::from_toml_str(&saved).unwrap();
+            assert_eq!(loaded.version, 16);
+            doc.version = 16;
+            assert_eq!(render(&doc, 180).bitmap, render(&loaded, 180).bitmap);
+        }
+    }
+
+    #[test]
+    fn fixed_width_cannot_silently_clip_content_or_margins() {
+        let doc = panel(&["H"]);
+        let mut renderer = TextRenderer::new();
+        assert!(render_document_with_width(&doc, 76, 180, &mut renderer, Some(1.0)).is_err());
+        assert!(
+            render_document_with_margins(
+                &document(vec![]),
+                76,
+                180,
+                &mut renderer,
+                Some(5.0),
+                3.0,
+                3.0
+            )
+            .is_err()
+        );
     }
 
     #[test]

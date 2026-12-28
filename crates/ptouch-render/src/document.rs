@@ -28,7 +28,7 @@ pub use crate::layout::{
 };
 
 /// Newest supported on-disk layout format version.
-pub const DOCUMENT_VERSION: u32 = 15;
+pub const DOCUMENT_VERSION: u32 = 16;
 /// Empty layouts start at v4; content features raise the version when needed.
 pub const DEFAULT_DOCUMENT_VERSION: u32 = 4;
 
@@ -586,6 +586,14 @@ pub enum ObjectContent {
 impl LabelObject {
     /// Validate content features against the saved document format.
     pub fn validate_features(&self, version: u32) -> Result<()> {
+        if let ObjectContent::Image { tone, .. } = &self.content
+            && !tone.is_default()
+            && version < 16
+        {
+            return Err(RenderError::Layout(
+                "custom image shading requires layout version 16".into(),
+            ));
+        }
         if let Some(gap_center) = self
             .scene
             .as_ref()
@@ -790,6 +798,11 @@ impl LabelElement {
                         | ObjectContent::Barcode { .. }
                 ) {
                     required = required.max(15);
+                }
+                if let ObjectContent::Image { tone, .. } = &object.content
+                    && !tone.is_default()
+                {
+                    required = required.max(16);
                 }
                 if object.border.is_some() {
                     required = required.max(10);
