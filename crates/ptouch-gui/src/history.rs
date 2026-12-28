@@ -250,6 +250,7 @@ mod tests {
             bitmap: Some(LabelBitmap::new(4096, 2048)),
             preserve_alpha: true,
             coverage: Some(Box::new(LabelBitmap::new(4096, 2048))),
+            tone: Default::default(),
         };
         document.elements.push(LabelElement::Object(image));
         let mut history = DocumentHistory::default();
