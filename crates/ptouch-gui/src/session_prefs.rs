@@ -174,8 +174,7 @@ impl Default for SessionPrefs {
             equal_margins: true,
             margin_left_mm: 2.0,
             margin_right_mm: 2.0,
-            font_name: ptouch_render::font::resolve_installed_family("DejaVu Sans")
-                .unwrap_or_else(|| "DejaVu Sans".to_string()),
+            font_name: ptouch_render::font::default_latin_family(),
             font_margin: 0,
             format_apply_all: true,
             snap_enabled: true,
@@ -348,9 +347,8 @@ impl SessionPrefs {
                 || state.available_fonts.iter().any(|f| f == &resolved_font))
         {
             state.font_name = resolved_font;
-        } else if let Some(fallback) = ptouch_render::font::resolve_installed_family("DejaVu Sans")
-        {
-            state.font_name = fallback;
+        } else {
+            state.font_name = ptouch_render::font::default_latin_family();
         }
 
         // Mirror margin preferences onto the initial blank track so track 0
@@ -631,6 +629,20 @@ mod tests {
     #[test]
     fn dejavusans_alias_supports_latin_and_blank_text_focuses_editor() {
         assert!(ptouch_render::font::font_supports_latin("DejaVuSans"));
+        if let Some(spaced) = ptouch_render::font::list_font_metadata()
+            .into_iter()
+            .find(|m| m.supports_latin && m.family.contains(' '))
+        {
+            let spaceless: String = spaced
+                .family
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let resolved = ptouch_render::font::resolve_installed_family(&spaceless)
+                .expect("spaceless font alias should resolve to an installed family");
+            assert!(ptouch_render::font::font_supports_latin(&resolved));
+            assert!(ptouch_render::font::font_supports_latin(&spaceless));
+        }
         let mut state = AppState::default();
         state.add_blank_text();
         assert!(state.focus_text_editor);

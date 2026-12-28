@@ -208,8 +208,37 @@ pub fn resolve_installed_family(name: &str) -> Option<String> {
         .map(|m| m.family.clone())
 }
 
+/// Return a clean installed Latin sans-serif font family for the current OS,
+/// falling back to `"DejaVu Sans"` when no system fonts are indexed.
+pub fn default_latin_family() -> String {
+    for preferred in [
+        "DejaVu Sans",
+        "Liberation Sans",
+        "Noto Sans",
+        "Helvetica Neue",
+        "Helvetica",
+        "Arial",
+        "Segoe UI",
+    ] {
+        if let Some(installed) = resolve_installed_family(preferred)
+            && font_supports_latin(&installed)
+        {
+            return installed;
+        }
+    }
+    cached_metadata()
+        .iter()
+        .find(|m| m.supports_latin)
+        .map(|m| m.family.clone())
+        .unwrap_or_else(|| "DejaVu Sans".to_string())
+}
+
 /// Check whether a system font family natively covers Latin letters and digits
 /// without falling back to another family.
+///
+/// Unknown/uninstalled family names (such as a legacy `"DejaVuSans"` project
+/// opened on macOS or Windows) return `true` because `cosmic-text` falls back
+/// to the system sans-serif face rather than an icon-only font.
 pub fn font_supports_latin(name: &str) -> bool {
     let lower = name.to_lowercase();
     let norm = normalize_family_key(name);
@@ -220,7 +249,7 @@ pub fn font_supports_latin(name: &str) -> bool {
                 || m.family.to_lowercase() == lower
                 || (!norm.is_empty() && normalize_family_key(&m.family) == norm)
         })
-        .is_some_and(|m| m.supports_latin)
+        .is_none_or(|m| m.supports_latin)
 }
 
 /// Anti-aliased font preview renderer backed by `cosmic-text` + `SwashCache`.
