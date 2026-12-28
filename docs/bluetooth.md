@@ -18,9 +18,13 @@ If both devices show a [pairing code](https://support.brother.com/g/b/faqend.asp
 check that the codes match and confirm on both devices.
 The printer must advertise the Serial Port Profile.
 
-Both models have automatic cutters. The CLI requests a final cut by default.
+The PT-P710BT and PT-D610BT have automatic cutters. The CLI requests a final cut by default.
 Use `--chain` to skip that cut or `--precut` to request a cut before printing.
 See [CSV batches and copies](cli.md#layout-templates-and-batch-printing).
+
+The **PT-E560BT** also uses the Serial Port Profile on Linux. [A contributor](https://github.com/vowstar/ptouch-rs/pull/96) tested consecutive labels on hardware. The CLI and editor use standard quality over Bluetooth. High-resolution output currently requires the Rust API and a raster prepared at 360 dots per inch along the feed direction.
+
+Use `--half-cut` for peelable labels on compatible tape. For tape that needs scissors, use `--special-tape` without `--precut` or `--half-cut`. Try a single label before printing a batch.
 
 ## macOS
 

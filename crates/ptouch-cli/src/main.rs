@@ -252,7 +252,7 @@ struct InfoArgs {
     #[arg(long, value_name = "INSTANCE_ID", conflicts_with_all = ["bluetooth", "usb"])]
     usbprint: Option<String>,
 
-    /// Read status from a paired PT-P710BT or PT-D610BT on Linux, or PT-P300BT on macOS
+    /// Read status from a paired PT-P710BT, PT-D610BT or PT-E560BT on Linux, or PT-P300BT on macOS
     #[arg(long, value_name = "ADDRESS")]
     bluetooth: Option<String>,
 

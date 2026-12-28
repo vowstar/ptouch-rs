@@ -92,6 +92,10 @@ range captured when Print was clicked.
 
 For command-line examples, see [print or export a range](cli.md#print-or-export-a-range).
 
+## Image shading
+
+Select an image object and choose **Shading**. Start with **Auto**, try **Threshold** for a logo, or choose **Atkinson Dither** for a photo. Use **Shading settings** for finer adjustments. **Reset shading** restores the original settings. Custom shading preserves the embedded image and requires layout format v16. Save a copy if you need to keep editing in an older version.
+
 ## Optional print-position calibration
 
 Open **Print Options > Position calibration** to apply a correction in millimeters.
@@ -99,6 +103,8 @@ Positive values add leading blank space. Negative values remove leading
 blank space. The editor rejects a correction that clips printed content. Correction
 is rounded to the output DPI and moves all label content together. It cannot
 remove a printer's mechanical feed margin.
+
+To measure the correction, expand **Measure with two strips**. Print the top strip and then the bottom strip. Each button sends one uncorrected label at standard quality. Rotate the bottom strip 180 degrees and align the left cut edges. Compare matching values only. Enter the signed reading in **Reading** and check the converted offset in millimeters. Test a label before saving.
 
 Calibration starts disabled and resets when choosing another connection. Save
 named profiles for individual printers and cut modes. **Default** disables the

@@ -124,6 +124,15 @@ If a CSV row is too short, the program stops the job and keeps earlier output.
 
 ## Calibration
 
+To measure the difference between the two cut margins, print one strip at a time using the same tape and connection. Each strip uses about 75 mm plus the printer margins.
+
+```sh
+ptouch print --vernier top
+ptouch print --vernier bottom
+```
+
+Turn the bottom strip 180 degrees and align the left cut edges. Find the best alignment between ticks of **the same value**. Each short tick adds half a unit. Multiply the signed reading by 0.5 mm. For example, a reading of −2 gives `--offset-mm -1`. If two readings are close, start with the smaller absolute correction and test one label. For an offline 180 dpi preview, add `--tape-width 76 --output strip.png`.
+
 Use an [exported profile](gui.md#optional-print-position-calibration) or a single offset in millimeters.
 
 ```sh
@@ -223,9 +232,11 @@ The printer can cut off a short blank strip before the first label.
 | | `--flip-v` | Mirror the whole label top-bottom (vertical) |
 | | `--chain` | Skip final feed/cut (chained labels) |
 | | `--precut` | [Request a cut before each label](#cutting-chained-labels) |
-| | `--binarize` | Choose `auto`, `threshold` or `dither` |
+| | `--binarize` | Choose `auto`, `threshold`, `dither`, `atkinson`, `bayer`, `halftone` or `hybrid` |
 | | `--copies` | Number of copies (1 to 100 over Wi-Fi) |
-| | `--half-cut` | Keep the backing intact between copies (PT-P900W Wi-Fi only) |
+| | `--half-cut` | Keep the backing intact between labels on supported printers and tapes |
+| | `--special-tape` | Disable cutting on supported USB or Bluetooth printers. Wi-Fi rejects this option. |
+| | `--vernier top` or `--vernier bottom` | Print or export a single calibration strip |
 | | `--quality` | `standard`, `high` or `draft` on supported models |
 | | `--range START_MM END_MM` | Print or export a ruler interval |
 | | `--calibration FILE` | Apply a saved TOML calibration profile |

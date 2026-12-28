@@ -80,7 +80,7 @@ and support up to 100 copies, half cut and chain printing. Wi-Fi is experimental
 
 | Platform | Supported printers | Setup |
 | --- | --- | --- |
-| Linux | PT-P710BT and PT-D610BT | [Pair with BlueZ](docs/bluetooth.md#linux) |
+| Linux | PT-P710BT, PT-D610BT and PT-E560BT | [Pair with BlueZ](docs/bluetooth.md#linux) |
 | macOS | PT-P300BT with 12 mm tape | [Pair in Bluetooth settings](docs/bluetooth.md#macos) |
 | Windows | No Bluetooth support | [Windows drivers](docs/windows.md) |
 
