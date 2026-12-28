@@ -12,8 +12,10 @@
 //!    ticks edge-to-edge (all text on the Bottom strip is pre-rotated 180
 //!    degrees so it reads right-side up once flipped).
 //! 3. Align both left cut edges flush (`< LEFT`).
-//! 4. Find the single tick index $k \in [-10, +10]$ (in 0.5-unit steps) where
-//!    the top and bottom ticks form one unbroken vertical line.
+//! 4. Compare ticks with the **same value** on the two strips. Count short
+//!    ticks as half units. Ignore lines that join different values.
+//! 5. Choose the closest pair. If adjacent readings look equally good, try
+//!    the one nearer zero first and check the result on a sample label.
 //!
 //! Geometry proof:
 //! - Top strip tick $k$: $X_1(k) = m_L + W/2 + k \cdot p_1$ ($p_1 = 3.00\text{ mm}$)
@@ -89,11 +91,6 @@ pub fn render_vernier_strip(
     let x_ratio = ((f64::from(feed) / f64::from(head)).round() as u32).max(1);
     let tick_w = x_ratio;
     let center_x = (w as f64 - 1.0) * 0.5;
-    let pitch_mm = match strip {
-        VernierStrip::TopNormal => TOP_PITCH_MM,
-        VernierStrip::BottomRotated180 => BOTTOM_PITCH_MM,
-    };
-
     // Scale vertical typography to fit cleanly on any tape width (6 mm .. 36 mm).
     let sy: u32 = if h >= 96 { 2 } else { 1 };
     let sx: u32 = sy * x_ratio;
@@ -112,8 +109,15 @@ pub fn render_vernier_strip(
     let ticks_at_bottom = matches!(strip, VernierStrip::TopNormal);
     for half_k in -20_i32..=20_i32 {
         let k = f64::from(half_k) * 0.5;
-        let x_mm = k * pitch_mm;
-        let x_center = (center_x + x_mm * f64::from(feed) / 25.4).round() as i32;
+        // Round the separation once. Rounding each absolute position separately
+        // can shift an otherwise exact match by one dot at 180 dpi.
+        let dots_per_mm = f64::from(feed) / 25.4;
+        let top_x = (center_x + k * TOP_PITCH_MM * dots_per_mm).round() as i32;
+        let delta = (k * (TOP_PITCH_MM - BOTTOM_PITCH_MM) * dots_per_mm).round() as i32;
+        let x_center = match strip {
+            VernierStrip::TopNormal => top_x,
+            VernierStrip::BottomRotated180 => top_x - delta,
+        };
         let is_zero = half_k == 0;
         let is_major = half_k % 2 == 0;
         let tick_h = if is_zero {
@@ -158,7 +162,7 @@ pub fn render_vernier_strip(
     let pad_x = (SIDE_PAD_MM * f64::from(feed) / 25.4).ceil() as i32;
     let avail_w = w.saturating_sub(2 * pad_x as u32);
     let header = match strip {
-        VernierStrip::TopNormal => "< ALIGN LEFT  TOP (HOLD NORMAL)",
+        VernierStrip::TopNormal => "< ALIGN LEFT  TOP  MATCH SAME MARK",
         VernierStrip::BottomRotated180 => "< ALIGN LEFT  BOTTOM (ROTATE 180)",
     };
     let header_sy = if h >= 110 && measure_text(header, 2 * x_ratio) <= avail_w {
@@ -266,6 +270,9 @@ fn glyph_4x6(ch: char) -> [u8; 6] {
         ')' => [0b0100, 0b0010, 0b0010, 0b0010, 0b0010, 0b0100],
         'A' => [0b0110, 0b1001, 0b1001, 0b1111, 0b1001, 0b1001],
         'B' => [0b1110, 0b1001, 0b1110, 0b1001, 0b1001, 0b1110],
+        'C' => [0b0111, 0b1000, 0b1000, 0b1000, 0b1000, 0b0111],
+        'K' => [0b1001, 0b1010, 0b1100, 0b1010, 0b1001, 0b1001],
+        'S' => [0b0111, 0b1000, 0b0110, 0b0001, 0b0001, 0b1110],
         'D' => [0b1110, 0b1001, 0b1001, 0b1001, 0b1001, 0b1110],
         'E' => [0b1111, 0b1000, 0b1110, 0b1000, 0b1000, 0b1111],
         'F' => [0b1111, 0b1000, 0b1110, 0b1000, 0b1000, 0b1000],
@@ -324,6 +331,28 @@ mod tests {
             }
         }
         centers
+    }
+
+    #[test]
+    fn all_same_value_pairs_encode_the_offset_to_the_nearest_dot() {
+        for feed in [180, 360] {
+            for height in [24, 48, 96, 128] {
+                let top = render_vernier_strip(VernierStrip::TopNormal, height, 180, feed);
+                let bottom = rotate_180(&render_vernier_strip(
+                    VernierStrip::BottomRotated180,
+                    height,
+                    180,
+                    feed,
+                ));
+                let upper = tick_centers_on_row(&top, height - 1);
+                let lower = tick_centers_on_row(&bottom, 0);
+                assert_eq!((upper.len(), lower.len()), (41, 41));
+                for (i, (a, b)) in upper.iter().zip(lower.iter()).enumerate() {
+                    let mm = vernier_units_to_mm((i as f64 - 20.0) / 2.0);
+                    assert_eq!(a - b, (mm * f64::from(feed) / 25.4).round());
+                }
+            }
+        }
     }
 
     #[test]
