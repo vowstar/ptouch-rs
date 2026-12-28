@@ -94,9 +94,10 @@ pub fn align_content(
         ),
     ] {
         if let Some(fraction) = fraction {
-            *offset = (available - 2.0 * margin - extent)
-                * (fraction - 0.5)
-                * if flipped { -1.0 } else { 1.0 };
+            // Clamp slack to >= 0 so oversized content never inverts Top/Bottom
+            // or Left/Right directions.
+            let slack = (available - 2.0 * margin - extent).max(0.0);
+            *offset = slack * (fraction - 0.5) * if flipped { -1.0 } else { 1.0 };
         }
     }
     if object.content_box.as_ref() == Some(&content) {
@@ -104,6 +105,82 @@ pub fn align_content(
     }
     object.content_box = Some(content);
     true
+}
+
+/// Align a freely positioned object vertically within `printable_height_mm`,
+/// updating both `frame.vertical_align` and `frame.y_mm` so clicking Top,
+/// Middle, or Bottom immediately places the object cleanly on the tape.
+pub fn align_free_vertical(
+    object: &mut LabelObject,
+    printable_height_mm: f64,
+    align: ptouch_render::document::VerticalAlign,
+) -> bool {
+    let mut changed = false;
+    if object.frame.vertical_align != align {
+        object.frame.vertical_align = align;
+        changed = true;
+    }
+    if object
+        .layout
+        .as_ref()
+        .is_some_and(|p| p.placement == Placement::Free)
+    {
+        let (sin, cos) = f64::from(object.rotation).to_radians().sin_cos();
+        let box_h = object
+            .content_box
+            .as_ref()
+            .map_or(object.frame.height_mm, |c| {
+                c.width_mm * sin.abs() + c.height_mm * cos.abs()
+            });
+        let slack = (printable_height_mm - box_h).max(0.0);
+        let target_y = match align {
+            ptouch_render::document::VerticalAlign::Top => 0.0,
+            ptouch_render::document::VerticalAlign::Center => slack * 0.5,
+            ptouch_render::document::VerticalAlign::Bottom => slack,
+        };
+        if (object.frame.y_mm - target_y).abs() > 1e-4 {
+            object.frame.y_mm = target_y;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Align a freely positioned object horizontally within `usable_width_mm`
+/// (the label width minus any active left/right custom margins), so clicking
+/// Left, Center, or Right immediately places even a single-line text object at
+/// the left margin, dead center, or right margin of the label.
+pub fn align_free_horizontal(
+    object: &mut LabelObject,
+    usable_width_mm: f64,
+    align: ptouch_render::text::TextAlign,
+) -> bool {
+    if !object
+        .layout
+        .as_ref()
+        .is_some_and(|p| p.placement == Placement::Free)
+    {
+        return false;
+    }
+    let (sin, cos) = f64::from(object.rotation).to_radians().sin_cos();
+    let box_w = object
+        .content_box
+        .as_ref()
+        .map_or(object.frame.width_mm, |c| {
+            c.width_mm * cos.abs() + c.height_mm * sin.abs()
+        });
+    let slack = (usable_width_mm - box_w).max(0.0);
+    let target_x = match align {
+        ptouch_render::text::TextAlign::Left => 0.0,
+        ptouch_render::text::TextAlign::Center => slack * 0.5,
+        ptouch_render::text::TextAlign::Right => slack,
+    };
+    if (object.frame.x_mm - target_x).abs() > 1e-4 {
+        object.frame.x_mm = target_x;
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]

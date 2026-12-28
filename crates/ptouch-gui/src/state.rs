@@ -120,6 +120,15 @@ pub enum PrinterCommand {
         target: PrinterTarget,
         cancellation: ptouch_core::CancellationToken,
     },
+    /// Print multiple labels as one multi-page job over a single connection
+    /// (chained according to `options.cut_mode`).
+    PrintBatch {
+        raster_rows: Vec<Vec<Vec<u8>>>,
+        options: ptouch_core::protocol::JobOptions,
+        preview_status: Option<ptouch_core::PrinterStatus>,
+        target: PrinterTarget,
+        cancellation: ptouch_core::CancellationToken,
+    },
     /// Feed tape forward and cut.
     FeedAndCut {
         media_width: u8,
@@ -163,6 +172,17 @@ pub enum PrinterResponse {
         tape_width_px: u16,
         preview_status: Option<ptouch_core::PrinterStatus>,
     },
+    /// Tape cartridge changed before printing; already refreshed to the new media.
+    TapeChanged {
+        model_name: String,
+        media_width: u8,
+        media_type: String,
+        max_px: u16,
+        dpi: u16,
+        quality_modes: bool,
+        tape_width_px: u16,
+        preview_status: Option<ptouch_core::PrinterStatus>,
+    },
     /// No printer found or previously connected printer lost.
     ConnectionError(String),
     /// Print job completed successfully.
@@ -181,8 +201,6 @@ pub use crate::scene_edit::LayerMove;
 
 /// Central application state shared across all panels.
 pub struct AppState {
-    pub project: crate::project::Project,
-    pub catalog: Option<crate::catalog::Catalog>,
     pub document_session: crate::document_session::DocumentSession,
     pub pending_file_action: Option<crate::file_workflow::FileAction>,
     pub recent_files: crate::recent_files::RecentFiles,
@@ -196,6 +214,13 @@ pub struct AppState {
     /// UI-only help state, excluded from document history and serialization.
     pub info_open: bool,
     pub positions_open: bool,
+    /// Front-facing Position Calibration dialog visibility.
+    pub calibration_open: bool,
+    /// Searchable Symbol, Signage & Vector Icon picker state.
+    pub symbol_picker: crate::symbols::SymbolPickerState,
+    pub templates_dialog: crate::templates_dialog::TemplatesDialogState,
+    /// Expand full printer connection picker in sidebar even while connected.
+    pub connection_drawer_open: bool,
     /// The current output interval is excluded from layouts and undo history.
     pub output_range: crate::output_tools::OutputSelection,
     /// Layers changes overlap; layout order retains sequence placement.
@@ -233,10 +258,13 @@ pub struct AppState {
     pub overall_flip_v: bool,
     /// Cached list of available system font family names.
     pub available_fonts: Vec<String>,
+    /// Persistent font favorites, custom categories, and Font Manager state.
+    pub font_library: crate::font_preview::FontLibraryState,
+    /// When true, text formatting buttons/font/size apply to the entire text
+    /// element instead of requiring manual text highlighting first.
+    pub format_apply_all: bool,
     /// The rendered preview bitmap (1-bit).
     pub preview_bitmap: Option<LabelBitmap>,
-    /// The 360 dpi feed raster. Editor coordinates remain on the 180 dpi grid.
-    pub high_res_raster: Option<LabelBitmap>,
     /// The preview texture uploaded to the GPU.
     pub preview_texture: Option<egui::TextureHandle>,
     /// Bounds in original print pixels, independent of preview downsampling.
@@ -259,6 +287,8 @@ pub struct AppState {
     pub printer_model: Option<String>,
     /// Status bar message for transient feedback.
     pub status_message: String,
+    /// Dismissible notice shown when the inserted tape cartridge changes.
+    pub tape_change_notice: Option<String>,
     /// Buffer for manual rotation angle input in properties panel.
     pub rotation_input: String,
     /// Buffer for font search/filter in properties panel.
@@ -280,6 +310,8 @@ pub struct AppState {
     pub printer_needs_check: bool,
     /// Target selected for polling and printing.
     pub printer_target: PrinterTarget,
+    /// Last successfully connected (or explicitly selected) printer target for auto-reconnect.
+    pub last_connected_target: Option<PrinterTarget>,
     pub saved_ip: Option<std::net::IpAddr>,
     pub network_dialog: Option<crate::panels::toolbar::NetworkForm>,
     pub last_network_job: ptouch_core::network::NetworkJob,
@@ -308,25 +340,62 @@ pub struct AppState {
     pub printer_quality_modes: bool,
     /// Selected print quality for the next print job.
     pub print_quality: PrintQuality,
+    /// Unified Print Preview & Cut/Copies confirmation dialog state.
+    pub print_preview: crate::print_preview::PrintPreviewState,
+    /// Stacked multi-label tracks (Audacity-style vertical label stack).
+    pub tracks: Vec<crate::tracks::LabelTrack>,
+    /// Index of the currently active label track (always `< tracks.len()`).
+    pub active_track: usize,
+    /// Monotonic counter for assigning stable track IDs.
+    pub next_track_id: u64,
+    /// Manual label width override (mm) for the active label (`None` = Auto-width).
+    pub manual_width_mm: Option<f64>,
+    /// Custom left/right margins toggle for the active label.
+    pub custom_margins: bool,
+    /// Keep left and right margins equal on the active label.
+    pub equal_margins: bool,
+    /// Custom left margin (mm) for the active label.
+    pub margin_left_mm: f64,
+    /// Custom right margin (mm) for the active label.
+    pub margin_right_mm: f64,
+    /// Copied element clipboard for Ctrl+C / Ctrl+V at mouse pointer.
+    pub clipboard_elements: Vec<LabelElement>,
+    /// Last hovered canvas track + `(x_mm, y_mm)` pointer position for paste-at-cursor.
+    pub last_canvas_pointer_mm: Option<(usize, f64, f64)>,
+    /// Track index awaiting delete confirmation modal.
+    pub pending_delete_track: Option<usize>,
+    /// Whether pointer dragging snaps to `snap_increment_mm`.
+    pub snap_enabled: bool,
+    /// Grid snap increment in millimeters (default 0.1 mm).
+    pub snap_increment_mm: f64,
+    /// One-shot flag requesting keyboard focus in the active text editor
+    /// (e.g. immediately after clicking `+ Text` or double-clicking text on canvas).
+    pub focus_text_editor: bool,
+    /// Active text caret/selection `(element_index, start_char, end_char)` synced
+    /// from the text editor so the label canvas can paint a live cursor.
+    pub active_text_cursor: Option<(usize, usize, usize)>,
+    /// Per-printer saved display/print preferences keyed by printer target ID.
+    pub saved_printer_profiles:
+        std::collections::BTreeMap<String, crate::session_prefs::PrinterProfilePrefs>,
     /// Channel sender for commands to the printer worker thread.
     pub printer_cmd_tx: Option<mpsc::Sender<PrinterCommand>>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
+        let default_font = ptouch_render::font::resolve_installed_family("DejaVu Sans")
+            .unwrap_or_else(|| "DejaVu Sans".into());
         let initial = LabelDocument {
             version: DEFAULT_DOCUMENT_VERSION,
             tape_width_mm: 12,
             dpi: 180,
-            font_name: "DejaVuSans".into(),
+            font_name: default_font.clone(),
             font_margin: 0,
             flip_h: false,
             flip_v: false,
             elements: Vec::new(),
         };
         Self {
-            project: Default::default(),
-            catalog: None,
             document_session: crate::document_session::DocumentSession::new(&initial),
             pending_file_action: None,
             recent_files: Default::default(),
@@ -338,6 +407,10 @@ impl Default for AppState {
             status_tooltip: None,
             info_open: false,
             positions_open: false,
+            calibration_open: false,
+            symbol_picker: Default::default(),
+            templates_dialog: Default::default(),
+            connection_drawer_open: false,
             output_range: Default::default(),
             layers_view: false,
             history: Default::default(),
@@ -353,13 +426,14 @@ impl Default for AppState {
             tape_width_px: 76,
             design_dpi: 180,
             preview_uses_printer: false,
-            font_name: "DejaVuSans".to_string(),
+            font_name: default_font,
             font_margin: 0,
             overall_flip_h: false,
             overall_flip_v: false,
             available_fonts: Vec::new(),
+            font_library: Default::default(),
+            format_apply_all: true,
             preview_bitmap: None,
-            high_res_raster: None,
             preview_texture: None,
             preview_bounds: Vec::new(),
             preview_content_bounds: Vec::new(),
@@ -373,6 +447,7 @@ impl Default for AppState {
             printer_status: None,
             printer_model: None,
             status_message: "Ready".to_string(),
+            tape_change_notice: None,
             rotation_input: String::new(),
             font_search: String::new(),
             selected_table_cell: (0, 0),
@@ -389,6 +464,7 @@ impl Default for AppState {
             printer_media_error: None,
             printer_needs_check: false,
             printer_target: PrinterTarget::Usb,
+            last_connected_target: None,
             saved_ip: None,
             network_dialog: None,
             last_network_job: Default::default(),
@@ -408,6 +484,23 @@ impl Default for AppState {
             printer_dpi: 180,
             printer_quality_modes: false,
             print_quality: PrintQuality::Standard,
+            print_preview: Default::default(),
+            tracks: vec![crate::tracks::LabelTrack::new(1, "Label 1")],
+            active_track: 0,
+            next_track_id: 2,
+            manual_width_mm: None,
+            custom_margins: false,
+            equal_margins: true,
+            margin_left_mm: 2.0,
+            margin_right_mm: 2.0,
+            clipboard_elements: Vec::new(),
+            last_canvas_pointer_mm: None,
+            pending_delete_track: None,
+            snap_enabled: true,
+            snap_increment_mm: 0.1,
+            focus_text_editor: false,
+            active_text_cursor: None,
+            saved_printer_profiles: std::collections::BTreeMap::new(),
             printer_cmd_tx: None,
         }
     }
@@ -1082,16 +1175,6 @@ impl AppState {
         ))
     }
 
-    pub fn bluetooth_high_res(&self) -> bool {
-        self.printer_target.is_bluetooth() && self.print_quality == PrintQuality::HighRes
-    }
-
-    pub fn laminated_tape(&self) -> bool {
-        self.preview_status
-            .as_ref()
-            .is_some_and(|s| s.media_type == 0x01)
-    }
-
     pub fn target_dpi(&self) -> u16 {
         if self.printer_connected || self.preview_uses_printer {
             self.printer_dpi
@@ -1100,16 +1183,71 @@ impl AppState {
         }
     }
 
+    /// Keep the visual on-screen physical scale stable when preview DPI changes
+    /// (e.g. toggling 180↔360 DPI or 180×360 High-Res mode while `zoom_fit` is off).
+    pub fn rescale_zoom_for_dpi(&mut self, old_dpi: u16, new_dpi: u16) {
+        if !self.zoom_fit && old_dpi > 0 && new_dpi > 0 && old_dpi != new_dpi {
+            let factor = f32::from(old_dpi) / f32::from(new_dpi);
+            self.zoom = (self.zoom * factor).clamp(0.001, 20.0);
+        }
+    }
+
     pub fn set_design_dpi(&mut self, dpi: u16) {
         if self.design_dpi == dpi {
             return;
         }
+        let old_preview_dpi = self.preview_render_dpi();
+        let old_h_mm = self.printable_height_mm();
         self.design_dpi = dpi;
         if !self.printer_connected {
             self.preview_uses_printer = false;
             self.update_tape_pixels();
+            let new_h_mm = self.printable_height_mm();
+            if (old_h_mm - new_h_mm).abs() > 1e-4 {
+                self.recenter_all_tracks_for_printable_height(old_h_mm, new_h_mm);
+            }
         }
+        let new_preview_dpi = self.preview_render_dpi();
+        self.rescale_zoom_for_dpi(old_preview_dpi, new_preview_dpi);
         self.mark_dirty();
+        self.mark_all_tracks_dirty();
+        self.print_preview.needs_refresh = true;
+    }
+
+    /// Keep existing tracks vertically centered when printable height shifts
+    /// due to toggling offline Design DPI (`180` ↔ `360`), without altering
+    /// manual label widths or horizontal layout.
+    fn recenter_all_tracks_for_printable_height(&mut self, old_h_mm: f64, new_h_mm: f64) {
+        if old_h_mm <= 0.0 || new_h_mm <= 0.0 {
+            return;
+        }
+        self.sync_active_track_out();
+        let shift_elements = |elements: &mut [LabelElement], track_old_h: f64, track_new_h: f64| {
+            let delta_y = (track_new_h - track_old_h) * 0.5;
+            for elem in elements.iter_mut() {
+                if let LabelElement::Object(obj) = elem {
+                    if obj.frame.height_mm > track_new_h {
+                        let scale = (track_new_h / obj.frame.height_mm).clamp(0.1, 1.0);
+                        obj.frame.height_mm *= scale;
+                        if let Some(cb) = &mut obj.content_box {
+                            cb.height_mm *= scale;
+                        }
+                    }
+                    let max_y = (track_new_h - obj.frame.height_mm).max(0.0);
+                    obj.frame.y_mm = (obj.frame.y_mm + delta_y).clamp(0.0, max_y);
+                }
+            }
+        };
+        let count = self.tracks.len();
+        for (idx, track) in self.tracks.iter_mut().enumerate() {
+            let mult = if track.joined_with_next && idx + 1 < count {
+                2.0
+            } else {
+                1.0
+            };
+            shift_elements(&mut track.elements, old_h_mm * mult, new_h_mm * mult);
+        }
+        self.sync_active_track_in();
     }
 
     pub fn document(&self) -> LabelDocument {
@@ -1226,6 +1364,10 @@ impl AppState {
     }
 
     pub fn printable_height_mm(&self) -> f64 {
+        f64::from(self.active_tape_width_px()) * 25.4 / f64::from(self.target_dpi())
+    }
+
+    pub fn single_strip_printable_height_mm(&self) -> f64 {
         f64::from(self.tape_width_px) * 25.4 / f64::from(self.target_dpi())
     }
 
@@ -1519,10 +1661,22 @@ impl AppState {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn add_text(&mut self) {
+        self.add_text_with_content("Label", false);
+    }
+
+    /// Interactive `+ Text` button: inserts an empty text box ready for typing,
+    /// focuses the text editor immediately, and places the caret at index 0.
+    pub fn add_blank_text(&mut self) {
+        self.add_text_with_content("", true);
+    }
+
+    fn add_text_with_content(&mut self, initial: &str, focus_editor: bool) {
+        self.ensure_tracks_nonempty();
         let element = if self.is_free_layout() {
             let mut object = LabelObject::text(
-                "Label".to_string(),
+                initial.to_string(),
                 self.default_object_frame(10.0, self.printable_height_mm()),
             );
             object.content_box = Some(content_box_for_frame(&object.frame));
@@ -1536,7 +1690,7 @@ impl AppState {
             LabelElement::Object(object)
         } else {
             LabelElement::Text {
-                content: "Label".to_string(),
+                content: initial.to_string(),
                 font_size: None,
                 align: TextAlign::Left,
                 rotation: 0.0,
@@ -1546,6 +1700,109 @@ impl AppState {
             }
         };
         self.add_element(element);
+        if focus_editor {
+            self.focus_text_editor = true;
+            if let Some(idx) = self.selected_element {
+                self.active_text_cursor = Some((idx, 0, 0));
+            }
+        }
+    }
+
+    /// Update the remembered default font family (persisted across launches)
+    /// whenever the user selects a font for any text element.
+    pub fn remember_last_used_font(&mut self, font: &str) {
+        let resolved =
+            ptouch_render::font::resolve_installed_family(font).unwrap_or_else(|| font.to_string());
+        if !resolved.is_empty() {
+            self.font_name = resolved;
+        }
+    }
+
+    /// Return a short, single-line sample from the currently selected text box
+    /// (or the first non-empty text element on the active label) so font pickers
+    /// preview the user's real characters instead of generic `"AaBb 123"`.
+    pub fn active_preview_sample_text(&self) -> Option<String> {
+        fn extract(el: &LabelElement) -> Option<&str> {
+            match el {
+                LabelElement::Text { content, .. } => Some(content.as_str()),
+                LabelElement::Object(LabelObject {
+                    content: ObjectContent::Text { content, .. },
+                    ..
+                }) => Some(content.as_str()),
+                _ => None,
+            }
+        }
+        let raw = self
+            .selected_element
+            .and_then(|idx| self.elements.get(idx))
+            .and_then(extract)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.elements
+                    .iter()
+                    .filter_map(extract)
+                    .find(|s| !s.trim().is_empty())
+            })?;
+        let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+        let compact: String = first_line.chars().take(18).collect();
+        (!compact.is_empty()).then_some(compact)
+    }
+
+    /// Stable profile key for remembering per-printer display and print
+    /// preferences (360 DPI, cut mode, margins, zoom, calibration).
+    pub fn current_printer_profile_key(&self) -> Option<String> {
+        match &self.printer_target {
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
+            PrinterTarget::Bluetooth { address, .. } if !address.trim().is_empty() => {
+                Some(format!("bt:{}", address.trim().to_ascii_uppercase()))
+            }
+            PrinterTarget::Network(ip) if !ip.trim().is_empty() => {
+                Some(format!("net:{}", ip.trim()))
+            }
+            _ => self.printer_model.as_deref().map(|m| {
+                let name = m.split(':').next().unwrap_or(m).trim();
+                format!("usb:{name}")
+            }),
+        }
+    }
+
+    /// Snapshot current printer-scoped preferences into `saved_printer_profiles`.
+    pub fn remember_current_printer_profile(&mut self) {
+        if let Some(key) = self.current_printer_profile_key() {
+            let prefs = crate::session_prefs::PrinterProfilePrefs::from_state(self);
+            self.saved_printer_profiles.insert(key, prefs);
+        }
+    }
+
+    /// Restore remembered preferences for the currently connected printer, if
+    /// saved in a previous session or before disconnecting.
+    pub fn restore_printer_profile(&mut self, quality_modes: bool) {
+        let Some(key) = self.current_printer_profile_key() else {
+            return;
+        };
+        let Some(prefs) = self.saved_printer_profiles.get(&key).cloned() else {
+            return;
+        };
+        let prefs = prefs.sanitized();
+        if quality_modes {
+            self.print_quality = prefs.print_quality;
+        } else {
+            self.print_quality = PrintQuality::Standard;
+        }
+        self.print_preview.cut_mode = prefs.cut_mode;
+        self.print_preview.margin = prefs.margin_preset;
+        if !self.printer_target.is_bluetooth() {
+            self.auto_cut = prefs.auto_cut;
+        }
+        self.zoom_fit = prefs.zoom_fit;
+        if !prefs.zoom_fit {
+            self.zoom = prefs.zoom;
+        }
+        if prefs.calibration_enabled {
+            self.calibration_enabled = true;
+            self.calibration.name = prefs.calibration_name;
+            self.calibration.offset_mm = prefs.calibration_offset_mm;
+        }
     }
 
     pub fn add_symbol(&mut self, symbol: &str) {
@@ -1715,6 +1972,970 @@ impl AppState {
         Ok(())
     }
 
+    pub fn ensure_tracks_nonempty(&mut self) {
+        if self.tracks.is_empty() {
+            let id = self.next_track_id.max(1);
+            self.next_track_id = id + 1;
+            self.tracks
+                .push(crate::tracks::LabelTrack::new(id, "Label 1"));
+            self.active_track = 0;
+        } else if self.active_track >= self.tracks.len() {
+            self.active_track = self.tracks.len() - 1;
+        }
+        // Never allow an absorbed bottom-half track of a 2x joined pair to remain active.
+        if self.active_track > 0 && self.tracks[self.active_track - 1].joined_with_next {
+            self.active_track -= 1;
+        }
+    }
+
+    /// Copy the active editor fields into `self.tracks[self.active_track]`.
+    pub fn sync_active_track_out(&mut self) {
+        self.ensure_tracks_nonempty();
+        let t = &mut self.tracks[self.active_track];
+        t.elements = self.elements.clone();
+        t.manual_width_mm = self.manual_width_mm;
+        t.custom_margins = self.custom_margins;
+        t.equal_margins = self.equal_margins;
+        t.margin_left_mm = self.margin_left_mm;
+        t.margin_right_mm = self.margin_right_mm;
+        t.flip_h = self.overall_flip_h;
+        t.flip_v = self.overall_flip_v;
+        t.preview_bitmap = self.preview_bitmap.clone();
+        t.preview_texture = self.preview_texture.clone();
+        t.preview_bounds = self.preview_bounds.clone();
+        t.preview_content_bounds = self.preview_content_bounds.clone();
+        t.preview_diagnostics = self.preview_diagnostics.clone();
+        t.needs_rerender = self.needs_rerender;
+    }
+
+    /// Load `self.tracks[self.active_track]` into the active editor fields.
+    pub fn sync_active_track_in(&mut self) {
+        self.ensure_tracks_nonempty();
+        let t = &self.tracks[self.active_track];
+        self.elements = t.elements.clone();
+        self.manual_width_mm = t.manual_width_mm;
+        self.custom_margins = t.custom_margins;
+        self.equal_margins = t.equal_margins;
+        self.margin_left_mm = t.margin_left_mm;
+        self.margin_right_mm = t.margin_right_mm;
+        self.overall_flip_h = t.flip_h;
+        self.overall_flip_v = t.flip_v;
+        self.preview_bitmap = t.preview_bitmap.clone();
+        self.preview_texture = t.preview_texture.clone();
+        self.preview_bounds = t.preview_bounds.clone();
+        self.preview_content_bounds = t.preview_content_bounds.clone();
+        self.preview_diagnostics = t.preview_diagnostics.clone();
+        self.needs_rerender = t.needs_rerender;
+    }
+
+    /// Active left/right margins in mm (`(0.0, 0.0)` when custom margins are disabled).
+    pub fn effective_margins_mm(&self) -> (f64, f64) {
+        if self.custom_margins {
+            let l = self.margin_left_mm.clamp(0.0, 100.0);
+            let r = if self.equal_margins {
+                l
+            } else {
+                self.margin_right_mm.clamp(0.0, 100.0)
+            };
+            (l, r)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Usable inner width (mm) between custom left and right margins when a
+    /// manual label width is set.
+    pub fn usable_width_mm(&self) -> Option<f64> {
+        let mw = self.manual_width_mm?;
+        let (ml, mr) = self.effective_margins_mm();
+        Some((mw - ml - mr).max(2.0))
+    }
+
+    /// Current usable inner width (mm) of the active label (manual width minus
+    /// margins if manual, otherwise rendered bitmap width minus margins).
+    pub fn active_usable_width_mm(&self) -> f64 {
+        if let Some(u) = self.usable_width_mm() {
+            return u;
+        }
+        let (ml, mr) = self.effective_margins_mm();
+        let dpi = f64::from(self.target_dpi().max(1));
+        let total = self
+            .preview_bitmap
+            .as_ref()
+            .map(|b| f64::from(b.width()) * 25.4 / dpi)
+            .unwrap_or(f64::from(crate::tracks::EMPTY_LABEL_DISPLAY_MM));
+        (total - ml - mr).max(2.0)
+    }
+
+    /// Enforce custom left/right margins on all freely positioned objects of
+    /// the active label when `custom_margins` is enabled and a manual width is
+    /// set: oversized objects are scaled down proportionally to fit between the
+    /// two margin lines, and X positions are clamped inside `[0, usable_w - w]`.
+    pub fn enforce_custom_margins(&mut self) {
+        if !self.custom_margins {
+            return;
+        }
+        let Some(usable_w) = self.usable_width_mm() else {
+            return;
+        };
+        let mut changed = false;
+        let max_h = self.printable_height_mm();
+        for el in &mut self.elements {
+            let Some(obj) = el.as_object_mut() else {
+                continue;
+            };
+            if obj.scene.as_ref().is_some_and(|s| s.anchor.is_some()) {
+                continue;
+            }
+            if !obj
+                .layout
+                .as_ref()
+                .is_some_and(|p| p.placement == ptouch_render::object_layout::Placement::Free)
+            {
+                continue;
+            }
+            let (sin, cos) = f64::from(obj.rotation).to_radians().sin_cos();
+            let cur_w = obj.content_box.as_ref().map_or(obj.frame.width_mm, |c| {
+                c.width_mm * cos.abs() + c.height_mm * sin.abs()
+            });
+            if cur_w > usable_w + 1e-4 && cur_w > 0.1 {
+                let scale = (usable_w / cur_w).clamp(0.05, 1.0);
+                if let Some(c) = &mut obj.content_box {
+                    c.width_mm *= scale;
+                    c.height_mm *= scale;
+                }
+                obj.frame.width_mm *= scale;
+                obj.frame.height_mm = (obj.frame.height_mm * scale).min(max_h);
+                if let ObjectContent::Text {
+                    font_size: Some(sz),
+                    styles,
+                    ..
+                } = &mut obj.content
+                {
+                    *sz = (*sz * scale as f32).clamp(1.0, 512.0);
+                    for span in styles {
+                        if let Some(s) = &mut span.style.font_size {
+                            *s = (*s * scale as f32).clamp(1.0, 512.0);
+                        }
+                    }
+                }
+                changed = true;
+            }
+            let new_w = obj.content_box.as_ref().map_or(obj.frame.width_mm, |c| {
+                c.width_mm * cos.abs() + c.height_mm * sin.abs()
+            });
+            let max_x = (usable_w - new_w).max(0.0);
+            if obj.frame.x_mm > max_x + 1e-4 {
+                obj.frame.x_mm = max_x;
+                changed = true;
+            }
+            let max_y = (max_h - obj.frame.height_mm).max(0.0);
+            if obj.frame.y_mm > max_y + 1e-4 {
+                obj.frame.y_mm = max_y;
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_dirty();
+            self.print_preview.needs_refresh = true;
+        }
+    }
+
+    /// Effective printable tape height in pixels for a track (doubled when
+    /// joined with the next track into a double-height span).
+    pub fn track_tape_width_px(&self, idx: usize) -> u32 {
+        let joined = self
+            .tracks
+            .get(idx)
+            .is_some_and(|t| t.joined_with_next && idx + 1 < self.tracks.len());
+        if joined {
+            self.tape_width_px.saturating_mul(2)
+        } else {
+            self.tape_width_px
+        }
+    }
+
+    /// Effective printable tape height in pixels for the active track.
+    pub fn active_tape_width_px(&self) -> u32 {
+        self.track_tape_width_px(self.active_track)
+    }
+
+    /// True when the print quality selector (including `180×360 High-Res`)
+    /// should be available: either the connected printer supports quality
+    /// modes, or we are editing offline so the user can design at their
+    /// printer's `180×360` resolution without powering it on.
+    pub fn can_use_quality_modes(&self) -> bool {
+        self.printer_quality_modes || !self.printer_connected
+    }
+
+    /// True when 180×360 DPI High-Res printing & preview mode is active on a
+    /// 180-DPI vertical printhead (e.g., PT-E560BT), online or offline.
+    pub fn is_high_res_180x360(&self) -> bool {
+        self.can_use_quality_modes()
+            && self.target_dpi() == 180
+            && self.print_quality == PrintQuality::HighRes
+    }
+
+    /// Horizontal/display DPI used for canvas preview scaling and rulers
+    /// (`360` when `180×360 High-Res` is active, otherwise `target_dpi()`).
+    pub fn preview_render_dpi(&self) -> u16 {
+        if self.is_high_res_180x360() {
+            360
+        } else {
+            self.target_dpi()
+        }
+    }
+
+    /// Display vertical height in square screen pixels for the active track
+    /// (`2 × active_tape_width_px` in `180×360 High-Res` so rectangular thermal
+    /// dots display at true 1:1 physical proportions).
+    pub fn preview_display_tape_px(&self) -> u32 {
+        if self.is_high_res_180x360() {
+            self.active_tape_width_px().saturating_mul(2)
+        } else {
+            self.active_tape_width_px()
+        }
+    }
+
+    /// True if track `idx` is the absorbed bottom half of track `idx - 1`.
+    pub fn is_track_absorbed_by_prev(&self, idx: usize) -> bool {
+        idx > 0
+            && self
+                .tracks
+                .get(idx - 1)
+                .is_some_and(|prev| prev.joined_with_next)
+    }
+
+    /// Proportionally rescale all objects across all label tracks when the
+    /// inserted tape cartridge height changes (e.g. swapping 24 mm -> 12 mm).
+    pub fn rescale_all_tracks_for_tape_height(
+        &mut self,
+        old_printable_h_mm: f64,
+        new_printable_h_mm: f64,
+    ) {
+        if !old_printable_h_mm.is_finite()
+            || !new_printable_h_mm.is_finite()
+            || old_printable_h_mm <= 0.0
+            || new_printable_h_mm <= 0.0
+        {
+            return;
+        }
+        let scale = new_printable_h_mm / old_printable_h_mm;
+        if !scale.is_finite() || (scale - 1.0).abs() < 1e-4 {
+            return;
+        }
+        self.sync_active_track_out();
+        let track_count = self.tracks.len();
+        for (idx, track) in self.tracks.iter_mut().enumerate() {
+            let max_h = if track.joined_with_next && idx + 1 < track_count {
+                new_printable_h_mm * 2.0
+            } else {
+                new_printable_h_mm
+            };
+            if let Some(w) = &mut track.manual_width_mm {
+                *w = (*w * scale).clamp(
+                    crate::tracks::MIN_MANUAL_WIDTH_MM,
+                    crate::tracks::MAX_MANUAL_WIDTH_MM,
+                );
+            }
+            for element in &mut track.elements {
+                match element {
+                    LabelElement::Object(obj) => {
+                        obj.frame.x_mm = (obj.frame.x_mm * scale).max(0.0);
+                        obj.frame.y_mm = (obj.frame.y_mm * scale).max(0.0);
+                        obj.frame.width_mm = (obj.frame.width_mm * scale).max(0.5);
+                        obj.frame.height_mm = (obj.frame.height_mm * scale).clamp(0.5, max_h);
+                        if obj.frame.y_mm + obj.frame.height_mm > max_h {
+                            obj.frame.y_mm = (max_h - obj.frame.height_mm).max(0.0);
+                        }
+                        if let Some(cbox) = &mut obj.content_box {
+                            cbox.width_mm = (cbox.width_mm * scale).max(0.5);
+                            cbox.height_mm = (cbox.height_mm * scale).clamp(0.5, max_h);
+                            cbox.offset_x_mm *= scale;
+                            cbox.offset_y_mm *= scale;
+                        }
+                        if let Some(border) = &mut obj.border {
+                            border.width_mm = (border.width_mm * scale).clamp(0.15, 5.0);
+                            border.padding_mm = (border.padding_mm * scale).clamp(0.0, 10.0);
+                        }
+                        match &mut obj.content {
+                            ObjectContent::Text {
+                                font_size, styles, ..
+                            } => {
+                                if let Some(sz) = font_size {
+                                    *sz = (*sz * scale as f32).clamp(3.0, 200.0);
+                                }
+                                for span in styles {
+                                    if let Some(sz) = &mut span.style.font_size {
+                                        *sz = (*sz * scale as f32).clamp(3.0, 200.0);
+                                    }
+                                }
+                            }
+                            ObjectContent::Shape { style } => {
+                                if style.stroke_width_mm > 0.0 {
+                                    style.stroke_width_mm =
+                                        (style.stroke_width_mm * scale).clamp(0.15, 10.0);
+                                }
+                            }
+                            ObjectContent::Frame { style } => {
+                                style.stroke_width_mm =
+                                    (style.stroke_width_mm * scale).clamp(0.15, 10.0);
+                                style.corner_size_mm =
+                                    (style.corner_size_mm * scale).clamp(0.0, 20.0);
+                            }
+                            ObjectContent::Table { table } => {
+                                for col in &mut table.columns_mm {
+                                    *col = (*col * scale).max(1.0);
+                                }
+                                for row in &mut table.rows_mm {
+                                    *row = (*row * scale).max(1.0);
+                                }
+                                if table.outer_border_mm > 0.0 {
+                                    table.outer_border_mm =
+                                        (table.outer_border_mm * scale).clamp(0.15, 5.0);
+                                }
+                                if table.inner_grid_mm > 0.0 {
+                                    table.inner_grid_mm =
+                                        (table.inner_grid_mm * scale).clamp(0.15, 5.0);
+                                }
+                                table.cell_padding_mm =
+                                    (table.cell_padding_mm * scale).clamp(0.0, 10.0);
+                                for cell in &mut table.cells {
+                                    if let Some(sz) = &mut cell.font_size {
+                                        *sz = (*sz * scale as f32).clamp(3.0, 200.0);
+                                    }
+                                }
+                            }
+                            ObjectContent::Image { .. }
+                            | ObjectContent::Line { .. }
+                            | ObjectContent::Barcode { .. }
+                            | ObjectContent::CutMark
+                            | ObjectContent::Padding => {}
+                        }
+                    }
+                    LabelElement::Text { font_size, .. } => {
+                        if let Some(sz) = font_size {
+                            *sz = (*sz * scale as f32).clamp(3.0, 200.0);
+                        }
+                    }
+                    LabelElement::Padding { pixels } => {
+                        *pixels = ((*pixels as f64 * scale).round() as u32).max(1);
+                    }
+                    LabelElement::Image { .. } | LabelElement::CutMark => {}
+                }
+            }
+            track.needs_rerender = true;
+        }
+        self.sync_active_track_in();
+        self.zoom_fit = true;
+        self.mark_dirty();
+        self.mark_all_tracks_dirty();
+        self.print_preview.needs_refresh = true;
+    }
+
+    /// Mark every track dirty (e.g. after tape width, DPI, or font change).
+    pub fn mark_all_tracks_dirty(&mut self) {
+        for track in &mut self.tracks {
+            track.needs_rerender = true;
+        }
+        self.needs_rerender = true;
+    }
+
+    /// Switch the active label track to `idx`.
+    pub fn activate_track(&mut self, idx: usize) {
+        self.ensure_tracks_nonempty();
+        if idx >= self.tracks.len() {
+            return;
+        }
+        let target_idx = if self.is_track_absorbed_by_prev(idx) {
+            idx - 1
+        } else {
+            idx
+        };
+        if target_idx == self.active_track {
+            return;
+        }
+        self.sync_active_track_out();
+        self.active_track = target_idx;
+        self.sync_active_track_in();
+        self.select_canvas_target(None);
+        self.selection.clear();
+        self.selected_element = None;
+        self.editor_generation = self.editor_generation.wrapping_add(1);
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.history = Default::default();
+        self.output_range = Default::default();
+        self.print_preview.needs_refresh = true;
+    }
+
+    /// Add a new blank label directly below the last track and activate it.
+    pub fn add_track(&mut self) {
+        self.sync_active_track_out();
+        let id = self.next_track_id.max(1);
+        self.next_track_id = id + 1;
+        let name = format!("Label {}", self.tracks.len() + 1);
+        let mut track = crate::tracks::LabelTrack::new(id, name);
+        track.custom_margins = self.custom_margins;
+        track.equal_margins = self.equal_margins;
+        track.margin_left_mm = self.margin_left_mm;
+        track.margin_right_mm = self.margin_right_mm;
+        self.tracks.push(track);
+        let new_idx = self.tracks.len() - 1;
+        self.activate_track(new_idx);
+        self.status_message = format!("Added {}", self.tracks[new_idx].name);
+    }
+
+    /// Duplicate track `idx` right below it and activate the copy.
+    pub fn duplicate_track(&mut self, idx: usize) {
+        self.sync_active_track_out();
+        if idx >= self.tracks.len() {
+            return;
+        }
+        let id = self.next_track_id.max(1);
+        self.next_track_id = id + 1;
+        let src = &self.tracks[idx];
+        let mut copy = crate::tracks::LabelTrack::new(id, format!("{} Copy", src.name));
+        copy.elements = src.elements.clone();
+        copy.manual_width_mm = src.manual_width_mm;
+        copy.custom_margins = src.custom_margins;
+        copy.equal_margins = src.equal_margins;
+        copy.margin_left_mm = src.margin_left_mm;
+        copy.margin_right_mm = src.margin_right_mm;
+        copy.flip_h = src.flip_h;
+        copy.flip_v = src.flip_v;
+        copy.needs_rerender = true;
+        let insert_at = idx + 1;
+        self.tracks.insert(insert_at, copy);
+        if self.active_track >= insert_at {
+            self.active_track += 1;
+        }
+        self.activate_track(insert_at);
+        self.status_message = format!("Duplicated {}", self.tracks[insert_at].name);
+    }
+
+    /// Delete track `idx` (or clear it if it is the sole track).
+    pub fn delete_track(&mut self, idx: usize) {
+        self.sync_active_track_out();
+        if idx >= self.tracks.len() {
+            return;
+        }
+        if self.tracks.len() <= 1 {
+            let t = &mut self.tracks[0];
+            let name = t.name.clone();
+            t.elements.clear();
+            t.manual_width_mm = None;
+            t.flip_h = false;
+            t.flip_v = false;
+            t.preview_bitmap = None;
+            t.preview_texture = None;
+            t.preview_bounds.clear();
+            t.preview_content_bounds.clear();
+            t.preview_diagnostics.clear();
+            t.needs_rerender = true;
+            self.sync_active_track_in();
+            self.select_canvas_target(None);
+            self.selection.clear();
+            self.selected_element = None;
+            self.editor_generation = self.editor_generation.wrapping_add(1);
+            self.selection_revision = self.selection_revision.wrapping_add(1);
+            self.history = Default::default();
+            self.print_preview.needs_refresh = true;
+            self.status_message = format!("Cleared {name}");
+            return;
+        }
+        let removed_name = self.tracks[idx].name.clone();
+        self.tracks.remove(idx);
+        let new_active = if idx < self.active_track {
+            self.active_track - 1
+        } else {
+            self.active_track.min(self.tracks.len() - 1)
+        };
+        self.active_track = new_active;
+        self.sync_active_track_in();
+        self.select_canvas_target(None);
+        self.selection.clear();
+        self.selected_element = None;
+        self.editor_generation = self.editor_generation.wrapping_add(1);
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.history = Default::default();
+        self.print_preview.needs_refresh = true;
+        self.status_message = format!("Deleted {removed_name}");
+    }
+
+    /// Set or clear manual label width (disabling/enabling auto-width) on track `idx`.
+    pub fn set_track_manual_width(&mut self, idx: usize, width_mm: Option<f64>) {
+        self.sync_active_track_out();
+        if idx >= self.tracks.len() {
+            return;
+        }
+        let clamped = width_mm.map(|w| {
+            w.clamp(
+                crate::tracks::MIN_MANUAL_WIDTH_MM,
+                crate::tracks::MAX_MANUAL_WIDTH_MM,
+            )
+        });
+        self.tracks[idx].manual_width_mm = clamped;
+        self.tracks[idx].needs_rerender = true;
+        if idx == self.active_track {
+            self.manual_width_mm = clamped;
+            self.output_range = Default::default();
+            if self.custom_margins && clamped.is_some() {
+                self.enforce_custom_margins();
+            }
+            self.needs_rerender = true;
+        }
+        self.print_preview.needs_refresh = true;
+    }
+
+    /// Join track `idx` with track `idx + 1` into a single double-height label,
+    /// or split a joined pair back into two separate labels.
+    pub fn toggle_join_track(&mut self, idx: usize) {
+        self.sync_active_track_out();
+        if idx + 1 >= self.tracks.len() {
+            return;
+        }
+        let strip_h_mm = self.single_strip_printable_height_mm();
+        if self.tracks[idx].joined_with_next {
+            // Split: move elements whose center sits in the bottom half back to idx + 1.
+            self.tracks[idx].joined_with_next = false;
+            let mut keep_top = Vec::new();
+            let mut move_bot = Vec::new();
+            for mut el in std::mem::take(&mut self.tracks[idx].elements) {
+                let in_bottom = el.as_object().is_some_and(|o| {
+                    let cy = o.frame.y_mm + o.frame.height_mm * 0.5;
+                    cy >= strip_h_mm
+                });
+                if in_bottom {
+                    if let Some(o) = el.as_object_mut() {
+                        o.frame.y_mm = (o.frame.y_mm - strip_h_mm).max(0.0);
+                    }
+                    move_bot.push(el);
+                } else {
+                    if let Some(o) = el.as_object_mut() {
+                        o.frame.height_mm = o.frame.height_mm.min(strip_h_mm);
+                        o.frame.y_mm = o.frame.y_mm.min((strip_h_mm - o.frame.height_mm).max(0.0));
+                    }
+                    keep_top.push(el);
+                }
+            }
+            self.tracks[idx].elements = keep_top;
+            self.tracks[idx + 1].elements.extend(move_bot);
+            self.tracks[idx].needs_rerender = true;
+            self.tracks[idx + 1].needs_rerender = true;
+            self.active_track = idx;
+            self.sync_active_track_in();
+            self.print_preview.needs_refresh = true;
+            self.status_message = format!(
+                "Split {} and {} back into two separate labels",
+                self.tracks[idx].name,
+                self.tracks[idx + 1].name
+            );
+        } else {
+            // Ensure idx is not itself absorbed by idx - 1, and idx + 1 is not joined downward.
+            if self.is_track_absorbed_by_prev(idx) || self.tracks[idx + 1].joined_with_next {
+                self.status_message =
+                    "Only two adjacent unjoined labels can be snapped together.".into();
+                return;
+            }
+            let mut bottom_els = std::mem::take(&mut self.tracks[idx + 1].elements);
+            for el in &mut bottom_els {
+                if let Some(o) = el.as_object_mut() {
+                    o.frame.y_mm += strip_h_mm;
+                }
+            }
+            self.tracks[idx].elements.extend(bottom_els);
+            self.tracks[idx].joined_with_next = true;
+            self.tracks[idx].needs_rerender = true;
+            self.tracks[idx + 1].needs_rerender = true;
+            self.active_track = idx;
+            self.sync_active_track_in();
+            self.select_canvas_target(None);
+            self.selection.clear();
+            self.selected_element = None;
+            self.editor_generation = self.editor_generation.wrapping_add(1);
+            self.selection_revision = self.selection_revision.wrapping_add(1);
+            self.needs_rerender = true;
+            self.mark_all_tracks_dirty();
+            self.print_preview.needs_refresh = true;
+            self.status_message = format!(
+                "Joined {} + {} into one double-height label (prints as Top + Bottom strips)",
+                self.tracks[idx].name,
+                self.tracks[idx + 1].name
+            );
+        }
+    }
+
+    /// Copy selected element(s) (and their attached scene children) into the
+    /// in-app element clipboard for Ctrl+V paste at the mouse pointer.
+    pub fn copy_selected_to_clipboard(&mut self) -> bool {
+        let mut selected = self.selected_indices();
+        if selected.is_empty()
+            && let Some(idx) = self.selected_element
+            && idx < self.elements.len()
+        {
+            selected.push(idx);
+        }
+        if selected.is_empty() {
+            return false;
+        }
+        let mut all = std::collections::BTreeSet::new();
+        for idx in selected {
+            all.insert(idx);
+            all.extend(ptouch_render::scene::children(&self.elements, idx));
+        }
+        self.clipboard_elements = all
+            .into_iter()
+            .filter_map(|i| self.elements.get(i).cloned())
+            .collect();
+        let n = self.clipboard_elements.len();
+        self.status_message = format!(
+            "Copied {} element{} — press Ctrl+V on any label to paste at mouse pointer",
+            n,
+            if n == 1 { "" } else { "s" }
+        );
+        !self.clipboard_elements.is_empty()
+    }
+
+    /// Paste copied elements at the current mouse pointer position on the
+    /// hovered label (or shifted +3 mm on the active label if pointer is off-canvas).
+    pub fn paste_from_clipboard_at_pointer(&mut self) -> bool {
+        if self.clipboard_elements.is_empty() {
+            return false;
+        }
+        let mut clones = self.clipboard_elements.clone();
+        // Switch active track if the user is hovering a different label.
+        let target_pos = self.last_canvas_pointer_mm;
+        if let Some((track_idx, _, _)) = target_pos
+            && track_idx < self.tracks.len()
+            && track_idx != self.active_track
+            && !self.is_track_absorbed_by_prev(track_idx)
+        {
+            self.activate_track(track_idx);
+        }
+        let max_h = self.printable_height_mm();
+        // Compute bounding origin of copied objects so multi-element paste keeps relative layout.
+        let min_x = clones
+            .iter()
+            .filter_map(|e| e.as_object().map(|o| o.frame.x_mm))
+            .fold(f64::INFINITY, f64::min);
+        let min_y = clones
+            .iter()
+            .filter_map(|e| e.as_object().map(|o| o.frame.y_mm))
+            .fold(f64::INFINITY, f64::min);
+        let origin_x = if min_x.is_finite() { min_x } else { 0.0 };
+        let origin_y = if min_y.is_finite() { min_y } else { 0.0 };
+
+        let mut next_scene_id = self
+            .elements
+            .iter()
+            .filter_map(|e| e.as_object()?.scene.as_ref().map(|s| s.id))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let mut id_remap = std::collections::HashMap::new();
+        for el in &clones {
+            if let Some(id) = el.as_object().and_then(|o| o.scene.as_ref().map(|s| s.id)) {
+                id_remap.insert(id, next_scene_id);
+                next_scene_id += 1;
+            }
+        }
+
+        let start_idx = self.elements.len();
+        for el in &mut clones {
+            if let Some(o) = el.as_object_mut() {
+                o.sequence = None;
+                o.frame.position = PositionMode::Absolute;
+                if let Some(layout) = &mut o.layout {
+                    layout.placement = ptouch_render::object_layout::Placement::Free;
+                    layout.padding_mm = 0.0;
+                }
+                if let Some(c) = &mut o.content_box {
+                    c.offset_x_mm = 0.0;
+                    c.offset_y_mm = 0.0;
+                }
+                if let Some((_, px, py)) = target_pos {
+                    let rel_x = o.frame.x_mm - origin_x;
+                    let rel_y = o.frame.y_mm - origin_y;
+                    o.frame.x_mm = (px + rel_x).max(0.0);
+                    let max_y = (max_h - o.frame.height_mm).max(0.0);
+                    o.frame.y_mm = (py + rel_y - o.frame.height_mm * 0.5).clamp(0.0, max_y);
+                } else {
+                    o.frame.x_mm = (o.frame.x_mm + 3.0).max(0.0);
+                }
+                if let Some(scene) = &mut o.scene {
+                    if let Some(&new_id) = id_remap.get(&scene.id) {
+                        scene.id = new_id;
+                    }
+                    if let Some(anchor) = &mut scene.anchor {
+                        if let Some(&new_host) = id_remap.get(&anchor.target) {
+                            anchor.target = new_host;
+                        } else {
+                            scene.anchor = None;
+                        }
+                    }
+                }
+            }
+            self.elements.push(el.clone());
+        }
+        let pasted_indices: Vec<usize> = (start_idx..self.elements.len()).collect();
+        if let Some(&first) = pasted_indices.first() {
+            self.set_selected_indices(&pasted_indices, Some(first));
+        }
+        self.mark_dirty();
+        self.status_message = format!(
+            "Pasted {} element{}{}",
+            pasted_indices.len(),
+            if pasted_indices.len() == 1 { "" } else { "s" },
+            if target_pos.is_some() {
+                " at mouse pointer"
+            } else {
+                ""
+            }
+        );
+        true
+    }
+
+    /// Paste raw PNG bytes from the system clipboard as a new image at the
+    /// mouse pointer on the hovered (or active) label.
+    pub fn paste_image_bytes_at_pointer(&mut self, png_bytes: Vec<u8>) -> bool {
+        let target_pos = self.last_canvas_pointer_mm;
+        if let Some((track_idx, _, _)) = target_pos
+            && track_idx < self.tracks.len()
+            && track_idx != self.active_track
+            && !self.is_track_absorbed_by_prev(track_idx)
+        {
+            self.activate_track(track_idx);
+        }
+        if !self.add_image_bytes(None, png_bytes) {
+            return false;
+        }
+        if let Some((_, px, py)) = target_pos
+            && let Some(idx) = self.selected_element
+        {
+            let max_h = self.printable_height_mm();
+            if let Some(obj) = self.elements.get_mut(idx).and_then(|e| e.as_object_mut()) {
+                obj.frame.x_mm = px.max(0.0);
+                obj.frame.y_mm = (py - obj.frame.height_mm * 0.5)
+                    .clamp(0.0, (max_h - obj.frame.height_mm).max(0.0));
+            }
+            if self.custom_margins {
+                self.enforce_custom_margins();
+            }
+            self.mark_dirty();
+        }
+        self.status_message =
+            "Pasted image from clipboard (adjust Shading & Blackpoint on the right)".into();
+        true
+    }
+
+    /// Move an element (and any attached scene children) from `from_track` to
+    /// `to_track` at `(new_x_mm, new_y_mm)`, activating `to_track` and selecting
+    /// the moved element.
+    pub fn move_element_to_track(
+        &mut self,
+        from_track: usize,
+        element_idx: usize,
+        to_track: usize,
+        new_x_mm: f64,
+        new_y_mm: f64,
+    ) -> Option<usize> {
+        self.sync_active_track_out();
+        if from_track >= self.tracks.len()
+            || to_track >= self.tracks.len()
+            || from_track == to_track
+            || element_idx >= self.tracks[from_track].elements.len()
+        {
+            return None;
+        }
+
+        // Collect the moved element plus any children anchored to its scene ID.
+        let host_id = self.tracks[from_track].elements[element_idx]
+            .as_object()
+            .and_then(|o| o.scene.as_ref())
+            .map(|s| s.id);
+
+        let mut remove_indices = vec![element_idx];
+        if let Some(hid) = host_id {
+            for (i, el) in self.tracks[from_track].elements.iter().enumerate() {
+                if i != element_idx
+                    && el
+                        .as_object()
+                        .and_then(|o| o.scene.as_ref())
+                        .and_then(|s| s.anchor.as_ref())
+                        .is_some_and(|a| a.target == hid)
+                {
+                    remove_indices.push(i);
+                }
+            }
+        }
+        remove_indices.sort_unstable();
+
+        // Extract in forward order, then remove in reverse order.
+        let mut moved: Vec<LabelElement> = remove_indices
+            .iter()
+            .map(|&i| self.tracks[from_track].elements[i].clone())
+            .collect();
+        for &i in remove_indices.iter().rev() {
+            self.tracks[from_track].elements.remove(i);
+        }
+
+        // Position the moved primary element at the drop coordinates in `to_track`.
+        let clamped_x = new_x_mm.max(0.0);
+        let clamped_y = new_y_mm.clamp(0.0, self.printable_height_mm().max(1.0));
+        if let Some(primary) = moved.first_mut() {
+            match primary {
+                LabelElement::Object(obj) => {
+                    obj.frame.position = PositionMode::Absolute;
+                    obj.frame.x_mm = clamped_x;
+                    obj.frame.y_mm = clamped_y;
+                    obj.sequence = None;
+                    if let Some(scene) = &mut obj.scene {
+                        scene.anchor = None;
+                    }
+                }
+                LabelElement::Text { text_box, .. } => {
+                    let frame = text_box.get_or_insert_with(TextBox::default);
+                    frame.position = PositionMode::Absolute;
+                    frame.x_mm = clamped_x;
+                    frame.y_mm = clamped_y;
+                }
+                _ => {}
+            }
+        }
+
+        // Avoid scene ID collisions in the destination track.
+        let mut next_scene_id = self.tracks[to_track]
+            .elements
+            .iter()
+            .filter_map(LabelElement::as_object)
+            .filter_map(|o| o.scene.as_ref().map(|s| s.id))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let mut remapped_host: Option<(u64, u64)> = None;
+        for (k, el) in moved.iter_mut().enumerate() {
+            if let Some(obj) = el.as_object_mut()
+                && let Some(scene) = &mut obj.scene
+            {
+                let old_id = scene.id;
+                let new_id = next_scene_id;
+                next_scene_id += 1;
+                scene.id = new_id;
+                if k == 0 {
+                    remapped_host = Some((old_id, new_id));
+                } else if let Some((old_h, new_h)) = remapped_host
+                    && let Some(anchor) = &mut scene.anchor
+                    && anchor.target == old_h
+                {
+                    anchor.target = new_h;
+                }
+            }
+        }
+
+        let new_primary_idx = self.tracks[to_track].elements.len();
+        self.tracks[to_track].elements.extend(moved);
+        self.tracks[from_track].needs_rerender = true;
+        self.tracks[to_track].needs_rerender = true;
+
+        // Activate destination track and select the dropped object.
+        self.active_track = to_track;
+        self.sync_active_track_in();
+        self.selected_element = Some(new_primary_idx);
+        self.selection.clear();
+        self.select_canvas_target(Some(CanvasTarget {
+            element: new_primary_idx,
+            edit: CanvasEditTarget::Content,
+        }));
+        self.editor_generation = self.editor_generation.wrapping_add(1);
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.history = Default::default();
+        self.edit_revision = self.edit_revision.wrapping_add(1);
+        self.print_preview.needs_refresh = true;
+        self.status_message = format!("Moved object to {}", self.tracks[to_track].name);
+        Some(new_primary_idx)
+    }
+
+    /// Build a [`LabelDocument`] for track `idx` using global tape/dpi/font settings.
+    pub fn track_document(&self, idx: usize) -> LabelDocument {
+        if idx == self.active_track {
+            return self.document();
+        }
+        let t = &self.tracks[idx];
+        let version = t
+            .elements
+            .iter()
+            .fold(self.document_version, |version, element| {
+                version.max(element.minimum_version())
+            });
+        LabelDocument {
+            version,
+            tape_width_mm: self.tape_width_mm,
+            dpi: self.design_dpi,
+            font_name: self.font_name.clone(),
+            font_margin: self.font_margin,
+            flip_h: t.flip_h,
+            flip_v: t.flip_v,
+            elements: t.elements.clone(),
+        }
+    }
+
+    /// True when at least one track contains printable elements.
+    pub fn any_printable_track(&self) -> bool {
+        if !self.elements.is_empty() {
+            return true;
+        }
+        self.tracks
+            .iter()
+            .enumerate()
+            .any(|(i, t)| i != self.active_track && t.has_printable_elements())
+    }
+
+    /// Reset tracks to a single track synced from the active single document.
+    pub fn reset_tracks_from_single_doc(&mut self) {
+        let mut t = crate::tracks::LabelTrack::new(1, "Label 1");
+        t.elements = self.elements.clone();
+        t.flip_h = self.overall_flip_h;
+        t.flip_v = self.overall_flip_v;
+        t.manual_width_mm = None;
+        t.needs_rerender = true;
+        self.tracks = vec![t];
+        self.active_track = 0;
+        self.next_track_id = 2;
+        self.manual_width_mm = None;
+        self.custom_margins = false;
+        self.equal_margins = true;
+        self.margin_left_mm = 2.0;
+        self.margin_right_mm = 2.0;
+        self.pending_delete_track = None;
+    }
+
+    /// Populate all tracks from a loaded multi-track project.
+    pub fn load_tracks(&mut self, loaded: Vec<crate::tracks::LoadedTrack>, active: usize) {
+        self.tracks.clear();
+        let mut next_id = 1u64;
+        for lt in loaded {
+            let mut t = crate::tracks::LabelTrack::new(next_id, lt.name);
+            next_id += 1;
+            t.elements = lt.elements;
+            t.manual_width_mm = lt.manual_width_mm;
+            t.custom_margins = lt.custom_margins;
+            t.equal_margins = lt.equal_margins;
+            t.margin_left_mm = lt.margin_left_mm;
+            t.margin_right_mm = lt.margin_right_mm;
+            t.joined_with_next = lt.joined_with_next;
+            t.flip_h = lt.flip_h;
+            t.flip_v = lt.flip_v;
+            t.needs_rerender = true;
+            self.tracks.push(t);
+        }
+        self.next_track_id = next_id;
+        self.ensure_tracks_nonempty();
+        self.active_track = active.min(self.tracks.len() - 1);
+        self.sync_active_track_in();
+        self.pending_delete_track = None;
+        self.mark_all_tracks_dirty();
+    }
+
     pub fn is_printer_busy(&self) -> bool {
         #[cfg(target_os = "linux")]
         if self.network_discovering {
@@ -1757,11 +2978,13 @@ impl AppState {
         error: Option<String>,
     ) {
         let initial_blank = self.elements.is_empty()
-            && self.project.labels.is_empty()
             && self.document_session.current_path().is_none()
             && !self.document_session.is_modified(&self.document());
         let old_geometry = (self.target_dpi(), self.tape_width_mm, self.tape_width_px);
+        let old_preview_dpi = self.preview_render_dpi();
+        let was_connected = self.printer_connected;
         self.printer_connected = true;
+        self.last_connected_target = Some(self.printer_target.clone());
         self.preview_status = None;
         self.preview_uses_printer = true;
         self.connecting = false;
@@ -1770,6 +2993,10 @@ impl AppState {
         self.printer_quality_modes = false;
         self.print_quality = PrintQuality::Standard;
         self.printer_model = Some(info.name.to_string());
+        if !was_connected {
+            self.restore_printer_profile(false);
+        }
+        self.remember_current_printer_profile();
         self.printer_device = Some(info);
         self.printer_manual_tape = status.is_none();
         self.printer_media_error = error;
@@ -1789,8 +3016,13 @@ impl AppState {
             }
         }));
         self.update_tape_pixels();
-        if old_geometry != (self.target_dpi(), self.tape_width_mm, self.tape_width_px) {
-            self.mark_dirty();
+        let new_preview_dpi = self.preview_render_dpi();
+        self.rescale_zoom_for_dpi(old_preview_dpi, new_preview_dpi);
+        if old_geometry != (self.target_dpi(), self.tape_width_mm, self.tape_width_px)
+            || new_preview_dpi != old_preview_dpi
+        {
+            self.mark_all_tracks_dirty();
+            self.print_preview.needs_refresh = true;
         }
         if initial_blank {
             self.document_session.reset(&self.document());

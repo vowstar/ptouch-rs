@@ -120,6 +120,7 @@ pub(super) fn print(
         .map_err(|error| PrintFailure {
             needs_check: matches!(error, PtouchError::NetworkTransferInterrupted),
             message: error.to_string(),
+            tape_changed: None,
         })
 }
 

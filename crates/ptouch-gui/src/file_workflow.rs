@@ -50,22 +50,28 @@ pub fn save(state: &mut AppState, kind: SaveKind) -> bool {
 }
 
 pub fn save_to(state: &mut AppState, kind: SaveKind, selected: Option<&Path>) -> bool {
+    state.sync_active_track_out();
     let document = state.document();
-    state.project.sync(&document);
-    let result = if state.project.labels.is_empty() {
+    let is_plain_single = state.tracks.len() == 1
+        && state.tracks[0].manual_width_mm.is_none()
+        && !state.tracks[0].custom_margins
+        && !state.tracks[0].joined_with_next
+        && state.tracks[0].name == "Label 1";
+    let result = if is_plain_single {
         state.document_session.save(kind, selected, &document)
     } else {
-        state.document_session.save_project(
-            kind,
-            selected,
-            &document,
-            &state.project.labels,
-            state.project.active,
-        )
+        match crate::tracks::serialize_project_toml(&document, &state.tracks, state.active_track) {
+            Ok(toml_text) => state
+                .document_session
+                .save_with_toml(kind, selected, &document, &toml_text),
+            Err(err) => {
+                state.status_message = format!("Cannot save layout: {err}");
+                return false;
+            }
+        }
     };
     match result {
         Ok(Some(path)) => {
-            state.project.saved(&document);
             state.recent_files.remember(&path);
             set_file_status(state, "Saved", &path);
             true
@@ -105,25 +111,38 @@ pub fn open_path(state: &mut AppState, path: &Path) -> Result<(), String> {
     {
         return import_lbx_path(state, path);
     }
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let project = ptouch_render::studio_project::parse_studio_project(&text)?;
-    let standard = project.tracks.len() == 1
-        && project.tracks[0].name == "Label 1"
-        && project.tracks[0].page() == Default::default()
-        && !project.tracks[0].joined_with_next;
-    crate::panels::toolbar::apply_layout(state, project.document)?;
-    state.project = if standard {
-        Default::default()
-    } else {
-        crate::project::Project::open(project.tracks, project.active_track)
-    };
-    state.project.saved(&state.document());
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let loaded = crate::tracks::parse_project_toml(&text)?;
+    crate::panels::toolbar::apply_layout(state, loaded.document)?;
+    state.load_tracks(loaded.tracks, loaded.active_track);
     state
         .document_session
         .opened(path.to_path_buf(), &state.document());
     state.file_baseline_pending = true;
     state.history = Default::default();
+    state.print_preview.reset();
     state.recent_files.remember(path);
+    if let Some(csv_path) = crate::print_preview::adjacent_csv(path) {
+        match crate::print_preview::load_csv_batch(
+            &state.document(),
+            &csv_path,
+            state.tape_width_px,
+            state.target_dpi(),
+        ) {
+            Ok(batch) => {
+                let count = batch.rows.len();
+                state.print_preview.csv_batch = Some(batch);
+                state.print_preview.open = true;
+                state.print_preview.needs_refresh = false;
+                state.status_message = format!("Opened {} ({count} CSV rows)", file_name(path));
+                return Ok(());
+            }
+            Err(err) => {
+                state.status_message = format!("Opened {} (CSV skipped: {err})", file_name(path));
+                return Ok(());
+            }
+        }
+    }
     set_file_status(state, "Opened", path);
     Ok(())
 }
@@ -146,10 +165,11 @@ pub fn import_lbx_path(state: &mut AppState, path: &Path) -> Result<(), String> 
         ));
     }
     crate::panels::toolbar::apply_layout(state, result.document)?;
-    state.project = Default::default();
+    state.reset_tracks_from_single_doc();
     state.document_session.reset(&state.document());
     state.file_baseline_pending = false;
     state.history = Default::default();
+    state.print_preview.reset();
     let name = file_name(path);
     if result.warnings.is_empty() {
         state.lbx_import_warnings = None;
@@ -165,6 +185,12 @@ pub fn import_lbx_path(state: &mut AppState, path: &Path) -> Result<(), String> 
 }
 
 pub fn new_document(state: &mut AppState) {
+    let saved_margins = (
+        state.custom_margins,
+        state.equal_margins,
+        state.margin_left_mm,
+        state.margin_right_mm,
+    );
     let document = LabelDocument {
         version: DEFAULT_DOCUMENT_VERSION,
         tape_width_mm: state.tape_width_mm,
@@ -176,11 +202,24 @@ pub fn new_document(state: &mut AppState) {
         elements: Vec::new(),
     };
     state.restore_document(document);
+    state.reset_tracks_from_single_doc();
+    state.custom_margins = saved_margins.0;
+    state.equal_margins = saved_margins.1;
+    state.margin_left_mm = saved_margins.2;
+    state.margin_right_mm = saved_margins.3;
+    if let Some(track) = state.tracks.get_mut(0) {
+        track.custom_margins = saved_margins.0;
+        track.equal_margins = saved_margins.1;
+        track.margin_left_mm = saved_margins.2;
+        track.margin_right_mm = saved_margins.3;
+    }
+    state.zoom_fit = true;
+    state.tape_change_notice = None;
     state.file_view_generation = state.file_view_generation.wrapping_add(1);
     state.select_canvas_target(None);
     state.selection.clear();
     crate::output_tools::reset(state);
-    state.project = Default::default();
+    state.print_preview.reset();
     state.document_session.reset(&state.document());
     state.file_baseline_pending = false;
     state.history = Default::default();
@@ -194,7 +233,6 @@ pub fn finish_open(state: &mut AppState) {
         state.file_baseline_pending = false;
         if let Some(path) = state.document_session.current_path().map(Path::to_path_buf) {
             state.document_session.opened(path, &state.document());
-            state.project.saved(&state.document());
         }
     }
 }
@@ -351,7 +389,7 @@ fn open_or_report(state: &mut AppState, path: &Path) {
 
 #[cfg(test)]
 pub fn window_title(state: &AppState) -> String {
-    title_with_modified(state, state.file_modified())
+    title_with_modified(state, state.document_session.is_modified(&state.document()))
 }
 
 fn title_with_modified(state: &AppState, is_modified: bool) -> String {
@@ -389,7 +427,7 @@ fn is_modified(ctx: &egui::Context, state: &AppState) -> bool {
     {
         return modified;
     }
-    let modified = state.file_modified();
+    let modified = state.document_session.is_modified(&state.document());
     ctx.data_mut(|data| data.insert_temp(key, (revision.0, revision.1, modified)));
     modified
 }
@@ -411,7 +449,7 @@ mod output_range_tests {
         assert!(state.selected_indices().is_empty());
         assert!(state.elements.is_empty());
         assert!(!state.history.can_undo());
-        assert!(!state.file_modified());
+        assert!(!state.document_session.is_modified(&state.document()));
     }
 
     #[test]

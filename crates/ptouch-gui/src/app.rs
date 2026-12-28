@@ -10,8 +10,9 @@ use log::{error, info};
 use ptouch_render::text::TextRenderer;
 
 use crate::panels;
+use crate::print_preview::PrintPreviewAction;
 use crate::printer_worker;
-use crate::state::{AppState, PrinterEvent, PrinterResponse};
+use crate::state::{AppState, PrinterCommand, PrinterEvent, PrinterResponse};
 
 /// The main P-Touch GUI application.
 pub struct PtouchApp {
@@ -22,17 +23,31 @@ pub struct PtouchApp {
     /// Receiver for responses from the printer worker thread.
     resp_rx: mpsc::Receiver<PrinterEvent>,
     smoke_frames: Option<u8>,
+    shot_capture: Option<(std::path::PathBuf, u8)>,
 }
 
 impl PtouchApp {
+    #[cfg(test)]
+    pub(crate) fn from_parts(state: AppState, resp_rx: mpsc::Receiver<PrinterEvent>) -> Self {
+        Self {
+            state,
+            renderer: TextRenderer::new(),
+            resp_rx,
+            smoke_frames: None,
+            shot_capture: None,
+        }
+    }
+
     /// Create a new application instance.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         smoke_test: bool,
         offline: bool,
         network: Option<std::net::IpAddr>,
+        initial_layout: Option<std::path::PathBuf>,
     ) -> Self {
         crate::graphics::notify_wayland_startup(cc);
+        crate::theme::apply(&cc.egui_ctx);
         setup_fallback_fonts(&cc.egui_ctx);
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -53,19 +68,13 @@ impl PtouchApp {
             .storage
             .and_then(|storage| eframe::get_value(storage, "wifi_address"))
             .flatten();
-        let restore = cc
-            .storage
-            .and_then(|storage| eframe::get_value(storage, "wifi_selected"))
-            .unwrap_or(false);
-        let printer_target =
-            if enable_printer && let Some(ip) = network.or(saved_ip.filter(|_| restore)) {
-                crate::state::PrinterTarget::Network(ip.to_string())
-            } else {
-                crate::state::PrinterTarget::Usb
-            };
+        let session_prefs = crate::session_prefs::SessionPrefs::load(cc.storage);
+
+        let shot_capture = std::env::var_os("PTOUCH_GUI_SHOT")
+            .filter(|v| !v.is_empty())
+            .map(|v| (std::path::PathBuf::from(v), 0u8));
         let mut app = Self {
             state: AppState {
-                printer_target,
                 saved_ip,
                 recent_files: crate::recent_files::RecentFiles::load(cc.storage),
                 calibration_profiles: cc
@@ -73,6 +82,10 @@ impl PtouchApp {
                     .and_then(|storage| eframe::get_value(storage, "calibration_profiles"))
                     .unwrap_or_default(),
                 available_fonts: ptouch_render::font::list_fonts(),
+                font_library: cc
+                    .storage
+                    .and_then(|storage| eframe::get_value(storage, "font_library"))
+                    .unwrap_or_default(),
                 printer_cmd_tx: enable_printer.then_some(cmd_tx),
                 printer_status: (!enable_printer).then(|| "Offline mode".to_string()),
                 ..AppState::default()
@@ -80,9 +93,53 @@ impl PtouchApp {
             renderer: TextRenderer::new(),
             resp_rx,
             smoke_frames: smoke_test.then_some(0),
+            shot_capture,
         };
-        if app.state.printer_target.is_network() {
+        let auto_poll = session_prefs.apply_to(&mut app.state, enable_printer, network);
+        if auto_poll {
             app.state.request_printer_status();
+        }
+        if let Some(path) = initial_layout
+            && let Err(error) = crate::file_workflow::open_path(&mut app.state, &path)
+        {
+            app.state.status_message = format!("Cannot open {}: {error}", path.display());
+        }
+        if std::env::var_os("PTOUCH_GUI_HIGH_RES").is_some()
+            && app.state.can_use_quality_modes()
+            && app.state.target_dpi() == 180
+        {
+            app.state.print_quality = ptouch_core::protocol::PrintQuality::HighRes;
+            app.state.mark_all_tracks_dirty();
+            app.state.print_preview.needs_refresh = true;
+        }
+        if std::env::var_os("PTOUCH_GUI_OPEN_PRINT_PREVIEW").is_some() {
+            app.state.print_preview.open = true;
+            app.state.print_preview.needs_refresh = true;
+        }
+        if std::env::var_os("PTOUCH_GUI_OPEN_CALIBRATION").is_some() {
+            app.state.calibration_open = true;
+        }
+        if let Some(val) = std::env::var_os("PTOUCH_GUI_OPEN_SYMBOLS") {
+            app.state.symbol_picker.open = true;
+            if val.to_string_lossy().eq_ignore_ascii_case("arrows") {
+                app.state.symbol_picker.category = crate::symbols::SymbolCategory::Arrows;
+            }
+        }
+        if std::env::var_os("PTOUCH_GUI_OPEN_FONTS").is_some() {
+            app.state.font_library.open_manager(
+                crate::font_preview::FontPickerTarget::LabelDefault,
+                Some(app.state.font_name.as_str()),
+            );
+        }
+        if std::env::var_os("PTOUCH_GUI_OPEN_INFO").is_some() {
+            app.state.info_open = true;
+        }
+        if std::env::var_os("PTOUCH_GUI_SELECT_FIRST").is_some() && !app.state.elements.is_empty() {
+            app.state
+                .select_canvas_target(Some(crate::state::CanvasTarget {
+                    element: 0,
+                    edit: crate::state::CanvasEditTarget::Content,
+                }));
         }
         app
     }
@@ -90,7 +147,6 @@ impl PtouchApp {
     /// Re-render the preview bitmap from the current element list.
     pub fn update_preview(&mut self, ctx: &egui::Context) {
         self.state.needs_rerender = false;
-        self.state.high_res_raster = None;
 
         let mut resolved = self.state.document();
         if let Err(error) = resolved
@@ -103,38 +159,33 @@ impl PtouchApp {
             self.state.elements = resolved.elements;
         }
 
-        if self.state.elements.is_empty() {
+        if self.state.elements.is_empty() && self.state.manual_width_mm.is_none() {
             self.state.preview_bitmap = None;
             self.state.preview_texture = None;
             self.state.preview_bounds.clear();
             self.state.preview_content_bounds.clear();
             self.state.preview_diagnostics.clear();
+            self.state.sync_active_track_out();
             return;
         }
 
-        let document = self.state.document();
-        let page = self.state.project.page();
-        let rendered = ptouch_render::document::render_document_with_margins(
-            &document,
-            self.state.tape_width_px,
-            self.state.target_dpi(),
+        let (margin_l, margin_r) = self.state.effective_margins_mm();
+        let tape_px = self.state.active_tape_width_px();
+        let high_res = self.state.is_high_res_180x360();
+        let (render_dpi, render_px) = if high_res {
+            (360u16, tape_px.saturating_mul(2))
+        } else {
+            (self.state.target_dpi(), tape_px)
+        };
+        let result = match ptouch_render::document::render_document_with_margins(
+            &self.state.document(),
+            render_px,
+            render_dpi,
             &mut self.renderer,
-            page.width_mm,
-            page.left_mm,
-            page.right_mm,
-        );
-        let result = match rendered.and_then(|mut result| {
-            if self.state.bluetooth_high_res() && result.bitmap.is_some() {
-                (self.state.high_res_raster, result.diagnostics) =
-                    ptouch_render::layout::render_high_res_page(
-                        document,
-                        self.state.tape_width_px,
-                        &mut self.renderer,
-                        page,
-                    )?;
-            }
-            Ok(result)
-        }) {
+            self.state.manual_width_mm,
+            margin_l,
+            margin_r,
+        ) {
             Ok(result) => {
                 if self.state.status_message.starts_with("Render error:") {
                     self.state.status_message = "Preview updated".to_string();
@@ -142,7 +193,13 @@ impl PtouchApp {
                 self.state.preview_bounds = result.bounds;
                 self.state.preview_content_bounds = result.content_bounds;
                 self.state.preview_diagnostics = result.diagnostics;
-                result.bitmap
+                result.bitmap.map(|bm| {
+                    if high_res {
+                        bm.downsample_vertical_2x(tape_px)
+                    } else {
+                        bm
+                    }
+                })
             }
             Err(e) => {
                 error!("Render failed: {}", e);
@@ -155,10 +212,7 @@ impl PtouchApp {
         };
 
         if let Some(ref bitmap) = result {
-            let rgba = match &self.state.high_res_raster {
-                Some(raster) => raster.to_rgba_image_stretched_y(2),
-                None => bitmap.to_rgba_image(),
-            };
+            let rgba = bitmap.to_rgba_image_stretched_y(if high_res { 2 } else { 1 });
             let max_side = ctx.input(|i| i.max_texture_side);
 
             let rgba = if rgba.width() as usize > max_side || rgba.height() as usize > max_side {
@@ -187,7 +241,107 @@ impl PtouchApp {
         }
 
         self.state.preview_bitmap = result;
+        self.state.sync_active_track_out();
         info!("Preview updated");
+    }
+
+    /// Render any inactive label tracks whose preview cache is dirty.
+    pub fn update_inactive_tracks(&mut self, ctx: &egui::Context) {
+        self.state.ensure_tracks_nonempty();
+        let active = self.state.active_track;
+        let high_res = self.state.is_high_res_180x360();
+        let render_dpi = if high_res {
+            360u16
+        } else {
+            self.state.target_dpi()
+        };
+        let max_side = ctx.input(|i| i.max_texture_side);
+        let count = self.state.tracks.len();
+        for idx in 0..count {
+            if idx == active || !self.state.tracks[idx].needs_rerender {
+                continue;
+            }
+            self.state.tracks[idx].needs_rerender = false;
+            let manual_w = self.state.tracks[idx].manual_width_mm;
+            let (margin_l, margin_r) = self.state.tracks[idx].effective_margins_mm();
+            let track_px = self.state.track_tape_width_px(idx);
+            let render_px = if high_res {
+                track_px.saturating_mul(2)
+            } else {
+                track_px
+            };
+            if self.state.tracks[idx].elements.is_empty() && manual_w.is_none() {
+                self.state.tracks[idx].preview_bitmap = None;
+                self.state.tracks[idx].preview_texture = None;
+                self.state.tracks[idx].preview_bounds.clear();
+                self.state.tracks[idx].preview_content_bounds.clear();
+                self.state.tracks[idx].preview_diagnostics.clear();
+                continue;
+            }
+            let mut doc = self.state.track_document(idx);
+            let _ = doc
+                .decode_image_caches()
+                .and_then(|_| ptouch_render::object_layout::resolve(&mut doc, &mut self.renderer))
+                .and_then(|_| ptouch_render::scene::resolve(&mut doc));
+            self.state.tracks[idx].elements = doc.elements.clone();
+            match ptouch_render::document::render_document_with_margins(
+                &doc,
+                render_px,
+                render_dpi,
+                &mut self.renderer,
+                manual_w,
+                margin_l,
+                margin_r,
+            ) {
+                Ok(rendered) => {
+                    self.state.tracks[idx].preview_bounds = rendered.bounds;
+                    self.state.tracks[idx].preview_content_bounds = rendered.content_bounds;
+                    self.state.tracks[idx].preview_diagnostics = rendered.diagnostics;
+                    let final_bm = rendered.bitmap.map(|bm| {
+                        if high_res {
+                            bm.downsample_vertical_2x(track_px)
+                        } else {
+                            bm
+                        }
+                    });
+                    if let Some(ref bitmap) = final_bm {
+                        let rgba = bitmap.to_rgba_image_stretched_y(if high_res { 2 } else { 1 });
+                        let rgba = if rgba.width() as usize > max_side
+                            || rgba.height() as usize > max_side
+                        {
+                            let scale = max_side as f32 / rgba.width().max(rgba.height()) as f32;
+                            let new_w = (rgba.width() as f32 * scale).floor() as u32;
+                            let new_h = (rgba.height() as f32 * scale).floor() as u32;
+                            image::imageops::resize(
+                                &rgba,
+                                new_w.max(1),
+                                new_h.max(1),
+                                image::imageops::FilterType::Nearest,
+                            )
+                        } else {
+                            rgba
+                        };
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        let color_image =
+                            egui::ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw());
+                        let tex_name = format!("label_track_preview_{}", self.state.tracks[idx].id);
+                        self.state.tracks[idx].preview_texture = Some(ctx.load_texture(
+                            tex_name,
+                            color_image,
+                            egui::TextureOptions::NEAREST,
+                        ));
+                    } else {
+                        self.state.tracks[idx].preview_texture = None;
+                    }
+                    self.state.tracks[idx].preview_bitmap = final_bm;
+                }
+                Err(e) => {
+                    self.state.tracks[idx].preview_bitmap = None;
+                    self.state.tracks[idx].preview_texture = None;
+                    self.state.tracks[idx].preview_diagnostics = vec![e.to_string()];
+                }
+            }
+        }
     }
 
     fn drain_printer_responses(&mut self) {
@@ -226,7 +380,7 @@ impl PtouchApp {
                 #[cfg(any(target_os = "linux", target_os = "macos", test))]
                 PrinterResponse::BluetoothDevices(devices) => {
                     #[cfg(target_os = "linux")]
-                    {
+                    if !self.state.printer_target.is_bluetooth() && !self.state.printer_connected {
                         self.state.status_message = if devices.is_empty() {
                             "No supported Bluetooth printers found. Pair a printer in Bluetooth settings.".into()
                         } else {
@@ -252,66 +406,39 @@ impl PtouchApp {
                     tape_width_px,
                     preview_status,
                 } => {
-                    let initial_blank = self.state.elements.is_empty()
-                        && self.state.project.labels.is_empty()
-                        && self.state.document_session.current_path().is_none()
-                        && !self
-                            .state
-                            .document_session
-                            .is_modified(&self.state.document());
-                    let old_dpi = self.state.target_dpi();
-                    let old_width_mm = self.state.tape_width_mm;
-                    if self.state.connecting && self.state.printer_target.is_bluetooth() {
-                        self.state.status_message = format!("Connected to {model_name}");
-                    }
-                    self.state.printer_connected = true;
-                    self.state.preview_status = preview_status;
-                    self.state.printer_device = None;
-                    self.state.printer_manual_tape = false;
-                    self.state.printer_media_error = None;
-                    self.state.preview_uses_printer = true;
-                    self.state.connecting = false;
-                    self.state.printer_max_px = max_px;
-                    self.state.printer_dpi = dpi;
-                    self.state.printer_quality_modes = quality_modes;
-                    // A stale non-standard quality from a previous printer
-                    // would make every print fail with the selector hidden.
-                    if !quality_modes
-                        || (self.state.printer_target.is_bluetooth()
-                            && !self.state.laminated_tape())
-                    {
-                        if self.state.bluetooth_high_res() {
-                            self.state.needs_rerender = true;
-                        }
-                        self.state.print_quality = ptouch_core::protocol::PrintQuality::Standard;
-                    }
-                    let width = if media_width == 4 {
-                        "3.5".into()
-                    } else {
-                        media_width.to_string()
-                    };
-                    self.state.printer_model =
-                        Some(format!("{model_name}: {width} mm {media_type}"));
-                    self.state.printer_status = Some(if self.state.printer_target.is_network() {
-                        format!("{model_name} ready · {width} mm {media_type}")
-                    } else {
-                        "Connected".to_string()
-                    });
-                    if media_width > 0 {
-                        self.state.tape_width_mm = media_width;
-                    }
-                    // Narrow tape can use only part of a full raster line.
-                    let old_px = self.state.tape_width_px;
-                    self.state.tape_width_px = u32::from(tape_width_px);
-                    if self.state.tape_width_px != old_px
-                        || self.state.target_dpi() != old_dpi
-                        || self.state.tape_width_mm != old_width_mm
-                    {
-                        self.state.mark_dirty();
-                    }
-                    if initial_blank {
-                        self.state.document_session.reset(&self.state.document());
-                    }
+                    self.apply_connected_printer(
+                        model_name,
+                        media_width,
+                        media_type,
+                        max_px,
+                        dpi,
+                        quality_modes,
+                        tape_width_px,
+                        preview_status,
+                        false,
+                    );
+                }
+                PrinterResponse::TapeChanged {
+                    model_name,
+                    media_width,
+                    media_type,
+                    max_px,
+                    dpi,
+                    quality_modes,
+                    tape_width_px,
+                    preview_status,
+                } => {
+                    self.apply_connected_printer(
+                        model_name,
+                        media_width,
+                        media_type,
+                        max_px,
+                        dpi,
+                        quality_modes,
+                        tape_width_px,
+                        preview_status,
+                        true,
+                    );
                 }
                 PrinterResponse::ConnectionError(message) => {
                     self.state.preview_status = None;
@@ -390,6 +517,648 @@ impl PtouchApp {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_connected_printer(
+        &mut self,
+        model_name: String,
+        media_width: u8,
+        media_type: String,
+        max_px: u16,
+        dpi: u16,
+        quality_modes: bool,
+        tape_width_px: u16,
+        preview_status: Option<ptouch_core::PrinterStatus>,
+        from_tape_swap_during_print: bool,
+    ) {
+        if from_tape_swap_during_print {
+            self.state.operation_in_progress = false;
+            self.state.cancellation = None;
+            self.state.printer_needs_check = false;
+        }
+        let initial_blank = self.state.elements.is_empty()
+            && self.state.document_session.current_path().is_none()
+            && !self
+                .state
+                .document_session
+                .is_modified(&self.state.document());
+        let had_content = self.state.any_printable_track();
+        let old_dpi = self.state.target_dpi();
+        let old_preview_dpi = self.state.preview_render_dpi();
+        let old_width_mm = self.state.tape_width_mm;
+        let old_printable_h_mm = self.state.printable_height_mm();
+        let old_px = self.state.tape_width_px;
+
+        let was_connected = self.state.printer_connected;
+        self.state.printer_connected = true;
+        if !self.state.printer_target.is_network() || self.state.saved_ip.is_some() {
+            self.state.last_connected_target = Some(self.state.printer_target.clone());
+        }
+        self.state.preview_status = preview_status;
+        self.state.printer_device = None;
+        self.state.printer_manual_tape = false;
+        self.state.printer_media_error = None;
+        self.state.preview_uses_printer = true;
+        self.state.connecting = false;
+        self.state.printer_max_px = max_px;
+        self.state.printer_dpi = dpi;
+        self.state.printer_quality_modes = quality_modes;
+        // A stale non-standard quality from a previous printer
+        // would make every print fail with the selector hidden.
+        if !quality_modes {
+            self.state.print_quality = ptouch_core::protocol::PrintQuality::Standard;
+        }
+        let fmt_width = |w: u8| {
+            if w == 4 {
+                "3.5".to_string()
+            } else {
+                w.to_string()
+            }
+        };
+        let width = fmt_width(media_width);
+        self.state.printer_model = Some(format!("{model_name}: {width} mm {media_type}"));
+        if !was_connected && !from_tape_swap_during_print {
+            self.state.restore_printer_profile(quality_modes);
+        }
+        self.state.remember_current_printer_profile();
+        self.state.printer_status = Some(if self.state.printer_target.is_network() {
+            format!("{model_name} ready · {width} mm {media_type}")
+        } else {
+            "Connected".to_string()
+        });
+        if media_width > 0 {
+            self.state.tape_width_mm = media_width;
+        }
+        // Narrow tape can use only part of a full raster line.
+        self.state.tape_width_px = u32::from(tape_width_px);
+        let new_preview_dpi = self.state.preview_render_dpi();
+        self.state
+            .rescale_zoom_for_dpi(old_preview_dpi, new_preview_dpi);
+
+        let size_changed =
+            had_content && old_width_mm > 0 && media_width > 0 && old_width_mm != media_width;
+        if size_changed {
+            let new_printable_h_mm = self.state.printable_height_mm();
+            self.state
+                .rescale_all_tracks_for_tape_height(old_printable_h_mm, new_printable_h_mm);
+            let old_w = fmt_width(old_width_mm);
+            let notice = format!(
+                "Tape cartridge changed ({old_w} mm → {width} mm). Label was rescaled to fit the new tape height — layout and print quality may differ from the original."
+            );
+            self.state.tape_change_notice = Some(notice);
+            self.state.status_message = format!(
+                "Tape changed ({old_w} mm → {width} mm) — rescaled to fit; review before printing"
+            );
+        } else if from_tape_swap_during_print {
+            let notice = format!(
+                "Tape cartridge updated ({width} mm {media_type}). Printer refreshed automatically — click Print again to confirm."
+            );
+            self.state.tape_change_notice = Some(notice);
+            self.state.status_message =
+                format!("Tape updated ({width} mm {media_type}) — refreshed automatically");
+        }
+
+        if self.state.tape_width_px != old_px
+            || self.state.target_dpi() != old_dpi
+            || self.state.tape_width_mm != old_width_mm
+            || new_preview_dpi != old_preview_dpi
+        {
+            self.state.mark_all_tracks_dirty();
+            self.state.print_preview.needs_refresh = true;
+        }
+        if initial_blank {
+            self.state.document_session.reset(&self.state.document());
+        }
+    }
+
+    /// Rebuild `editor_items` in Print Preview from all non-empty editor tracks.
+    /// Joined double-height tracks automatically split into Top Half and Bottom Half strips.
+    pub(crate) fn refresh_print_preview_items(&mut self) {
+        self.state.sync_active_track_out();
+        self.state.print_preview.needs_refresh = false;
+        self.state.print_preview.editor_items.clear();
+
+        let count = self.state.tracks.len();
+        let high_res = self.state.is_high_res_180x360();
+        let dpi = if high_res {
+            360u16
+        } else {
+            self.state.target_dpi()
+        };
+        let stretch_y = if high_res { 2 } else { 1 };
+        let single_px = self.state.tape_width_px;
+        let mut display_idx = 0usize;
+        for idx in 0..count {
+            if self.state.is_track_absorbed_by_prev(idx) {
+                continue;
+            }
+            let doc = self.state.track_document(idx);
+            let manual_w = self.state.tracks[idx].manual_width_mm;
+            let margins = self.state.tracks[idx].effective_margins_mm();
+            let joined = self.state.tracks[idx].joined_with_next && idx + 1 < count;
+            if doc.elements.is_empty() && manual_w.is_none() {
+                continue;
+            }
+            let base_name = self.state.tracks[idx].name.clone();
+            let target_h = if joined {
+                single_px.saturating_mul(2)
+            } else {
+                single_px
+            };
+            let render_h = target_h.saturating_mul(stretch_y);
+            match ptouch_render::document::render_document_with_margins(
+                &doc,
+                render_h,
+                dpi,
+                &mut self.renderer,
+                manual_w,
+                margins.0,
+                margins.1,
+            ) {
+                Ok(rendered) => {
+                    if let Some(raw_bm) = rendered.bitmap {
+                        let full = if high_res {
+                            raw_bm.downsample_vertical_2x(target_h)
+                        } else {
+                            raw_bm
+                        };
+                        if joined {
+                            let (top_bm, bot_bm) = split_double_height_bitmap(&full, single_px);
+                            display_idx += 1;
+                            self.state.print_preview.editor_items.push(
+                                crate::print_preview::preview_item_from_bitmap_stretched(
+                                    display_idx,
+                                    format!("{base_name} (Top Half — trim bottom edge)"),
+                                    &top_bm,
+                                    dpi,
+                                    stretch_y,
+                                    None,
+                                    Some(idx),
+                                ),
+                            );
+                            display_idx += 1;
+                            self.state.print_preview.editor_items.push(
+                                crate::print_preview::preview_item_from_bitmap_stretched(
+                                    display_idx,
+                                    format!("{base_name} (Bottom Half — trim top edge)"),
+                                    &bot_bm,
+                                    dpi,
+                                    stretch_y,
+                                    None,
+                                    Some(idx),
+                                ),
+                            );
+                        } else {
+                            display_idx += 1;
+                            self.state.print_preview.editor_items.push(
+                                crate::print_preview::preview_item_from_bitmap_stretched(
+                                    display_idx,
+                                    base_name,
+                                    &full,
+                                    dpi,
+                                    stretch_y,
+                                    None,
+                                    Some(idx),
+                                ),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.state.status_message = err.to_string();
+                }
+            }
+        }
+    }
+
+    /// Render a `LabelDocument` (returning 1 strip, or 2 strips when `joined`
+    /// is true) with calibration into printer raster lines.
+    ///
+    /// When `PrintQuality::HighRes` is active on a 180-DPI head printer
+    /// (e.g. PT-E560BT in 180×360 DPI mode), renders at 360 DPI and downsamples
+    /// ONLY the vertical axis 2:1 to preserve genuine 360-DPI horizontal detail
+    /// along the tape feed direction.
+    fn render_doc_strips_for_print(
+        &mut self,
+        doc: &ptouch_render::document::LabelDocument,
+        apply_range: bool,
+        manual_width_mm: Option<f64>,
+        margins_mm: (f64, f64),
+        joined: bool,
+    ) -> Result<Vec<Vec<Vec<u8>>>, String> {
+        let base_dpi = self.state.target_dpi();
+        let single_px = self.state.tape_width_px;
+        let render_px = if joined {
+            single_px.saturating_mul(2)
+        } else {
+            single_px
+        };
+        let high_res_180x360 = self.state.printer_quality_modes
+            && base_dpi == 180
+            && self.state.print_quality == ptouch_core::protocol::PrintQuality::HighRes;
+        let (render_dpi, render_h_px) = if high_res_180x360 {
+            (360u16, render_px.saturating_mul(2))
+        } else {
+            (base_dpi, render_px)
+        };
+        let rendered = ptouch_render::document::render_document_with_margins(
+            doc,
+            render_h_px,
+            render_dpi,
+            &mut self.renderer,
+            manual_width_mm,
+            margins_mm.0,
+            margins_mm.1,
+        )
+        .map_err(|e| e.to_string())?;
+        let raw_bitmap = rendered
+            .bitmap
+            .ok_or_else(|| "The label has no printable pixels.".to_string())?;
+        let bitmap = if high_res_180x360 {
+            raw_bitmap.downsample_vertical_2x(render_px)
+        } else {
+            raw_bitmap
+        };
+        let feed_dpi = if high_res_180x360 { 360 } else { base_dpi };
+        let strips = if joined {
+            let (top, bot) = split_double_height_bitmap(&bitmap, single_px);
+            vec![top, bot]
+        } else {
+            vec![bitmap]
+        };
+        let mut out = Vec::with_capacity(strips.len());
+        for strip in strips {
+            let cropped = if apply_range && !joined {
+                let range = self.state.output_range.range().map_err(|e| e.to_string())?;
+                ptouch_render::output_range::apply_output_range(&strip, feed_dpi, range)
+                    .map_err(|e| e.to_string())?
+            } else {
+                std::borrow::Cow::Borrowed(&strip)
+            };
+            let calibrated = if self.state.calibration_enabled {
+                ptouch_render::calibration::apply_centering_calibration(
+                    &cropped,
+                    feed_dpi,
+                    Some(self.state.calibration.offset_mm),
+                )
+                .map_err(|e| e.to_string())?
+            } else {
+                cropped.into_owned()
+            };
+            out.push(ptouch_render::raster::bitmap_to_raster_lines(
+                &calibrated,
+                self.state.printer_max_px,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Submit either all previewed items (× `copies`) or a single item (× 1)
+    /// to the printer worker with the selected `CutMode` and `MarginPreset`.
+    pub(crate) fn submit_print_preview_job(&mut self, single_index: Option<usize>) {
+        if !self.state.printer_ready_for_output() {
+            return;
+        }
+        let Some(tx) = self.state.printer_cmd_tx.clone() else {
+            return;
+        };
+
+        let copies = if single_index.is_some() {
+            1usize
+        } else {
+            usize::from(self.state.print_preview.copies.max(1))
+        };
+        let cut_mode = self.state.print_preview.cut_mode;
+        let margin_dots = self.state.print_preview.margin.dots();
+        let base_doc = self.state.document();
+        let is_csv = self.state.print_preview.csv_batch.is_some();
+
+        self.state.sync_active_track_out();
+        let mut raster_rows: Vec<Vec<Vec<u8>>> = Vec::new();
+        if let Some(csv) = &self.state.print_preview.csv_batch {
+            let indices: Vec<usize> = match single_index {
+                Some(idx) => vec![idx],
+                None => (0..csv.rows.len()).collect(),
+            };
+            let margins = self.state.effective_margins_mm();
+            let manual_w = self.state.manual_width_mm;
+            let mut row_docs = Vec::new();
+            for idx in indices {
+                let Some(row) = csv.rows.get(idx) else {
+                    continue;
+                };
+                let mut row_doc = base_doc.clone();
+                if let Some(values) = &row.values {
+                    row_doc.apply_values(values);
+                }
+                row_docs.push(row_doc);
+            }
+            for row_doc in row_docs {
+                match self.render_doc_strips_for_print(&row_doc, false, manual_w, margins, false) {
+                    Ok(strips) => {
+                        for _ in 0..copies {
+                            raster_rows.extend(strips.iter().cloned());
+                        }
+                    }
+                    Err(err) => {
+                        self.state.status_message = err;
+                        return;
+                    }
+                }
+            }
+        } else {
+            let count = self.state.tracks.len();
+            let mut all_strips: Vec<Vec<Vec<u8>>> = Vec::new();
+            let mut printable_tracks = Vec::new();
+            for idx in 0..count {
+                if self.state.is_track_absorbed_by_prev(idx) {
+                    continue;
+                }
+                let doc = self.state.track_document(idx);
+                let manual_w = self.state.tracks[idx].manual_width_mm;
+                let margins = self.state.tracks[idx].effective_margins_mm();
+                let joined = self.state.tracks[idx].joined_with_next && idx + 1 < count;
+                if !doc.elements.is_empty() || manual_w.is_some() {
+                    printable_tracks.push((idx, doc, manual_w, margins, joined));
+                }
+            }
+            let single_only = printable_tracks.len() == 1;
+            for (t_idx, doc, manual_w, margins, joined) in printable_tracks {
+                let apply_range = single_only && t_idx == self.state.active_track;
+                match self.render_doc_strips_for_print(&doc, apply_range, manual_w, margins, joined)
+                {
+                    Ok(strips) => all_strips.extend(strips),
+                    Err(err) => {
+                        self.state.status_message = err;
+                        return;
+                    }
+                }
+            }
+            match single_index {
+                Some(item_idx) => {
+                    if let Some(strip) = all_strips.into_iter().nth(item_idx) {
+                        raster_rows.push(strip);
+                    }
+                }
+                None => {
+                    for strip in all_strips {
+                        for _ in 0..copies {
+                            raster_rows.push(strip.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        if raster_rows.is_empty() {
+            self.state.status_message = "No printable labels selected.".into();
+            return;
+        }
+
+        let pages = raster_rows;
+
+        let total = pages.len();
+        self.state.tape_change_notice = None;
+        let cancellation = ptouch_core::CancellationToken::default();
+        self.state.cancellation = Some(cancellation.clone());
+        let bluetooth = self.state.printer_target.is_bluetooth();
+        let options = ptouch_core::protocol::JobOptions {
+            media_width: self.state.tape_width_mm,
+            chain_print: !bluetooth && cut_mode == ptouch_core::protocol::CutMode::NoCut,
+            precut: !bluetooth
+                && matches!(
+                    cut_mode,
+                    ptouch_core::protocol::CutMode::FullCutEach
+                        | ptouch_core::protocol::CutMode::HalfCutCoil
+                ),
+            half_cut: cut_mode == ptouch_core::protocol::CutMode::HalfCutCoil,
+            special_tape: cut_mode == ptouch_core::protocol::CutMode::NoCut,
+            cut_mode,
+            trailing_margin_dots: Some(margin_dots),
+            quality: self.state.print_quality,
+        };
+
+        let network_job = ptouch_core::network::NetworkJob {
+            copies: (copies as u32).clamp(1, 100),
+            half_cut: cut_mode == ptouch_core::protocol::CutMode::HalfCutCoil,
+            chain: matches!(
+                cut_mode,
+                ptouch_core::protocol::CutMode::ContinuousStrip
+                    | ptouch_core::protocol::CutMode::NoCut
+            ),
+        };
+        let send_result = if total == 1 {
+            tx.send(PrinterCommand::Print {
+                raster_lines: pages.into_iter().next().unwrap(),
+                options,
+                network_job,
+                preview_status: self.state.preview_status.clone(),
+                target: self.state.printer_target.clone(),
+                cancellation,
+            })
+        } else {
+            tx.send(PrinterCommand::PrintBatch {
+                raster_rows: pages,
+                options,
+                preview_status: self.state.preview_status.clone(),
+                target: self.state.printer_target.clone(),
+                cancellation,
+            })
+        };
+
+        if send_result.is_err() {
+            self.state.cancellation = None;
+            self.state.printer_connected = false;
+            self.state.status_message =
+                "Printer connection is unavailable. Restart the program.".into();
+            return;
+        }
+
+        self.state.operation_in_progress = true;
+        self.state.status_message = if total == 1 {
+            "Printing 1 label…".into()
+        } else if is_csv {
+            format!("Printing batch ({total} labels)…")
+        } else {
+            format!("Printing {total} labels…")
+        };
+    }
+
+    /// Render and submit one standalone Vernier scale calibration strip.
+    pub(crate) fn submit_vernier_calibration_print(
+        &mut self,
+        strip: ptouch_render::vernier::VernierStrip,
+        verify_current: bool,
+    ) {
+        if !self.state.printer_ready_for_output() {
+            return;
+        }
+        let Some(tx) = self.state.printer_cmd_tx.clone() else {
+            return;
+        };
+        let non_lam_hires = self.state.is_high_res_180x360()
+            && self
+                .state
+                .preview_status
+                .as_ref()
+                .is_some_and(|s| s.media_type != 0x01);
+        let quality = if non_lam_hires {
+            ptouch_core::protocol::PrintQuality::Standard
+        } else {
+            self.state.print_quality
+        };
+        let head_dpi = self.state.target_dpi();
+        let feed_dpi = if self.state.is_high_res_180x360() && !non_lam_hires {
+            360
+        } else {
+            head_dpi
+        };
+        let height_px = self.state.tape_width_px.max(24);
+        let raw_bmp =
+            ptouch_render::vernier::render_vernier_strip(strip, height_px, head_dpi, feed_dpi);
+        let final_bmp = if verify_current && self.state.calibration_enabled {
+            match ptouch_render::calibration::apply_centering_calibration(
+                &raw_bmp,
+                feed_dpi,
+                Some(self.state.calibration.offset_mm),
+            ) {
+                Ok(bmp) => bmp,
+                Err(err) => {
+                    self.state.status_message = format!("Calibration error: {err}");
+                    return;
+                }
+            }
+        } else {
+            raw_bmp
+        };
+
+        let raster_lines =
+            ptouch_render::raster::bitmap_to_raster_lines(&final_bmp, self.state.printer_max_px);
+        let margin_dots = self.state.print_preview.margin.dots();
+        let cancellation = ptouch_core::CancellationToken::default();
+        self.state.cancellation = Some(cancellation.clone());
+        self.state.tape_change_notice = None;
+        let bluetooth = self.state.printer_target.is_bluetooth();
+        let options = ptouch_core::protocol::JobOptions {
+            media_width: self.state.tape_width_mm,
+            chain_print: false,
+            precut: !bluetooth,
+            half_cut: false,
+            special_tape: false,
+            cut_mode: ptouch_core::protocol::CutMode::FullCutEach,
+            trailing_margin_dots: Some(margin_dots),
+            quality,
+        };
+        let network_job = ptouch_core::network::NetworkJob {
+            copies: 1,
+            half_cut: false,
+            chain: false,
+        };
+        if tx
+            .send(PrinterCommand::Print {
+                raster_lines,
+                options,
+                network_job,
+                preview_status: self.state.preview_status.clone(),
+                target: self.state.printer_target.clone(),
+                cancellation,
+            })
+            .is_err()
+        {
+            self.state.cancellation = None;
+            self.state.printer_connected = false;
+            self.state.status_message =
+                "Printer connection is unavailable. Restart the program.".into();
+            return;
+        }
+        self.state.operation_in_progress = true;
+        self.state.status_message = format!("Printing {}…", strip.display_name());
+    }
+
+    fn handle_print_preview(&mut self, ctx: &egui::Context) {
+        if !self.state.print_preview.open {
+            return;
+        }
+        if self.state.print_preview.needs_refresh && self.state.print_preview.csv_batch.is_none() {
+            self.refresh_print_preview_items();
+        }
+        let actions = crate::print_preview::show_print_preview(ctx, &mut self.state);
+        for action in actions {
+            match action {
+                PrintPreviewAction::ConfirmPrintAll => {
+                    self.submit_print_preview_job(None);
+                }
+                PrintPreviewAction::PrintSingleItem(idx) => {
+                    self.submit_print_preview_job(Some(idx));
+                }
+                PrintPreviewAction::LoadCsv(path) => {
+                    match crate::print_preview::load_csv_batch(
+                        &self.state.document(),
+                        &path,
+                        self.state.tape_width_px,
+                        self.state.target_dpi(),
+                    ) {
+                        Ok(batch) => {
+                            let count = batch.rows.len();
+                            self.state.print_preview.csv_batch = Some(batch);
+                            self.state.print_preview.needs_refresh = false;
+                            self.state.status_message = format!(
+                                "Loaded {} ({count} rows)",
+                                path.file_name()
+                                    .unwrap_or(path.as_os_str())
+                                    .to_string_lossy()
+                            );
+                        }
+                        Err(err) => {
+                            self.state.status_message = format!("CSV error: {err}");
+                        }
+                    }
+                }
+                PrintPreviewAction::ClearCsv => {
+                    self.state.print_preview.csv_batch = None;
+                    self.state.print_preview.needs_refresh = true;
+                    self.state.status_message = "Cleared CSV batch".into();
+                }
+            }
+        }
+    }
+
+    fn handle_screenshot_capture(&mut self, ctx: &egui::Context) {
+        let Some((path, frames)) = &mut self.shot_capture else {
+            return;
+        };
+        let mut captured = false;
+        ctx.input(|i| {
+            for event in &i.events {
+                if let egui::Event::Screenshot { image, .. } = event {
+                    let rgba: Vec<u8> = image
+                        .pixels
+                        .iter()
+                        .flat_map(|c| [c.r(), c.g(), c.b(), c.a()])
+                        .collect();
+                    if let Some(buf) = image::RgbaImage::from_raw(
+                        image.width() as u32,
+                        image.height() as u32,
+                        rgba,
+                    ) {
+                        let _ = buf.save(path.as_path());
+                    }
+                    captured = true;
+                }
+            }
+        });
+        if captured {
+            self.shot_capture = None;
+            self.state.close_approved = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        *frames += 1;
+        if *frames == 4 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
+        ctx.request_repaint();
+    }
 }
 
 impl PtouchApp {
@@ -412,7 +1181,6 @@ impl PtouchApp {
             .set_selection(self.state.selected_element);
         if ctx.input(|input| input.viewport().close_requested()) && !self.state.close_approved {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.state.catalog = None;
             self.state.network_dialog = None;
             panels::repeat_tools::close(&ctx);
             crate::file_workflow::request(&mut self.state, crate::file_workflow::FileAction::Close);
@@ -429,7 +1197,6 @@ impl PtouchApp {
         let mut replayed = false;
         let rich_focused = ctx.memory(|m| m.has_focus(rich_id));
         let file_action = if self.state.network_dialog.is_none()
-            && self.state.catalog.is_none()
             && self.state.pending_file_action.is_none()
             && self.state.file_open_error.is_none()
             && !crate::rich_text_editor::is_composing(&ctx, rich_id)
@@ -441,7 +1208,6 @@ impl PtouchApp {
         if self.state.pending_file_action.is_none()
             && self.state.file_open_error.is_none()
             && self.state.network_dialog.is_none()
-            && self.state.catalog.is_none()
             && !panels::repeat_tools::is_open(&ctx)
             && (!ctx.text_edit_focused() || rich_focused)
             && !crate::rich_text_editor::is_composing(&ctx, rich_id)
@@ -499,22 +1265,12 @@ impl PtouchApp {
         let toolbar_action = egui::Panel::top("toolbar")
             .show(ui, |ui| panels::toolbar::show_toolbar(ui, &self.state))
             .inner;
-        let tab = if !self.state.project.labels.is_empty() {
-            egui::Panel::top("project_tabs")
-                .show(ui, |ui| crate::project::tabs(ui, &mut self.state))
-                .inner
-        } else {
-            None
-        };
-        let toolbar_action = file_action
-            .or(toolbar_action)
-            .or(tab.map(panels::toolbar::ToolbarAction::Label));
+        let toolbar_action = file_action.or(toolbar_action);
         if toolbar_action.as_ref().is_some_and(|action| {
             matches!(
                 action,
                 panels::toolbar::ToolbarAction::Save
                     | panels::toolbar::ToolbarAction::SaveAs
-                    | panels::toolbar::ToolbarAction::Label(_)
                     | panels::toolbar::ToolbarAction::New
                     | panels::toolbar::ToolbarAction::Open
             )
@@ -541,8 +1297,9 @@ impl PtouchApp {
                 });
             });
 
-        if self.state.network_dialog.is_none() && self.state.catalog.is_none() {
+        if self.state.network_dialog.is_none() {
             duplicate_shortcut(&ctx, &mut self.state);
+            clipboard_shortcuts(&ctx, &mut self.state);
             crate::selection_canvas::shortcuts(&ctx, &mut self.state);
         }
 
@@ -594,6 +1351,7 @@ impl PtouchApp {
         if self.state.needs_rerender {
             self.update_preview(&ctx);
         }
+        self.update_inactive_tracks(&ctx);
 
         // Central canvas
         egui::CentralPanel::default().show(ui, |ui| {
@@ -606,11 +1364,11 @@ impl PtouchApp {
         if self.state.needs_rerender {
             self.update_preview(&ctx);
         }
+        self.update_inactive_tracks(&ctx);
 
         crate::file_workflow::finish_open(&mut self.state);
         panels::repeat_tools::show(&ctx, &mut self.state);
         panels::toolbar::network_dialog(&ctx, &mut self.state);
-        crate::catalog::show(&ctx, &mut self.state, &mut self.renderer);
         if self.state.needs_rerender {
             self.update_preview(&ctx);
         }
@@ -648,6 +1406,18 @@ impl PtouchApp {
         }
 
         panels::info::show(&ctx, &mut self.state.info_open);
+        if let Some(crate::calibration_dialog::CalibrationAction::PrintVernierStrip {
+            strip,
+            verify_current,
+        }) = crate::calibration_dialog::show_calibration_dialog(&ctx, &mut self.state)
+        {
+            self.submit_vernier_calibration_print(strip, verify_current);
+        }
+        crate::symbols::show_symbol_picker(&ctx, &mut self.state);
+        crate::templates_dialog::show_templates_dialog(&ctx, &mut self.state);
+        crate::font_preview::show_font_manager(&ctx, &mut self.state);
+        self.handle_print_preview(&ctx);
+        self.handle_screenshot_capture(&ctx);
         let selection = self.state.selected_indices();
         self.state.history.set_selection_set(&selection);
         panels::coordinates::show(&ctx, &mut self.state);
@@ -669,16 +1439,52 @@ impl eframe::App for PtouchApp {
                 &self.state.printer_target.is_network(),
             );
         }
+        let previous = crate::session_prefs::SessionPrefs::load(Some(&*storage));
+        crate::session_prefs::SessionPrefs::capture(&self.state, Some(&previous)).save(storage);
         eframe::set_value(
             storage,
             "calibration_profiles",
             &self.state.calibration_profiles,
         );
+        eframe::set_value(storage, "font_library", &self.state.font_library);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show_editor(ui);
     }
+}
+
+/// Slice a double-height rendered bitmap (`height >= 2 * single_px`) horizontally
+/// into Top Half (`0..single_px`) and Bottom Half (`single_px..2*single_px`) strips.
+pub(crate) fn split_double_height_bitmap(
+    full: &ptouch_render::bitmap::LabelBitmap,
+    single_px: u32,
+) -> (
+    ptouch_render::bitmap::LabelBitmap,
+    ptouch_render::bitmap::LabelBitmap,
+) {
+    let w = full.width().max(1);
+    let h = single_px.max(1);
+    let mut top = ptouch_render::bitmap::LabelBitmap::new(w, h);
+    let mut bot = ptouch_render::bitmap::LabelBitmap::new(w, h);
+    for y in 0..h {
+        if y < full.height() {
+            for x in 0..w {
+                if full.get_pixel(x, y) {
+                    top.set_pixel(x, y, true);
+                }
+            }
+        }
+        let by = y + h;
+        if by < full.height() {
+            for x in 0..w {
+                if full.get_pixel(x, by) {
+                    bot.set_pixel(x, y, true);
+                }
+            }
+        }
+    }
+    (top, bot)
 }
 
 fn commit_focus(ctx: &egui::Context) {
@@ -717,6 +1523,11 @@ fn file_shortcut(ctx: &egui::Context) -> Option<panels::toolbar::ToolbarAction> 
             egui::Key::N,
             panels::toolbar::ToolbarAction::New,
         ),
+        (
+            egui::Modifiers::COMMAND,
+            egui::Key::P,
+            panels::toolbar::ToolbarAction::OpenPrintPreview,
+        ),
     ] {
         if ctx
             .input_mut(|input| input.consume_shortcut(&egui::KeyboardShortcut::new(modifiers, key)))
@@ -739,6 +1550,66 @@ fn duplicate_shortcut(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
+fn clipboard_shortcuts(ctx: &egui::Context, state: &mut AppState) {
+    if state.pending_file_action.is_some()
+        || ctx.text_edit_focused()
+        || egui::Popup::is_any_open(ctx)
+        || panels::repeat_tools::is_open(ctx)
+        || ctx.input(|input| input.pointer.any_down())
+    {
+        return;
+    }
+    let copied = ctx.input_mut(|input| {
+        input.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
+            || input.events.iter().any(|e| matches!(e, egui::Event::Copy))
+    });
+    if copied {
+        state.copy_selected_to_clipboard();
+        return;
+    }
+    let pasted = ctx.input_mut(|input| {
+        input.consume_key(egui::Modifiers::COMMAND, egui::Key::V)
+            || input
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(_)))
+    });
+    if pasted {
+        if let Some(png_bytes) = try_read_clipboard_image_png() {
+            state.paste_image_bytes_at_pointer(png_bytes);
+        } else if !state.clipboard_elements.is_empty() {
+            state.paste_from_clipboard_at_pointer();
+        }
+    }
+}
+
+/// On Linux, attempt to read a PNG image directly from the Wayland/X11 system
+/// clipboard so `Ctrl+V` pastes screenshots or copied images onto the active label.
+fn try_read_clipboard_image_png() -> Option<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    {
+        for (prog, args) in [
+            ("wl-paste", &["--no-newline", "--type", "image/png"][..]),
+            (
+                "xclip",
+                &["-selection", "clipboard", "-t", "image/png", "-o"][..],
+            ),
+        ] {
+            if let Ok(out) = std::process::Command::new(prog)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                && out.status.success()
+                && out.stdout.starts_with(b"\x89PNG\r\n\x1a\n")
+            {
+                return Some(out.stdout);
+            }
+        }
+    }
+    None
+}
+
 /// Register fallback fonts for CJK text and emoji rendering.
 fn setup_fallback_fonts(ctx: &egui::Context) {
     use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
@@ -753,6 +1624,64 @@ fn setup_fallback_fonts(ctx: &egui::Context) {
             priority: FontPriority::Lowest,
         },
     ];
+
+    // System Unicode & symbol fallback fonts (arrows, math, Greek, super/sub,
+    // technical symbols, currency, dingbats) so the Symbols picker and text
+    // inputs never show tofu boxes.
+    let symbol_groups: &[(&str, &[&str])] = &[
+        (
+            "sys_dejavu_sans",
+            &[
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                r"C:\Windows\Fonts\seguisym.ttf",
+            ],
+        ),
+        (
+            "sys_noto_symbols",
+            &[
+                "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+                "/System/Library/Fonts/Apple Symbols.ttf",
+            ],
+        ),
+        (
+            "sys_noto_symbols2",
+            &[
+                "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+            ],
+        ),
+        (
+            "sys_noto_math",
+            &[
+                "/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSansMath-Regular.ttf",
+            ],
+        ),
+        (
+            "sys_unicode_ext",
+            &[
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/adwaita/AdwaitaSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            ],
+        ),
+    ];
+    for (name, candidates) in symbol_groups {
+        for path in *candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                ctx.add_font(FontInsert {
+                    name: (*name).into(),
+                    data: egui::FontData::from_owned(bytes),
+                    families: lowest_both.clone(),
+                });
+                break;
+            }
+        }
+    }
 
     // CJK fallback (DroidSansFallback, Apache-2.0)
     ctx.add_font(FontInsert {
@@ -899,6 +1828,7 @@ mod tests {
                 renderer: TextRenderer::new(),
                 resp_rx: rx,
                 smoke_frames: None,
+                shot_capture: None,
             },
             tx,
         )
@@ -1576,6 +2506,50 @@ mod tests {
                 .is_none()
         );
         assert_eq!(app.state.document_version, 4);
+    }
+
+    #[test]
+    fn adding_text_does_not_grow_right_properties_panel_across_frames() {
+        use eframe::App;
+
+        let mut state = AppState {
+            available_fonts: vec!["DejaVu Sans".into(), "Liberation Mono".into()],
+            ..Default::default()
+        };
+        state.add_text();
+        let (mut app, _tx) = app(state);
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut panel_widths = Vec::new();
+        for _ in 0..30 {
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut frame),
+            );
+            output.textures_delta.clear();
+            let panel_w = context
+                .memory(|m| m.area_rect(egui::Id::new("properties")))
+                .map(|r| r.width())
+                .unwrap_or(0.0);
+            panel_widths.push(panel_w);
+        }
+        let w_early = panel_widths[3];
+        let w_late = *panel_widths.last().unwrap();
+        assert!(
+            w_late < 400.0,
+            "right properties panel grew unexpectedly wide: {panel_widths:?}"
+        );
+        assert!(
+            (w_late - w_early).abs() < 1.0,
+            "right properties panel drifted across frames ({w_early} -> {w_late}): {panel_widths:?}"
+        );
     }
 }
 

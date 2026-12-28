@@ -3253,6 +3253,7 @@ name = "ptouch-gui"
 version = "0.21.0"
 dependencies = [
  "clap",
+ "csv",
  "eframe",
  "egui",
  "egui_extras",
@@ -3264,7 +3265,9 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "serde",
+ "serde_json",
  "tempfile",
+ "toml",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",

@@ -273,6 +273,129 @@ pub fn resolve_object(
     Ok(())
 }
 
+/// Compute the actual rendered font size (in points) for a text object,
+/// solving the exact auto-sizing binary search when `font_size` is `None`.
+pub fn resolved_auto_font_size_pt(
+    object: &LabelObject,
+    dpi: u16,
+    font_name: &str,
+    font_margin_px: u32,
+    renderer: &mut TextRenderer,
+) -> Option<f32> {
+    if dpi == 0 {
+        return None;
+    }
+    let ObjectContent::Text {
+        content: text,
+        font_size,
+        align,
+        line_spacing,
+        styles,
+        vertical,
+        effect,
+    } = &object.content
+    else {
+        return None;
+    };
+    if let Some(pt) = *font_size {
+        return Some(pt);
+    }
+    if text.trim().is_empty() {
+        return None;
+    }
+    let ppm = f64::from(dpi) / 25.4;
+    let inset = object
+        .border
+        .as_ref()
+        .and_then(|b| b.inset_pixels(dpi).ok())
+        .unwrap_or(0);
+    let (box_w_mm, box_h_mm) = object
+        .content_box
+        .as_ref()
+        .map_or((object.frame.width_mm, object.frame.height_mm), |c| {
+            (c.width_mm, c.height_mm)
+        });
+    let auto_width = object
+        .layout
+        .as_ref()
+        .is_some_and(|p| p.width == WidthSizing::Content);
+    let inner_w = ((box_w_mm * ppm).round() as u32).saturating_sub(2 * inset);
+    let inner_h = ((box_h_mm * ppm).round() as u32)
+        .saturating_sub(2 * inset)
+        .saturating_sub(if object.content_box.is_some() {
+            0
+        } else {
+            2 * font_margin_px
+        });
+    if inner_h == 0 || (!auto_width && inner_w == 0) {
+        return None;
+    }
+    let normalized: Vec<_> = if !styles.is_empty() {
+        crate::styled_text::style_regions(text, styles)
+            .into_iter()
+            .map(|(range, mut style)| {
+                style.font_size = Some(style.font_size.unwrap_or(12.0));
+                crate::styled_text::StyleSpan {
+                    start: range.start,
+                    end: range.end,
+                    style,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let base_size = if normalized.is_empty() {
+        12.0
+    } else {
+        normalized
+            .iter()
+            .filter_map(|s| s.style.font_size)
+            .fold(0.1_f32, f32::max)
+    };
+    let render_styles = if normalized.is_empty() {
+        styles
+    } else {
+        &normalized
+    };
+    let mut fits = |size_px: f32| -> bool {
+        let Ok(layer) = renderer.render_unbounded_styled_with_options(
+            text,
+            font_name,
+            size_px,
+            *align,
+            *line_spacing,
+            render_styles,
+            base_size,
+            *vertical,
+            *effect,
+        ) else {
+            return false;
+        };
+        if auto_width {
+            layer.ink.height() <= inner_h
+        } else {
+            layer.ink.width() <= inner_w && layer.ink.height() <= inner_h
+        }
+    };
+    let mut lo = 1.0_f32;
+    let mut hi =
+        (inner_h.max(if auto_width { 0 } else { inner_w }) as f32 * 2.5).clamp(4.0, 4096.0);
+    while hi < 4096.0 && fits(hi) {
+        lo = hi;
+        hi = (hi * 2.0).min(4096.0);
+    }
+    for _ in 0..14 {
+        let mid = (lo + hi) * 0.5;
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some((lo * 72.0 / f32::from(dpi)).max(1.0))
+}
+
 /// Establish a provisional geometric frame without loading a font system.
 /// The shared render pass subsequently measures any content-sized text.
 pub fn update_allocation(object: &mut LabelObject) {

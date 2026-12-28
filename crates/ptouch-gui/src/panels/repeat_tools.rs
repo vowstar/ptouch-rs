@@ -63,7 +63,7 @@ pub fn buttons(ui: &mut egui::Ui, state: &AppState) {
                 hosts == 1 && selected.len() == 1,
                 egui::Button::new("Repeat"),
             )
-            .on_hover_text("Create more items from the selected object.")
+            .on_hover_text("Create a repeating series of copies from the selected object")
             .clicked()
         {
             ui.ctx().data_mut(|data| {
@@ -71,22 +71,6 @@ pub fn buttons(ui: &mut egui::Ui, state: &AppState) {
                     request_id(),
                     Request {
                         arrange: false,
-                        selection: selected.clone(),
-                        generation: state.editor_generation,
-                    },
-                )
-            });
-        }
-        if ui
-            .add_enabled(hosts > 0, egui::Button::new("Arrange selected"))
-            .on_hover_text("Set item positions and gaps.")
-            .clicked()
-        {
-            ui.ctx().data_mut(|data| {
-                data.insert_temp(
-                    request_id(),
-                    Request {
-                        arrange: true,
                         selection: selected.clone(),
                         generation: state.editor_generation,
                     },

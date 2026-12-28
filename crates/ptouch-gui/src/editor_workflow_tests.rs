@@ -14,6 +14,7 @@ fn app() -> PtouchApp {
         renderer: TextRenderer::new(),
         resp_rx: rx,
         smoke_frames: None,
+        shot_capture: None,
     }
 }
 

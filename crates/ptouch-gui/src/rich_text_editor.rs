@@ -90,18 +90,20 @@ impl Session {
         true
     }
 
-    fn format(&mut self, patch: StylePatch, time: f64) {
+    fn format(&mut self, patch: StylePatch, time: f64, apply_all: bool) {
         let before = self.current.clone();
-        let range = selected_range(self.current.selection);
+        let char_len = self.current.document.text.chars().count();
+        let range = if apply_all && char_len > 0 {
+            0..char_len
+        } else {
+            selected_range(self.current.selection)
+        };
         if range.is_empty() {
             patch.apply(&mut self.current.pending);
             self.current.pending_at = Some(range.start);
         } else {
-            self.current.document.format(range, &patch);
-            self.current.pending = self
-                .current
-                .document
-                .style_at(selected_range(self.current.selection).start);
+            self.current.document.format(range.clone(), &patch);
+            self.current.pending = self.current.document.style_at(range.start);
         }
         self.record(before, false, time);
         self.committed = self.current.document.clone();
@@ -201,8 +203,17 @@ fn selected_range(selection: Option<CCursorRange>) -> Range<usize> {
     })
 }
 
-fn selection_style(session: &Session) -> TextStyle {
-    let range = selected_range(session.current.selection);
+fn active_target_range(session: &Session, apply_all: bool) -> Range<usize> {
+    let char_len = session.current.document.text.chars().count();
+    if apply_all && char_len > 0 {
+        0..char_len
+    } else {
+        selected_range(session.current.selection)
+    }
+}
+
+fn selection_style(session: &Session, apply_all: bool) -> TextStyle {
+    let range = active_target_range(session, apply_all);
     let mut style = session.current.pending.clone();
     if !range.is_empty() {
         let regions = ptouch_render::styled_text::style_regions(
@@ -213,6 +224,10 @@ fn selection_style(session: &Session) -> TextStyle {
             .iter()
             .filter(|(r, _)| r.start < range.end && range.start < r.end)
             .collect();
+        if let Some((_, first)) = selected.first() {
+            style.font_name = first.font_name.clone();
+            style.font_size = first.font_size;
+        }
         style.bold = selected.iter().all(|(_, s)| s.bold);
         style.italic = selected.iter().all(|(_, s)| s.italic);
         style.underline = selected.iter().all(|(_, s)| s.underline);
@@ -228,8 +243,12 @@ enum ToggleState {
     Mixed,
 }
 
-fn selection_toggle(session: &Session, attribute: fn(&TextStyle) -> bool) -> ToggleState {
-    let range = selected_range(session.current.selection);
+fn selection_toggle(
+    session: &Session,
+    apply_all: bool,
+    attribute: fn(&TextStyle) -> bool,
+) -> ToggleState {
+    let range = active_target_range(session, apply_all);
     let value = attribute(&session.current.pending);
     if range.is_empty() {
         return if value {
@@ -304,50 +323,70 @@ fn editing_format(
 ) -> TextFormat {
     use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
     let name = style.font_name.as_deref().unwrap_or(default_font);
+    let latin_ok = ptouch_render::font::font_supports_latin(name);
     let key = format!("inline:{name}:{}:{}", style.bold, style.italic);
     let family = FontFamily::Name(key.clone().into());
-    let cache_id = Id::new("inline_font_faces");
-    let mut loaded = ctx
-        .data_mut(|data| data.get_temp::<HashSet<String>>(cache_id))
-        .unwrap_or_default();
-    if !loaded.contains(&key) && loaded.len() < 64 {
-        loaded.insert(key.clone());
-        if let Some((bytes, index)) = ptouch_render::font::face_data(name, style.bold, style.italic)
-        {
-            let mut data = FontData::from_owned(bytes);
-            data.index = index;
-            ctx.add_font(FontInsert {
-                name: key.clone(),
-                data,
-                families: vec![InsertFontFamily {
-                    family: family.clone(),
-                    priority: FontPriority::Highest,
-                }],
-            });
-            for (suffix, bytes) in [
-                (
-                    "cjk",
-                    include_bytes!("../assets/fonts/DroidSansFallback.ttf").as_slice(),
-                ),
-                (
-                    "emoji",
-                    include_bytes!("../assets/fonts/NotoEmoji.ttf").as_slice(),
-                ),
-            ] {
+    if latin_ok {
+        let cache_id = Id::new("inline_font_faces");
+        let mut loaded = ctx
+            .data_mut(|data| data.get_temp::<HashSet<String>>(cache_id))
+            .unwrap_or_default();
+        if !loaded.contains(&key) && loaded.len() < 64 {
+            loaded.insert(key.clone());
+            if let Some((bytes, index)) =
+                ptouch_render::font::face_data(name, style.bold, style.italic)
+            {
+                let mut data = FontData::from_owned(bytes);
+                data.index = index;
                 ctx.add_font(FontInsert {
-                    name: format!("{key}:{suffix}"),
-                    data: FontData::from_static(bytes),
+                    name: key.clone(),
+                    data,
                     families: vec![InsertFontFamily {
                         family: family.clone(),
-                        priority: FontPriority::Lowest,
+                        priority: FontPriority::Highest,
                     }],
                 });
+                // Always attach a verified Latin sans fallback before CJK/emoji
+                // so partial-coverage display fonts never show tofu boxes.
+                if let Some((latin_bytes, latin_idx)) =
+                    ptouch_render::font::default_latin_face_data()
+                {
+                    let mut latin_data = FontData::from_owned(latin_bytes);
+                    latin_data.index = latin_idx;
+                    ctx.add_font(FontInsert {
+                        name: format!("{key}:latin"),
+                        data: latin_data,
+                        families: vec![InsertFontFamily {
+                            family: family.clone(),
+                            priority: FontPriority::Lowest,
+                        }],
+                    });
+                }
+                for (suffix, bytes) in [
+                    (
+                        "cjk",
+                        include_bytes!("../assets/fonts/DroidSansFallback.ttf").as_slice(),
+                    ),
+                    (
+                        "emoji",
+                        include_bytes!("../assets/fonts/NotoEmoji.ttf").as_slice(),
+                    ),
+                ] {
+                    ctx.add_font(FontInsert {
+                        name: format!("{key}:{suffix}"),
+                        data: FontData::from_static(bytes),
+                        families: vec![InsertFontFamily {
+                            family: family.clone(),
+                            priority: FontPriority::Lowest,
+                        }],
+                    });
+                }
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
+            ctx.data_mut(|data| data.insert_temp(cache_id, loaded));
         }
-        ctx.data_mut(|data| data.insert_temp(cache_id, loaded));
     }
-    let available = ctx.fonts(|fonts| fonts.families().contains(&family));
+    let available = latin_ok && ctx.fonts(|fonts| fonts.families().contains(&family));
     TextFormat {
         font_id: FontId::new(
             (style.font_size.unwrap_or(base_size) / base_size * 16.0).clamp(4.0, 128.0),
@@ -413,7 +452,7 @@ enum Action {
 }
 
 /// Changes the authoritative text only after IME composition is committed.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     content: &mut String,
@@ -423,6 +462,48 @@ pub fn show(
     base_size: f32,
     fonts: &[String],
 ) -> bool {
+    show_with_base_size(
+        ui,
+        content,
+        spans,
+        id,
+        default_font,
+        base_size,
+        fonts,
+        None,
+        None,
+        crate::font_preview::FontPickerTarget::RichText,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Like [`show`], with optional whole-object font size binding, persistent
+/// `FontLibraryState`, `"Apply to All"` vs `"Selected Text Only"` mode toggle,
+/// live resolved auto font size display, one-shot auto-focus, live caret cursor
+/// export (for painting the text cursor on the label), and last-used font callback.
+#[allow(clippy::too_many_arguments)]
+pub fn show_with_base_size(
+    ui: &mut Ui,
+    content: &mut String,
+    spans: &mut Vec<StyleSpan>,
+    id: Id,
+    default_font: &str,
+    base_size: f32,
+    fonts: &[String],
+    object_font_size: Option<&mut Option<f32>>,
+    font_library: Option<&mut crate::font_preview::FontLibraryState>,
+    font_target: crate::font_preview::FontPickerTarget,
+    mut apply_all_mode: Option<&mut bool>,
+    resolved_auto_size_pt: Option<f32>,
+    focus_requested: Option<&mut bool>,
+    cursor_out: Option<&mut Option<(usize, usize)>>,
+    mut picked_font_out: Option<&mut Option<String>>,
+) -> bool {
+    let apply_all = apply_all_mode.as_deref().copied().unwrap_or(false);
     let base_size = if base_size.is_finite() && base_size > 0.0 {
         base_size
     } else {
@@ -497,21 +578,21 @@ pub fn show(
             (
                 Key::B,
                 StylePatch {
-                    bold: Some(!selection_style(&session).bold),
+                    bold: Some(!selection_style(&session, apply_all).bold),
                     ..Default::default()
                 },
             ),
             (
                 Key::I,
                 StylePatch {
-                    italic: Some(!selection_style(&session).italic),
+                    italic: Some(!selection_style(&session, apply_all).italic),
                     ..Default::default()
                 },
             ),
             (
                 Key::U,
                 StylePatch {
-                    underline: Some(!selection_style(&session).underline),
+                    underline: Some(!selection_style(&session, apply_all).underline),
                     ..Default::default()
                 },
             ),
@@ -599,19 +680,40 @@ pub fn show(
     widget_state.store(ui.ctx(), id);
     let mut output = TextEdit::multiline(&mut buffer)
         .id(id)
+        .hint_text("Type label text...")
         .desired_width(f32::INFINITY)
         .desired_rows(3)
         .layouter(&mut layouter)
         .show(ui);
+    let mut just_focused = false;
+    if let Some(req) = focus_requested
+        && *req
+    {
+        *req = false;
+        just_focused = true;
+        let end_idx = buffer.document.text.chars().count();
+        let range = CCursorRange::one(egui::text::CCursor::new(end_idx));
+        output.state.cursor.set_char_range(Some(range));
+        output.state.clone().store(ui.ctx(), id);
+        output.response.request_focus();
+        output.cursor_range = Some(range);
+        ui.ctx().request_repaint();
+    }
     (*output.response).clone().on_hover_text(
         "Editing text is scaled for readability. The canvas shows the final print size.",
     );
     session.current.document = buffer.document;
-    session.current.selection = if output.response.has_focus() {
+    session.current.selection = if output.response.has_focus() || just_focused {
         output.cursor_range.or(old_selection)
     } else {
         old_selection
     };
+    if let Some(out) = cursor_out {
+        *out = session
+            .current
+            .selection
+            .map(|r| (r.secondary.index.0, r.primary.index.0));
+    }
     let native_changed = output.response.changed();
     let ime_finished = focused
         && events.iter().any(|event| match event {
@@ -654,9 +756,54 @@ pub fn show(
         }
     }
     let selected = selected_range(session.current.selection);
-    let selected_style = selection_style(&session);
     ui.label(RichText::new("Text format").strong());
-    if selected.is_empty() {
+    if let Some(flag) = apply_all_mode.as_deref_mut() {
+        ui.horizontal(|ui| {
+            let spacing = ui.spacing().item_spacing.x;
+            // Keep total width strictly <= available_width() to avoid resizable panel drift.
+            let btn_w = ((ui.available_width() - spacing - 4.0) * 0.5).max(80.0);
+            let all_btn = ui
+                .add_sized(
+                    [btn_w, 24.0],
+                    Button::new(RichText::new("Apply to All").strong().size(11.5))
+                        .selected(*flag)
+                        .fill(if *flag {
+                            crate::theme::ACCENT
+                        } else {
+                            crate::theme::FIELD_BG
+                        }),
+                )
+                .on_hover_text(
+                    "Apply font, size, and style changes to ALL text in this element automatically (unifying mixed spans on the next change).",
+                );
+            if all_btn.clicked() {
+                *flag = true;
+            }
+            let sel_btn = ui
+                .add_sized(
+                    [btn_w, 24.0],
+                    Button::new(RichText::new("Selected Only").strong().size(11.5))
+                        .selected(!*flag)
+                        .fill(if !*flag {
+                            crate::theme::ACCENT
+                        } else {
+                            crate::theme::FIELD_BG
+                        }),
+                )
+                .on_hover_text(
+                    "Apply font, size, and style changes only to highlighted characters (or the next text you type).",
+                );
+            if sel_btn.clicked() {
+                *flag = false;
+            }
+        });
+    }
+    let apply_all = apply_all_mode.as_deref().copied().unwrap_or(false);
+    let effective_range = active_target_range(&session, apply_all);
+    let selected_style = selection_style(&session, apply_all);
+    if apply_all {
+        ui.small("Next formatting change applies uniformly to all text in this box.");
+    } else if selected.is_empty() {
         ui.small("Applies to the next text you type.");
     } else {
         ui.small(format!(
@@ -669,7 +816,7 @@ pub fn show(
             (
                 "B",
                 "Bold",
-                selection_toggle(&session, |s| s.bold),
+                selection_toggle(&session, apply_all, |s| s.bold),
                 StylePatch {
                     bold: Some(!selected_style.bold),
                     ..Default::default()
@@ -678,7 +825,7 @@ pub fn show(
             (
                 "I",
                 "Italic",
-                selection_toggle(&session, |s| s.italic),
+                selection_toggle(&session, apply_all, |s| s.italic),
                 StylePatch {
                     italic: Some(!selected_style.italic),
                     ..Default::default()
@@ -687,7 +834,7 @@ pub fn show(
             (
                 "U",
                 "Underline",
-                selection_toggle(&session, |s| s.underline),
+                selection_toggle(&session, apply_all, |s| s.underline),
                 StylePatch {
                     underline: Some(!selected_style.underline),
                     ..Default::default()
@@ -696,7 +843,7 @@ pub fn show(
             (
                 "S",
                 "Strikethrough",
-                selection_toggle(&session, |s| s.strikethrough),
+                selection_toggle(&session, apply_all, |s| s.strikethrough),
                 StylePatch {
                     strikethrough: Some(!selected_style.strikethrough),
                     ..Default::default()
@@ -723,14 +870,14 @@ pub fn show(
         }
     });
     if [
-        selection_toggle(&session, |s| s.bold),
-        selection_toggle(&session, |s| s.italic),
-        selection_toggle(&session, |s| s.underline),
-        selection_toggle(&session, |s| s.strikethrough),
+        selection_toggle(&session, apply_all, |s| s.bold),
+        selection_toggle(&session, apply_all, |s| s.italic),
+        selection_toggle(&session, apply_all, |s| s.underline),
+        selection_toggle(&session, apply_all, |s| s.strikethrough),
     ]
     .contains(&ToggleState::Mixed)
     {
-        ui.small("— Mixed formatting in selection.");
+        ui.small("— Mixed formatting in text.");
     }
     let regions = ptouch_render::styled_text::style_regions(
         &session.current.document.text,
@@ -738,19 +885,44 @@ pub fn show(
     );
     let selected_regions: Vec<_> = regions
         .iter()
-        .filter(|(r, _)| r.start < selected.end && selected.start < r.end)
+        .filter(|(r, _)| r.start < effective_range.end && effective_range.start < r.end)
         .collect();
     let mixed_size = selected_regions.iter().any(|(_, style)| {
         style.font_size.unwrap_or(base_size) != selected_style.font_size.unwrap_or(base_size)
     });
+    let is_auto_object = object_font_size.as_deref().is_some_and(|opt| opt.is_none());
+    let mut whole_object_size_changed = false;
     ui.horizontal(|ui| {
-        ui.label("Size:");
+        let size_label = if !apply_all && !selected.is_empty() {
+            "Selection size:"
+        } else if object_font_size.is_some() {
+            "Size (pt):"
+        } else {
+            "Size:"
+        };
+        ui.label(size_label);
         let mut size = if mixed_size {
             0.0
+        } else if (apply_all || selected.is_empty()) && is_auto_object {
+            resolved_auto_size_pt.unwrap_or(base_size)
+        } else if (apply_all || selected.is_empty())
+            && let Some(obj_sz) = object_font_size.as_deref().and_then(|s| *s)
+        {
+            obj_sz
         } else {
             selected_style.font_size.unwrap_or(base_size)
         };
         let previous_size = size;
+        let show_auto_tag = (apply_all || selected.is_empty()) && is_auto_object && !mixed_size;
+        let tip = if !apply_all && !selected.is_empty() {
+            "Change font size only for the currently highlighted text selection."
+        } else if show_auto_tag {
+            "Live computed Auto font size in points. Drag or type a value to switch to a manual font size."
+        } else if object_font_size.is_some() {
+            "Change font size for this entire text object."
+        } else {
+            "Font size for the selected text or next typed characters."
+        };
         ui.add(
             crate::widgets::decimal_drag(&mut size)
                 .custom_formatter(|value, _| {
@@ -762,17 +934,44 @@ pub fn show(
                 })
                 .range(0.1..=512.0)
                 .speed(0.5)
-                .suffix(" pt"),
-        );
+                .suffix(if show_auto_tag { " pt (auto)" } else { " pt" }),
+        )
+        .on_hover_text(tip);
         // DragValue's response also changes while its draft text is edited.
         // Only the committed number may format text or return editor focus.
-        if size != previous_size {
-            action = Some(Action::Format(StylePatch {
-                font_size: Some(Some(size)),
-                ..Default::default()
-            }));
+        if (size - previous_size).abs() > 1e-4 {
+            if (apply_all || selected.is_empty())
+                && let Some(obj_size) = object_font_size
+            {
+                *obj_size = Some(size);
+                whole_object_size_changed = true;
+                // Clear conflicting per-span font_size overrides so the new whole-object
+                // size visibly applies to all text right away.
+                let char_len = session.current.document.text.chars().count();
+                if char_len > 0 && !session.current.document.spans.is_empty() {
+                    let before_fmt = session.current.clone();
+                    session.current.document.format(
+                        0..char_len,
+                        &StylePatch {
+                            font_size: Some(None),
+                            ..Default::default()
+                        },
+                    );
+                    session.record(before_fmt, false, ui.input(|i| i.time));
+                    session.committed = session.current.document.clone();
+                }
+            } else {
+                action = Some(Action::Format(StylePatch {
+                    font_size: Some(Some(size)),
+                    ..Default::default()
+                }));
+            }
         }
-        if ui.button("Clear style").clicked() {
+        if ui
+            .button("Clear style")
+            .on_hover_text("Reset bold, italic, underline, strikethrough, and inline size/font overrides")
+            .clicked()
+        {
             action = Some(Action::Format(StylePatch {
                 font_name: Some(None),
                 font_size: Some(None),
@@ -787,57 +986,76 @@ pub fn show(
         style.font_name.as_deref().unwrap_or(default_font)
             != selected_style.font_name.as_deref().unwrap_or(default_font)
     });
-    ui.small(if selected.is_empty() {
+    ui.small(if apply_all {
+        "Element font:"
+    } else if selected.is_empty() {
         "Typing font:"
     } else {
         "Selection font:"
     });
-    ComboBox::from_id_salt(id.with("font"))
-        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .selected_text(if mixed_font {
-            "Mixed fonts"
-        } else {
-            selected_style.font_name.as_deref().unwrap_or(default_font)
-        })
-        .width(ui.available_width().max(80.0))
-        .show_ui(ui, |ui| {
-            ui.add(
-                TextEdit::singleline(&mut session.font_search)
-                    .hint_text("Search selection font..."),
-            );
-            if ui
-                .selectable_label(selected_style.font_name.is_none(), "Inherit label font")
-                .clicked()
-            {
-                ui.close();
-                action = Some(Action::Format(StylePatch {
-                    font_name: Some(None),
-                    ..Default::default()
-                }));
-            }
-            for font in fonts.iter().filter(|name| {
-                name.to_lowercase()
-                    .contains(&session.font_search.to_lowercase())
-            }) {
-                if ui
-                    .selectable_label(selected_style.font_name.as_ref() == Some(font), font)
-                    .clicked()
-                {
-                    ui.close();
-                    action = Some(Action::Format(StylePatch {
-                        font_name: Some(Some(font.clone())),
-                        ..Default::default()
-                    }));
-                }
-            }
-        });
+    let font_display = if mixed_font {
+        "Mixed fonts"
+    } else {
+        selected_style.font_name.as_deref().unwrap_or(default_font)
+    };
+    let live_preview_sample: Option<String> = session
+        .current
+        .document
+        .text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(18).collect());
+    let mut temp_library = crate::font_preview::FontLibraryState::default();
+    let library = font_library.unwrap_or(&mut temp_library);
+    if let Some(choice) = crate::font_preview::show_font_picker_row(
+        ui,
+        id.with("font"),
+        fonts,
+        library,
+        font_target,
+        selected_style.font_name.as_deref(),
+        font_display,
+        &mut session.font_search,
+        true,
+        live_preview_sample.as_deref(),
+    ) {
+        if let Some(ref font) = choice
+            && let Some(out) = picked_font_out.as_mut()
+        {
+            **out = Some(font.clone());
+        }
+        action = Some(Action::Format(StylePatch {
+            font_name: Some(choice),
+            ..Default::default()
+        }));
+    }
+    ui.add_space(4.0);
+    ui.small("Favorite fonts:");
+    if let Some(fav_font) = crate::font_preview::show_favorites_picker_row(
+        ui,
+        id.with("favorites"),
+        fonts,
+        library,
+        font_target,
+        selected_style.font_name.as_deref().or(Some(default_font)),
+        live_preview_sample.as_deref(),
+    ) {
+        if let Some(out) = picked_font_out {
+            *out = Some(fav_font.clone());
+        }
+        action = Some(Action::Format(StylePatch {
+            font_name: Some(Some(fav_font)),
+            ..Default::default()
+        }));
+    }
     if let Some(action) = action {
         // A style click ends unfinished composition before changing the selection.
         if let Some(prior) = session.composition.take() {
             session.current = prior;
         }
         match action {
-            Action::Format(patch) => session.format(patch, ui.input(|i| i.time)),
+            Action::Format(patch) => session.format(patch, ui.input(|i| i.time), apply_all),
             Action::Undo => {
                 session.history(false);
             }
@@ -854,8 +1072,8 @@ pub fn show(
         output.response.request_focus();
         ui.ctx().request_repaint();
     }
-    let changed = original != session.committed;
-    if changed {
+    let changed = original != session.committed || whole_object_size_changed;
+    if original != session.committed {
         *content = session.committed.text.clone();
         *spans = session.committed.spans.clone();
     }

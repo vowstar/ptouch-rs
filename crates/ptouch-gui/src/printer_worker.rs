@@ -39,6 +39,8 @@ pub fn printer_worker(
     let mut poll_enabled = true;
     let mut needs_check = false;
     discover_usb(&resp_tx, &ctx);
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    discover_bluetooth(&resp_tx, &ctx);
 
     loop {
         match cmd_rx.recv_timeout(POLL_INTERVAL) {
@@ -81,6 +83,27 @@ pub fn printer_worker(
                     &raster_lines,
                     options,
                     network_job,
+                    preview_status.as_ref(),
+                    &cancellation,
+                );
+            }
+            Ok(PrinterCommand::PrintBatch {
+                raster_rows,
+                options,
+                preview_status,
+                target,
+                cancellation,
+            }) => {
+                current_target = target;
+                if needs_check {
+                    send_needs_check(&current_target, &resp_tx, &ctx);
+                    continue;
+                }
+                (poll_enabled, needs_check) = do_print_batch(
+                    &current_target,
+                    (&resp_tx, &ctx),
+                    &raster_rows,
+                    options,
                     preview_status.as_ref(),
                     &cancellation,
                 );
@@ -197,7 +220,8 @@ fn poll_usb(target: &PrinterTarget) -> Result<PrinterResponse, String> {
     let mut dev = open_usb(target).map_err(|e| e.to_string())?;
     let max_px = dev.max_px();
     let dpi = dev.device_info().dpi;
-    let quality_modes = dev.flags().contains(DeviceFlags::LEGACY_HIRES);
+    let quality_modes = dev.flags().contains(DeviceFlags::LEGACY_HIRES)
+        || dev.flags().contains(DeviceFlags::HOST_CUT_MODE);
     let model_name = dev.device_info().name.to_string();
     if dev.flags().contains(DeviceFlags::E550W_RASTER) {
         let info = dev.device_info().clone();
@@ -292,6 +316,7 @@ fn parse_bluetooth_status(output: &str) -> Result<PrinterResponse, String> {
 struct PrintFailure {
     message: String,
     needs_check: bool,
+    tape_changed: Option<Box<PrinterResponse>>,
 }
 
 impl PrintFailure {
@@ -299,6 +324,16 @@ impl PrintFailure {
         Self {
             message: message.to_string(),
             needs_check: false,
+            tape_changed: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tape_changed(message: impl ToString, refreshed: PrinterResponse) -> Self {
+        Self {
+            message: message.to_string(),
+            needs_check: false,
+            tape_changed: Some(Box::new(refreshed)),
         }
     }
 }
@@ -321,12 +356,18 @@ fn job_response(
             (PrinterResponse::SubmissionUnconfirmed, false, true)
         }
         Err(PrintFailure {
+            tape_changed: Some(refreshed),
+            ..
+        }) => (*refreshed, true, false),
+        Err(PrintFailure {
             message,
             needs_check: true,
+            ..
         }) => (PrinterResponse::PrintNeedsCheck(message), false, true),
         Err(PrintFailure {
             message,
             needs_check: false,
+            ..
         }) => (PrinterResponse::Error(message), false, false),
     }
 }
@@ -364,7 +405,7 @@ fn do_print(
         }
         #[cfg(target_os = "linux")]
         PrinterTarget::Bluetooth { address, .. } => {
-            linux::print(address, raster_lines, preview_status, opts)
+            linux::print(address, raster_lines, preview_status, opts, cancellation)
         }
         #[cfg(target_os = "macos")]
         PrinterTarget::Bluetooth { address, .. } => print_bluetooth(address, raster_lines)
@@ -397,6 +438,71 @@ fn do_print(
     (poll, check)
 }
 
+fn do_print_batch(
+    target: &PrinterTarget,
+    response: (&mpsc::Sender<PrinterEvent>, &egui::Context),
+    raster_rows: &[Vec<Vec<u8>>],
+    opts: JobOptions,
+    preview_status: Option<&ptouch_core::PrinterStatus>,
+    cancellation: &ptouch_core::CancellationToken,
+) -> (bool, bool) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = (preview_status, cancellation);
+    let (tx, ctx) = response;
+    let result = match target {
+        #[cfg(target_os = "linux")]
+        PrinterTarget::Bluetooth { address, .. } => {
+            linux::print_batch(address, raster_rows, preview_status, opts, cancellation)
+        }
+        PrinterTarget::Network(address) => {
+            let mut last = Ok(PrintOutcome::Completed);
+            let total = raster_rows.len();
+            for (idx, lines) in raster_rows.iter().enumerate() {
+                let is_last = idx + 1 == total;
+                let net_job = ptouch_core::network::NetworkJob {
+                    copies: 1,
+                    half_cut: opts.cut_mode == ptouch_core::protocol::CutMode::HalfCutCoil,
+                    chain: !is_last && opts.cut_mode != ptouch_core::protocol::CutMode::FullCutEach,
+                };
+                match network::print(address, lines, preview_status, net_job) {
+                    Ok(out) => last = Ok(out),
+                    Err(e) => {
+                        last = Err(e);
+                        break;
+                    }
+                }
+            }
+            last
+        }
+        other if other.is_usb() => {
+            run_usb_job(target, cancellation.clone(), opts.media_width, |dev| {
+                let total = raster_rows.len();
+                let mut last_outcome = PrintOutcome::Completed;
+                for (idx, lines) in raster_rows.iter().enumerate() {
+                    let is_last = idx + 1 == total;
+                    let page_opts = JobOptions {
+                        chain_print: !is_last
+                            && opts.cut_mode != ptouch_core::protocol::CutMode::FullCutEach,
+                        ..opts
+                    };
+                    last_outcome = dev.print_raster_job_outcome(lines, page_opts)?;
+                }
+                Ok(last_outcome)
+            })
+        }
+        _ => Err(PrintFailure::before_print(
+            "Multi-page Bluetooth batch printing is currently supported on Linux.",
+        )),
+    };
+    let (response, poll, check) = job_response(result, false);
+    let _ = tx.send(PrinterEvent {
+        target: Some(target.clone()),
+        response,
+    });
+    ctx.request_repaint();
+    (poll, check)
+}
+
 fn run_usb_job(
     target: &PrinterTarget,
     cancellation: ptouch_core::CancellationToken,
@@ -424,6 +530,7 @@ fn run_usb_job(
     .map_err(|error| PrintFailure {
         message: error.to_string(),
         needs_check: e550w,
+        tape_changed: None,
     });
     let _ = dev.close();
     result
@@ -628,6 +735,7 @@ mod tests {
             Err(PrintFailure {
                 message: "Transfer cancelled".into(),
                 needs_check: true,
+                tape_changed: None,
             }),
             false,
         );

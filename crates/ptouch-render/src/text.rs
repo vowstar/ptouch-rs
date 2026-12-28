@@ -332,6 +332,187 @@ impl TextRenderer {
         Ok(bitmap)
     }
 
+    /// Measure the normalized caret position `(x_frac, y_top_frac, y_bot_frac)`
+    /// inside a rendered text block's tight ink bounds for `char_index`.
+    ///
+    /// Returns fractions in `[0.0, 1.0]` relative to the ink bounding box so a
+    /// GUI canvas can paint a live text caret directly on the rendered label.
+    #[allow(clippy::too_many_arguments)]
+    pub fn measure_cursor_fraction(
+        &mut self,
+        text: &str,
+        font_name: &str,
+        align: TextAlign,
+        line_spacing: f32,
+        styles: &[crate::styled_text::StyleSpan],
+        base_size_pt: f32,
+        char_index: usize,
+    ) -> Option<(f32, f32, f32)> {
+        if text.is_empty() {
+            let x = match align {
+                TextAlign::Left => 0.0,
+                TextAlign::Center => 0.5,
+                TextAlign::Right => 1.0,
+            };
+            return Some((x, 0.1, 0.9));
+        }
+        let line_spacing = if line_spacing.is_finite() && line_spacing > 0.1 {
+            line_spacing
+        } else {
+            1.2
+        };
+        let font_size_px = 64.0_f32;
+        let base_pt = if base_size_pt.is_finite() && base_size_pt > 0.0 {
+            base_size_pt
+        } else {
+            12.0
+        };
+        let family = if font_name.is_empty() {
+            Family::SansSerif
+        } else {
+            Family::Name(font_name)
+        };
+        let attrs = Attrs::new().family(family);
+        let mut buffer = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(font_size_px, (font_size_px * line_spacing).ceil()),
+        );
+        buffer.set_wrap(Wrap::None);
+        buffer.set_size(None, None);
+        if styles.is_empty() {
+            buffer.set_text(text, &attrs, Shaping::Advanced, Some(align.to_cosmic()));
+        } else {
+            let mut boundaries: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
+            boundaries.push(text.len());
+            let regions = crate::styled_text::style_regions(text, styles);
+            let mut spans = Vec::with_capacity(regions.len());
+            for (range, style) in &regions {
+                let mut attr = attrs.clone();
+                if let Some(name) = &style.font_name {
+                    attr = attr.family(Family::Name(name));
+                }
+                attr = attr
+                    .weight(if style.bold {
+                        cosmic_text::Weight::BOLD
+                    } else {
+                        cosmic_text::Weight::NORMAL
+                    })
+                    .style(if style.italic {
+                        cosmic_text::Style::Italic
+                    } else {
+                        cosmic_text::Style::Normal
+                    });
+                let size =
+                    (font_size_px * style.font_size.unwrap_or(base_pt) / base_pt).clamp(4.0, 512.0);
+                attr = attr.metrics(Metrics::new(size, (size * line_spacing).ceil()));
+                spans.push((&text[boundaries[range.start]..boundaries[range.end]], attr));
+            }
+            buffer.set_rich_text(spans, &attrs, Shaping::Advanced, Some(align.to_cosmic()));
+        }
+        buffer.shape_until_scroll(&mut self.font_system, true);
+        let max_line_w = buffer
+            .layout_runs()
+            .map(|run| run.line_w)
+            .fold(0.0_f32, f32::max);
+        buffer.set_size(Some(max_line_w.ceil().max(1.0)), None);
+        buffer.shape_until_scroll(&mut self.font_system, true);
+
+        let mut bounds: Option<(f32, f32, f32, f32)> = None;
+        buffer.draw(
+            &mut self.font_system,
+            &mut self.swash_cache,
+            Color::rgb(0, 0, 0),
+            |x, y, w, h, color| {
+                if color.a() >= 128 {
+                    let l = x as f32;
+                    let t = y as f32;
+                    let r = (x + w as i32) as f32;
+                    let b = (y + h as i32) as f32;
+                    bounds = Some(match bounds {
+                        Some((bl, bt, br, bb)) => (bl.min(l), bt.min(t), br.max(r), bb.max(b)),
+                        None => (l, t, r, b),
+                    });
+                }
+            },
+        );
+        let (ink_l, ink_t, ink_r, ink_b) = bounds.unwrap_or_else(|| {
+            let total_h = buffer
+                .layout_runs()
+                .map(|r| r.line_top + r.line_height)
+                .fold(font_size_px, f32::max);
+            (0.0, 0.0, max_line_w.max(1.0), total_h.max(1.0))
+        });
+        let ink_w = (ink_r - ink_l).max(1.0);
+        let ink_h = (ink_b - ink_t).max(1.0);
+
+        let char_count = text.chars().count();
+        let clamped_char = char_index.min(char_count);
+        let target_global_byte = text
+            .char_indices()
+            .nth(clamped_char)
+            .map_or(text.len(), |(b, _)| b);
+        let prefix = &text[..target_global_byte];
+        let target_line = prefix.bytes().filter(|&b| b == b'\n').count();
+        let line_start_byte = prefix.rfind('\n').map_or(0, |p| p + 1);
+        let byte_in_line = target_global_byte - line_start_byte;
+
+        let mut cursor_x = None;
+        let mut cursor_top = ink_t;
+        let mut cursor_bot = ink_b;
+        let line_count = text.split('\n').count().max(1);
+        for run in buffer.layout_runs() {
+            if run.line_i != target_line {
+                continue;
+            }
+            cursor_top = run.line_top;
+            cursor_bot = run.line_top + run.line_height;
+            let align_offset = match align {
+                TextAlign::Left => 0.0,
+                TextAlign::Center => ((max_line_w - run.line_w) * 0.5).max(0.0),
+                TextAlign::Right => (max_line_w - run.line_w).max(0.0),
+            };
+            if run.glyphs.is_empty() {
+                cursor_x = Some(align_offset);
+                break;
+            }
+            let mut found = None;
+            let mut max_end_x = align_offset;
+            for g in run.glyphs.iter() {
+                max_end_x = max_end_x.max(g.x + g.w);
+                if byte_in_line <= g.start {
+                    found = Some(g.x);
+                    break;
+                }
+                if byte_in_line < g.end {
+                    let frac = (byte_in_line - g.start) as f32 / (g.end - g.start).max(1) as f32;
+                    found = Some(g.x + g.w * frac);
+                    break;
+                }
+            }
+            cursor_x = Some(found.unwrap_or(max_end_x));
+            break;
+        }
+        let cx = cursor_x.unwrap_or(match align {
+            TextAlign::Left => ink_l,
+            TextAlign::Center => (ink_l + ink_r) * 0.5,
+            TextAlign::Right => ink_r,
+        });
+        let x_frac = ((cx - ink_l) / ink_w).clamp(0.0, 1.0);
+        let (y_top_frac, y_bot_frac) = if line_count == 1 {
+            (0.0, 1.0)
+        } else {
+            (
+                ((cursor_top - ink_t) / ink_h).clamp(0.0, 1.0),
+                ((cursor_bot - ink_t) / ink_h).clamp(0.0, 1.0),
+            )
+        };
+        Some((
+            x_frac,
+            y_top_frac,
+            y_bot_frac.max(y_top_frac + 0.08).min(1.0),
+        ))
+    }
+
     /// Render styled text with optional upright vertical column layout and
     /// monochrome text decoration effects.
     #[allow(clippy::too_many_arguments)]
