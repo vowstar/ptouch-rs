@@ -296,8 +296,11 @@ impl TextRenderer {
         // whenever it fits. Never clip accents or change tight auto-sizing.
         let (top, bottom) = if let Some(limit) = cell_height {
             let line = height.ceil() as i32;
-            if line > 0 && line <= limit as i32 && top >= 0 && bottom <= line {
-                (0, line)
+            // At 360 dpi an accent or descender can overhang by a dot.
+            // Symmetric padding preserves the baseline after centering.
+            let pad = (-top).max(bottom - line).max(0);
+            if line > 0 && line + 2 * pad <= limit as i32 {
+                (-pad, line + pad)
             } else {
                 (top, bottom)
             }

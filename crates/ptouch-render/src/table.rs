@@ -889,29 +889,52 @@ mod baseline_regression {
     #[test]
     fn descender_does_not_move_shared_prefix() {
         let mut renderer = TextRenderer::new();
-        let mut sample = |text: &str| {
-            let mut cell = TableCell::new(0, 0, text);
-            cell.font_size = Some(7.0);
-            cell.vertical_align = VerticalAlign::Center;
-            cell.styles.push(StyleSpan {
-                start: 0,
-                end: text.chars().count(),
-                style: styled_text::TextStyle {
-                    bold: true,
-                    ..Default::default()
-                },
-            });
-            let image = render_cell_text(&cell, 126, 70, 180, "DejaVuSans", &mut renderer)
+        for dpi in [180, 360] {
+            let mut sample = |text: &str| {
+                let mut cell = TableCell::new(0, 0, text);
+                cell.font_size = Some(7.0);
+                cell.vertical_align = VerticalAlign::Center;
+                cell.styles.push(StyleSpan {
+                    start: 0,
+                    end: text.chars().count(),
+                    style: styled_text::TextStyle {
+                        bold: true,
+                        ..Default::default()
+                    },
+                });
+                let image = render_cell_text(&cell, 252, 140, dpi, "DejaVuSans", &mut renderer)
+                    .unwrap()
+                    .ink;
+                let rows: Vec<_> = (0..image.height())
+                    .filter(|&y| (0..5).any(|x| image.get_pixel(x, y)))
+                    .collect();
+                assert!(!rows.is_empty());
+                // Compare final cell coordinates, including any symmetric overhang.
+                let dy = (140 - image.height()) / 2;
+                rows.into_iter().map(|y| y + dy).collect::<Vec<_>>()
+            };
+            assert_eq!(sample("HHH"), sample("HHp"));
+            assert_eq!(sample("HBackofen"), sample("HSpülmaschine"));
+            assert_eq!(sample("HBackofen"), sample("HMikrowelle"));
+        }
+    }
+
+    #[test]
+    fn short_centered_cell_keeps_accent_and_descender_ink() {
+        let mut renderer = TextRenderer::new();
+        let mut cell = TableCell::new(0, 0, "Ép");
+        cell.font_size = Some(7.0);
+        for dpi in [180, 360] {
+            cell.vertical_align = VerticalAlign::Top;
+            let tight = render_cell_text(&cell, 252, 1, dpi, "DejaVuSans", &mut renderer)
                 .unwrap()
                 .ink;
-            let rows: Vec<_> = (0..image.height())
-                .filter(|&y| (0..5).any(|x| image.get_pixel(x, y)))
-                .collect();
-            assert!(!rows.is_empty());
-            (image.height(), rows)
-        };
-        assert_eq!(sample("HHH"), sample("HHp"));
-        assert_eq!(sample("HBackofen"), sample("HSpülmaschine"));
-        assert_eq!(sample("HBackofen"), sample("HMikrowelle"));
+            cell.vertical_align = VerticalAlign::Center;
+            let centered = render_cell_text(&cell, 252, 1, dpi, "DejaVuSans", &mut renderer)
+                .unwrap()
+                .ink;
+            assert!(tight.height() > 1);
+            assert_eq!(centered, tight);
+        }
     }
 }
