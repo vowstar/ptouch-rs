@@ -550,6 +550,31 @@ impl<T: Transport> PrinterSession<T> {
         )
     }
 
+    pub(crate) fn print_batch_page_with_precut(
+        &mut self,
+        lines: &[Vec<u8>],
+        more_pages: bool,
+        quality: protocol::PrintQuality,
+    ) -> Result<()> {
+        // A standalone --chain job can end without a following page. Only
+        // change framing when the caller can guarantee a final page.
+        if self.profile.name != "PT-E310BT" || !(more_pages || self.next_page) {
+            return self.print_raster_with_precut(lines, more_pages, quality);
+        }
+        let flags =
+            (self.profile.flags - DeviceFlags::D460BT_MAGIC) | DeviceFlags::E310BT_MULTIPAGE;
+        self.print_raster_job(
+            lines,
+            protocol::JobOptions {
+                chain_print: more_pages,
+                precut: true,
+                quality,
+                ..Default::default()
+            },
+            flags,
+        )
+    }
+
     pub fn print_raster(
         &mut self,
         lines: &[Vec<u8>],
@@ -2455,6 +2480,61 @@ mod tests {
         assert_eq!(session.tape_width_px(), Some(76));
         assert!(session.is_initialized());
     }
+
+    #[test]
+    fn e310bt_usb_batch_only_feeds_the_last_page() {
+        let device = crate::device::find_device(0x04f9, 0x2201).unwrap();
+        let mut session = PrinterSession::new(ScriptedTransport::new(), device.into());
+        let mut status = status_packet(0, 0);
+        status[10] = 18;
+        session.transport.status_reply.set(Some(status));
+        session.init().unwrap();
+        let quality = protocol::PrintQuality::Standard;
+        let lines = vec![vec![0x80; 16]; 170];
+        for pages in [2, 3, 1] {
+            for i in 0..pages {
+                let more = i + 1 < pages;
+                session.transport.writes.borrow_mut().clear();
+                let mut ready = status_packet(6, 0);
+                ready[10] = 18;
+                session
+                    .transport
+                    .reads
+                    .borrow_mut()
+                    .push_back(ready.to_vec());
+                session
+                    .print_batch_page_with_precut(&lines, more, quality)
+                    .unwrap();
+                let writes = session.transport.writes.borrow();
+                let info = writes
+                    .iter()
+                    .find(|c| c.starts_with(&[0x1b, 0x69, 0x7a]))
+                    .unwrap();
+                assert_eq!(info[5], 18);
+                assert_eq!(info[11], if more { u8::from(i > 0) } else { 2 });
+                assert_eq!(writes.last().unwrap(), &[if more { 0x0c } else { 0x1a }]);
+                if pages > 1 {
+                    assert_eq!(info[3], 0x84);
+                    assert!(writes.contains(&protocol::cmd_page_flags(1)));
+                    assert!(writes.contains(&vec![0x4d, 0x00]));
+                    assert_eq!(
+                        writes
+                            .iter()
+                            .filter(|cmd| cmd.as_slice() == [0x1b, 0x69, 0x4d, 0x40])
+                            .count(),
+                        1
+                    );
+                    assert!(writes.contains(&vec![0x1b, 0x69, 0x41, 1]));
+                    assert!(
+                        writes.contains(&protocol::cmd_advanced_mode(quality, false, !more, false))
+                    );
+                } else {
+                    assert!(writes.contains(&protocol::cmd_d460bt_magic(1)));
+                }
+            }
+        }
+    }
+
     #[test]
     fn explicit_usb_precut_does_not_change_the_profile_or_later_jobs() {
         let device = crate::device::find_device(0x04f9, 0x202d).unwrap(); // PT-2430PC

@@ -54,6 +54,8 @@ bitflags! {
         /// its own Cut Option menu, which can conflict with the host's
         /// end-of-job eject+cut (observed on PT-E560BT: cut fired mid-feed).
         const HOST_CUT_MODE = 1 << 13;
+        /// Job-only framing for finite PT-E310BT batches with manual cuts.
+        const E310BT_MULTIPAGE = 1 << 14;
     }
 }
 

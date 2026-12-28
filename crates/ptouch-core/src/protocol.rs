@@ -483,7 +483,11 @@ pub(crate) fn build_print_page(
     let mut job: Vec<Vec<u8>> = Vec::with_capacity(selected.len() * repeat + 8);
 
     job.push(cmd_raster_start(flags));
-    if flags.contains(DeviceFlags::P710BT_RASTER) || flags.contains(DeviceFlags::HOST_CUT_MODE) {
+    let e310_batch = flags.contains(DeviceFlags::E310BT_MULTIPAGE);
+    if e310_batch
+        || flags.contains(DeviceFlags::P710BT_RASTER)
+        || flags.contains(DeviceFlags::HOST_CUT_MODE)
+    {
         job.push(cmd_auto_status_notification(true));
     }
 
@@ -507,7 +511,16 @@ pub(crate) fn build_print_page(
 
     if flags.contains(DeviceFlags::USE_INFO_CMD) {
         let mut info = cmd_info(opts.media_width, line_count, flags);
-        if tze_page {
+        // PT-E310BT Raster Command Reference, ESC i z: first page 0,
+        // intermediate pages 1, final page 2. Only the last page ejects.
+        if e310_batch {
+            info[3] = 0x84;
+            info[11] = if effective_chain {
+                u8::from(next_page)
+            } else {
+                2
+            };
+        } else if tze_page {
             info[11] = u8::from(next_page);
         }
         // HOST_CUT_MODE (PT-E560BT Raster Command Reference §5 ESC i z):
@@ -582,9 +595,9 @@ pub(crate) fn build_print_page(
         job.push(cmd_enable_packbits());
     }
 
-    if tze_page {
+    if e310_batch || tze_page {
         job.push(cmd_precut(opts.precut && !opts.special_tape));
-        if flags.contains(DeviceFlags::E550W_RASTER) {
+        if e310_batch || flags.contains(DeviceFlags::E550W_RASTER) {
             job.push(vec![0x1b, 0x69, 0x41, 1]); // Cut each label when enabled.
         }
         job.push(cmd_advanced_mode(
@@ -593,7 +606,13 @@ pub(crate) fn build_print_page(
             !opts.chain_print,
             opts.half_cut && !opts.special_tape,
         ));
-        job.push(vec![0x1b, 0x69, 0x64, 14, 0]); // 180 dpi minimum feed margin.
+        if e310_batch {
+            // Keep the one-dot margin and uncompressed raster after ESC i K.
+            job.push(cmd_page_flags(1));
+            job.push(vec![0x4d, 0x00]); // M 00: no compression.
+        } else {
+            job.push(cmd_page_flags(14)); // 180 dpi minimum feed margin.
+        }
     } else if flags.contains(DeviceFlags::HAS_PRECUT) && opts.precut {
         job.push(cmd_precut(true));
     }
