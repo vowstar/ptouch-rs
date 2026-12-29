@@ -9,7 +9,7 @@ use ptouch_render::barcode::BarcodeSymbology;
 use ptouch_render::document::{LabelDocument, render_document_with_margins};
 use ptouch_render::frame::FrameKind;
 use ptouch_render::icons::VECTOR_ICONS;
-use ptouch_render::templates::{LabelTemplate, PORT_PITCH_PRESETS, generate_template_tracks};
+use ptouch_render::templates::{LabelTemplate, PORT_PITCH_PRESETS, generate_with_renderer};
 use ptouch_render::text::TextRenderer;
 
 use crate::state::AppState;
@@ -188,7 +188,7 @@ impl Default for TemplatesDialogState {
             wifi_password: String::new(),
             wifi_security: "WPA".into(),
             wifi_hidden: false,
-            wifi_show_password: true,
+            wifi_show_password: false,
             wifi_frame: Some(FrameKind::Rounded),
 
             asset_header: "LAB PROPERTY".into(),
@@ -353,7 +353,11 @@ impl TemplatesDialogState {
         match self.tab {
             TemplateTab::WifiQr => LabelTemplate::WifiQr {
                 ssid: self.wifi_ssid.clone(),
-                password: self.wifi_password.clone(),
+                password: if self.wifi_security == "nopass" {
+                    String::new()
+                } else {
+                    self.wifi_password.clone()
+                },
                 security: self.wifi_security.clone(),
                 hidden: self.wifi_hidden,
                 title: (!self.wifi_title.trim().is_empty()).then(|| self.wifi_title.clone()),
@@ -570,7 +574,15 @@ pub fn show_templates_dialog(ctx: &egui::Context, state: &mut AppState) {
     let preview = if let Some(c) = cached_preview {
         c
     } else {
-        let computed = match generate_template_tracks(&tpl_now, tape_mm, dpi) {
+        let computed = match generate_with_renderer(
+            &tpl_now,
+            tape_mm,
+            dpi,
+            tape_px,
+            state
+                .scene_measurement_renderer
+                .get_or_insert_with(TextRenderer::new),
+        ) {
             Ok(tracks) if !tracks.is_empty() => {
                 let total_count = tracks.len();
                 let idx = state.templates_dialog.preview_index.min(total_count - 1);
@@ -1220,7 +1232,7 @@ pub fn show_templates_dialog(ctx: &egui::Context, state: &mut AppState) {
                                     ui.text_edit_singleline(&mut dlg.wifi_ssid);
                                     ui.end_row();
                                     ui.label("Password:");
-                                    ui.text_edit_singleline(&mut dlg.wifi_password);
+                                    ui.add_enabled(dlg.wifi_security!="nopass",egui::TextEdit::singleline(&mut dlg.wifi_password).password(true));
                                     ui.end_row();
                                     ui.label("Security:");
                                     egui::ComboBox::from_id_salt("tpl_wifi_sec")
@@ -1236,7 +1248,7 @@ pub fn show_templates_dialog(ctx: &egui::Context, state: &mut AppState) {
                                     ui.end_row();
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.checkbox(&mut dlg.wifi_show_password, "Print password text");
+                                    ui.add_enabled(dlg.wifi_security!="nopass",egui::Checkbox::new(&mut dlg.wifi_show_password, "Print password text")).on_hover_text("The QR code and saved file contain the password even when the text is hidden.");
                                     ui.checkbox(&mut dlg.wifi_hidden, "Hidden SSID");
                                 });
                             }
@@ -1256,7 +1268,7 @@ pub fn show_templates_dialog(ctx: &egui::Context, state: &mut AppState) {
                                     ui.end_row();
                                     ui.label("Count / Start:");
                                     ui.horizontal(|ui| {
-                                        ui.add(egui::DragValue::new(&mut dlg.asset_count).range(1..=50).prefix("×"));
+                                        ui.add(egui::DragValue::new(&mut dlg.asset_count).range(1..=1000).prefix("×"));
                                         ui.add(egui::DragValue::new(&mut dlg.asset_start).range(0..=99999).prefix("start "));
                                         ui.add(egui::DragValue::new(&mut dlg.asset_pad).range(1..=6).prefix("pad "));
                                     });
@@ -1324,7 +1336,7 @@ pub fn show_templates_dialog(ctx: &egui::Context, state: &mut AppState) {
                                     ui.label("Exact pitch / count:");
                                     ui.horizontal(|ui| {
                                         ui.add(egui::DragValue::new(&mut dlg.port_pitch_mm).range(4.0..=50.0).speed(0.1).suffix(" mm"));
-                                        ui.add(egui::DragValue::new(&mut dlg.port_count).range(1..=48).prefix("×"));
+                                        ui.add(egui::DragValue::new(&mut dlg.port_count).range(1..=1000).prefix("×"));
                                     });
                                     ui.end_row();
                                     ui.label("Prefix / Start / Pad:");
@@ -1402,7 +1414,7 @@ pub fn show_templates_dialog(ctx: &egui::Context, state: &mut AppState) {
                                     ui.label("Start / Count / Pad:");
                                     ui.horizontal(|ui| {
                                         ui.add(egui::DragValue::new(&mut dlg.ser_start).range(0..=99999).prefix("from "));
-                                        ui.add(egui::DragValue::new(&mut dlg.ser_count).range(1..=50).prefix("×"));
+                                        ui.add(egui::DragValue::new(&mut dlg.ser_count).range(1..=1000).prefix("×"));
                                         ui.add(egui::DragValue::new(&mut dlg.ser_pad).range(1..=6).prefix("pad "));
                                     });
                                     ui.end_row();
@@ -1467,7 +1479,15 @@ pub fn show_templates_dialog(ctx: &egui::Context, state: &mut AppState) {
         let override_equal = state.templates_dialog.equal_margins;
         let override_ml = state.templates_dialog.margin_left_mm;
         let override_mr = state.templates_dialog.margin_right_mm;
-        match generate_template_tracks(&tpl, state.tape_width_mm, state.target_dpi()) {
+        match generate_with_renderer(
+            &tpl,
+            state.tape_width_mm,
+            state.target_dpi(),
+            tape_px,
+            state
+                .scene_measurement_renderer
+                .get_or_insert_with(TextRenderer::new),
+        ) {
             Ok(generated) => {
                 state.sync_active_track_out();
                 state

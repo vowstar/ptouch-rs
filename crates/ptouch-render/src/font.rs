@@ -84,45 +84,14 @@ pub fn default_latin_face_data() -> Option<(Vec<u8>, u32)> {
     None
 }
 
-fn family_covers_sample(
-    font_system: &mut FontSystem,
-    family: &str,
-    exact_ids: &HashSet<fontdb::ID>,
-    sample: &str,
-) -> bool {
-    if exact_ids.is_empty() {
-        return false;
-    }
-    let mut buffer = Buffer::new(font_system, Metrics::new(16.0, 20.0));
-    buffer.set_size(Some(512.0), Some(40.0));
-    let attrs = Attrs::new().family(Family::Name(family));
-    buffer.set_text(sample, &attrs, Shaping::Advanced, None);
-    buffer.shape_until_scroll(font_system, true);
-
-    let mut total = 0usize;
-    let mut matched = 0usize;
-    for run in buffer.layout_runs() {
-        for g in run.glyphs.iter() {
-            if g.glyph_id == 0 {
-                continue;
-            }
-            total += 1;
-            if exact_ids.contains(&g.font_id) {
-                matched += 1;
-            }
-        }
-    }
-    total > 0 && matched == total
-}
-
 fn build_font_metadata() -> Vec<FontMeta> {
-    let mut font_system = FontSystem::new();
-    let mut family_ids: HashMap<String, (HashSet<fontdb::ID>, bool)> = HashMap::new();
+    let font_system = FontSystem::new();
+    let mut family_ids: HashMap<String, (Vec<fontdb::ID>, bool)> = HashMap::new();
 
     for face in font_system.db().faces() {
         for (name, _) in &face.families {
             let entry = family_ids.entry(name.clone()).or_default();
-            entry.0.insert(face.id);
+            entry.0.push(face.id);
             if face.monospaced {
                 entry.1 = true;
             }
@@ -149,19 +118,38 @@ fn build_font_metadata() -> Vec<FontMeta> {
     let mut out = Vec::with_capacity(names.len());
     for family in names {
         let (ids, monospace) = &family_ids[&family];
-        let supports_latin = family_covers_sample(&mut font_system, &family, ids, "AaBb123");
-        let sample_text = if supports_latin {
-            "AaBb 123".to_string()
-        } else {
-            let mut picked = None;
-            for &candidate in FALLBACK_SAMPLES {
-                if family_covers_sample(&mut font_system, &family, ids, candidate) {
-                    picked = Some(candidate.to_string());
+        // Probe character maps directly. Shaping each sample with system fallback
+        // on the UI thread is expensive and can hide missing glyphs.
+        let mut sample_text = String::new();
+        let mut supports_latin = false;
+        for &id in ids {
+            let sample = font_system
+                .db()
+                .with_face_data(id, |data, index| {
+                    let face = ttf_parser::Face::parse(data, index).ok()?;
+                    let covers = |text: &str| {
+                        text.chars()
+                            .filter(|c| !c.is_whitespace())
+                            .all(|c| face.glyph_index(c).is_some())
+                    };
+                    if covers("AaBb123") {
+                        Some("AaBb 123")
+                    } else {
+                        FALLBACK_SAMPLES.iter().copied().find(|t| covers(t))
+                    }
+                })
+                .flatten();
+            if let Some(text) = sample {
+                if text == "AaBb 123" {
+                    supports_latin = true;
+                    sample_text = text.into();
                     break;
                 }
+                if sample_text.is_empty() {
+                    sample_text = text.into();
+                }
             }
-            picked.unwrap_or_default()
-        };
+        }
         out.push(FontMeta {
             family,
             monospace: *monospace,
