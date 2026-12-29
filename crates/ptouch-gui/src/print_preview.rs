@@ -769,7 +769,7 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                         state
                             .preview_status
                             .as_ref()
-                            .filter(|s| matches!(s.media_type, 0x00 | 0x04 | 0x11 | 0x17 | 0xFF))
+                            .filter(|s| !s.supports_e560bt_high_res())
                             .map(|s| format!("{} (0x{:02x})", s.media_type_name(), s.media_type))
                     }).flatten();
                     if let Some(media_name) = non_lam_media {
@@ -1071,5 +1071,36 @@ mod tests {
             }
             _ => panic!("expected single Print"),
         }
+    }
+
+    #[test]
+    fn e560bt_feed_resolution_preserves_length_on_flexible_id() {
+        let (mut app, rx) = test_app_with_printer();
+        let status = app.state.preview_status.as_mut().unwrap();
+        for media in [0x03, 0x04, 0x11, 0x17, 0xff] {
+            status.media_type = media;
+            assert!(!status.supports_e560bt_high_res());
+        }
+        for media in [0x01, 0x13, 0x14] {
+            status.media_type = media;
+            assert!(status.supports_e560bt_high_res());
+        }
+        app.state.printer_quality_modes = true;
+        app.state.print_quality = ptouch_core::PrintQuality::HighRes;
+        app.state.set_track_manual_width(0, Some(80.0));
+        app.refresh_print_preview_items();
+        assert!((app.state.print_preview.active_items()[0].length_mm - 80.).abs() < 0.1);
+        app.submit_print_preview_job(None);
+        let PrinterCommand::Print {
+            options,
+            raster_lines,
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(options.quality, ptouch_core::PrintQuality::HighRes);
+        assert_eq!(raster_lines.len(), 1134);
+        assert!(raster_lines.iter().all(|line| line.len() == 16));
     }
 }

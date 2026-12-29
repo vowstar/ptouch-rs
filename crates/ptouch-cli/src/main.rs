@@ -207,7 +207,7 @@ struct PrintArgs {
 
     /// Half-cut between labels (keep backing intact) on PT-P900W Wi-Fi and
     /// TZe page-settings printers (PT-E560BT / PT-P710BT / PT-E550W class).
-    /// Unavailable on fabric iron-on, heat shrink, and non-laminated tapes.
+    /// On PT-E560BT, use laminated or Flexible ID tape for high resolution.
     #[arg(long)]
     half_cut: bool,
 

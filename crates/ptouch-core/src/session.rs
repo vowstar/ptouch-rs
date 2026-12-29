@@ -675,18 +675,14 @@ impl<T: Transport> PrinterSession<T> {
         }
         // Brother PT-E310BT/E510/E560BT Raster Command Reference p. 37:
         // "PT-E510 / E560BT support high-resolution printing only on laminated tape."
-        // Genuine Brother TZe laminated variants include standard Laminated (0x01),
-        // Flexi/Flexible ID (0x13, 0x14), Satin (0x15), and some matte/specialty
-        // laminated cassettes (0x03). Only definitively incompatible non-TZe media
-        // (No media 0x00, Fabric 0x04, Heat-Shrink Tube 0x11/0x17, Incompatible 0xFF)
-        // are blocked host-side before sending bytes to the printer.
+        // Include the Flexible ID variants verified on the PT-E560BT.
         if self.profile.flags.contains(DeviceFlags::HOST_CUT_MODE)
             && opts.quality == protocol::PrintQuality::HighRes
             && let Some(status) = &self.status
-            && matches!(status.media_type, 0x00 | 0x04 | 0x11 | 0x17 | 0xFF)
+            && !status.supports_e560bt_high_res()
         {
             return Err(PtouchError::UnsupportedOperation(
-                "180x360 High-Res requires TZe tape on PT-E560BT (not supported on Fabric or Heat-Shrink Tube); switch to 180x180 Standard or load Laminated TZe tape",
+                "Use Laminated or Flexible ID tape for 180x360 on PT-E560BT, or select 180x180 Standard",
             ));
         }
 
