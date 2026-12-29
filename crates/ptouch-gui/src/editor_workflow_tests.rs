@@ -13,6 +13,7 @@ fn app() -> PtouchApp {
         state: AppState::default(),
         renderer: TextRenderer::new(),
         resp_rx: rx,
+        ipc_bridge: None,
         smoke_frames: None,
         shot_capture: None,
     }

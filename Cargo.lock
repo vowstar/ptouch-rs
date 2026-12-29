@@ -3278,6 +3278,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ptouch-mcp"
+version = "0.22.0"
+dependencies = [
+ "base64",
+ "image",
+ "ptouch-core",
+ "ptouch-render",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ptouch-render"
 version = "0.22.0"
 dependencies = [
