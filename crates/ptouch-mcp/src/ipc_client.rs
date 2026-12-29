@@ -11,28 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-pub enum IpcRequest {
-    GetStatus,
-    LoadProject {
-        toml: String,
-        #[serde(default)]
-        append: bool,
-        #[serde(default)]
-        open_print_preview: bool,
-    },
-    SetPrintSettings {
-        #[serde(default)]
-        cut_mode: Option<String>,
-        #[serde(default)]
-        margin: Option<String>,
-        #[serde(default)]
-        copies: Option<u16>,
-        #[serde(default)]
-        high_res_180x360: Option<bool>,
-    },
-}
+use ptouch_render::studio_ipc::{IpcRequest, PreviewOptions};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -47,29 +26,23 @@ pub enum IpcResponse {
     },
 }
 
-pub fn socket_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join("ptouch-gui.sock");
-    }
-    #[cfg(unix)]
-    let uid = {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata("/proc/self")
-            .map(|m| m.uid())
-            .unwrap_or(0)
-    };
-    #[cfg(not(unix))]
-    let uid = 0u32;
-    std::env::temp_dir().join(format!("ptouch-gui-{uid}.sock"))
-}
-
 #[cfg(unix)]
-pub fn send_request(req: &IpcRequest) -> Result<IpcResponse, String> {
+pub fn send_request(req: &IpcRequest) -> Result<Option<IpcResponse>, String> {
     use std::os::unix::net::UnixStream;
 
-    let path = socket_path();
-    let mut stream = UnixStream::connect(&path)
-        .map_err(|e| format!("ptouch-gui is not listening on {} ({e})", path.display()))?;
+    let path = ptouch_render::studio_ipc::socket_path().ok_or("No user runtime directory")?;
+    let mut stream = match UnixStream::connect(&path) {
+        Ok(stream) => stream,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("Cannot connect to ptouch-gui: {e}")),
+    };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -91,29 +64,40 @@ pub fn send_request(req: &IpcRequest) -> Result<IpcResponse, String> {
         return Err("Empty response from ptouch-gui".into());
     }
     serde_json::from_str::<IpcResponse>(line.trim())
+        .map(Some)
         .map_err(|e| format!("Invalid IPC response JSON: {e}"))
 }
 
 #[cfg(not(unix))]
-pub fn send_request(_req: &IpcRequest) -> Result<IpcResponse, String> {
-    Err("Live Unix-socket IPC is only supported on Unix/Linux".into())
+pub fn send_request(_req: &IpcRequest) -> Result<Option<IpcResponse>, String> {
+    Ok(None)
 }
 
-/// Find the sibling `ptouch-gui` executable next to `ptouch-mcp` (or on PATH).
-pub fn find_gui_binary() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
+/// Support installed programs and release downloads without renaming them.
+fn find_gui_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let gui = format!("ptouch-gui{}", std::env::consts::EXE_SUFFIX);
+    let mut candidates = vec![dir.join(&gui)];
+    if let Some(name) = exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("ptouch-mcp-"))
     {
-        let sibling = dir.join(format!("ptouch-gui{}", std::env::consts::EXE_SUFFIX));
-        if sibling.is_file() {
-            return Some(sibling);
-        }
+        candidates.push(dir.join(format!("ptouch-gui-{name}")));
     }
-    None
+    #[cfg(target_os = "macos")]
+    candidates.push(dir.join("ptouch-gui.app/Contents/MacOS/ptouch-gui"));
+    #[cfg(target_os = "linux")]
+    candidates.push(PathBuf::from("/usr/bin/ptouch-gui"));
+    candidates.into_iter().find(|path| path.is_file())
 }
 
 /// Launch `ptouch-gui` detached with an optional `.ptl` file argument.
-pub fn launch_gui(project_path: Option<&Path>, high_res_180x360: bool) -> Result<PathBuf, String> {
+pub fn launch_gui(
+    project_path: Option<&Path>,
+    options: &PreviewOptions,
+) -> Result<PathBuf, String> {
     let bin = find_gui_binary().ok_or_else(|| {
         "Cannot find sibling ptouch-gui binary next to ptouch-mcp; build ptouch-gui first"
             .to_string()
@@ -122,9 +106,12 @@ pub fn launch_gui(project_path: Option<&Path>, high_res_180x360: bool) -> Result
     if let Some(path) = project_path {
         cmd.arg("--open").arg(path);
     }
-    if high_res_180x360 {
-        cmd.env("PTOUCH_GUI_HIGH_RES", "1");
-    }
+    #[cfg(unix)]
+    cmd.arg("--mcp");
+    cmd.env(
+        "PTOUCH_GUI_MCP_OPTIONS",
+        serde_json::to_string(options).map_err(|e| e.to_string())?,
+    );
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

@@ -220,6 +220,8 @@ pub struct AppState {
     pub file_open_error: Option<(std::path::PathBuf, String)>,
     pub lbx_import_warnings: Option<(String, Vec<String>)>,
     pub file_baseline_pending: bool,
+    pub mcp_enabled: bool,
+    pub mcp_import: Option<Box<crate::ipc::ImportUndo>>,
     /// New/Open reset view positions, while Save and Undo keep them.
     pub file_view_generation: u64,
     pub close_approved: bool,
@@ -416,6 +418,8 @@ impl Default for AppState {
             file_open_error: None,
             lbx_import_warnings: None,
             file_baseline_pending: false,
+            mcp_enabled: false,
+            mcp_import: None,
             file_view_generation: 0,
             close_approved: false,
             status_tooltip: None,
@@ -2973,18 +2977,8 @@ impl AppState {
         self.tracks.clear();
         let mut next_id = 1u64;
         for lt in loaded {
-            let mut t = crate::tracks::LabelTrack::new(next_id, lt.name);
+            let t = crate::tracks::LabelTrack::from_loaded(next_id, lt);
             next_id += 1;
-            t.elements = lt.elements;
-            t.manual_width_mm = lt.manual_width_mm;
-            t.custom_margins = lt.custom_margins;
-            t.equal_margins = lt.equal_margins;
-            t.margin_left_mm = lt.margin_left_mm;
-            t.margin_right_mm = lt.margin_right_mm;
-            t.joined_with_next = lt.joined_with_next;
-            t.flip_h = lt.flip_h;
-            t.flip_v = lt.flip_v;
-            t.needs_rerender = true;
             self.tracks.push(t);
         }
         self.next_track_id = next_id;
@@ -3166,6 +3160,7 @@ impl AppState {
     /// Mark the preview as needing re-render.
     pub fn mark_dirty(&mut self) {
         self.edit_revision = self.edit_revision.wrapping_add(1);
+        self.mcp_import = None;
         self.needs_rerender = true;
     }
 

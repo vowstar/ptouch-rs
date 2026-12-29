@@ -48,6 +48,7 @@ impl PtouchApp {
         offline: bool,
         network: Option<std::net::IpAddr>,
         initial_layout: Option<std::path::PathBuf>,
+        mcp: bool,
     ) -> Self {
         crate::graphics::notify_wayland_startup(cc);
         crate::theme::apply(&cc.egui_ctx);
@@ -76,14 +77,10 @@ impl PtouchApp {
         let shot_capture = std::env::var_os("PTOUCH_GUI_SHOT")
             .filter(|v| !v.is_empty())
             .map(|v| (std::path::PathBuf::from(v), 0u8));
-        let ipc_bridge = if smoke_test {
-            None
-        } else {
-            crate::ipc::IpcBridge::start(cc.egui_ctx.clone())
-        };
         let mut app = Self {
             state: AppState {
                 saved_ip,
+                mcp_enabled: mcp && !smoke_test,
                 recent_files: crate::recent_files::RecentFiles::load(cc.storage),
                 calibration_profiles: cc
                     .storage
@@ -100,7 +97,7 @@ impl PtouchApp {
             },
             renderer: TextRenderer::new(),
             resp_rx,
-            ipc_bridge,
+            ipc_bridge: None,
             smoke_frames: smoke_test.then_some(0),
             shot_capture,
         };
@@ -150,8 +147,10 @@ impl PtouchApp {
                     edit: crate::state::CanvasEditTarget::Content,
                 }));
         }
-        if let Some(ref mut bridge) = app.ipc_bridge {
-            bridge.publish_status_now(&mut app.state);
+        if let Ok(raw) = std::env::var("PTOUCH_GUI_MCP_OPTIONS")
+            && let Ok(options) = serde_json::from_str(&raw)
+        {
+            crate::ipc::apply_options(&mut app.state, options);
         }
         app
     }
@@ -1044,6 +1043,19 @@ impl PtouchApp {
     }
 
     fn drain_ipc_requests(&mut self, ctx: &egui::Context) {
+        if self.state.mcp_enabled && self.ipc_bridge.is_none() {
+            self.ipc_bridge = crate::ipc::IpcBridge::start(ctx.clone());
+            self.state.mcp_enabled = self.ipc_bridge.is_some();
+            if !self.state.status_message.starts_with("Cannot open ") {
+                self.state.status_message = if self.state.mcp_enabled {
+                    "Local MCP access enabled for this window".into()
+                } else {
+                    "Cannot connect MCP. Check whether another window has MCP enabled.".into()
+                };
+            }
+        } else if !self.state.mcp_enabled && self.ipc_bridge.take().is_some() {
+            self.state.status_message = "Local MCP access disabled".into();
+        }
         let pending: Vec<crate::ipc::PendingIpc> = match &self.ipc_bridge {
             Some(bridge) => bridge.rx.try_iter().collect(),
             None => return,
@@ -1052,6 +1064,9 @@ impl PtouchApp {
             return;
         }
         for item in pending {
+            if std::time::Instant::now() >= item.expires {
+                continue;
+            }
             let response = crate::ipc::handle_request(&mut self.state, item.request);
             let _ = item.reply_tx.send(response);
         }

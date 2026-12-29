@@ -25,6 +25,7 @@ pub mod scene;
 pub mod sequence;
 pub mod shape;
 pub mod stroke;
+pub mod studio_ipc;
 pub mod studio_project;
 pub mod styled_text;
 pub mod surface;
