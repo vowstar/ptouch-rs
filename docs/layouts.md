@@ -163,7 +163,7 @@ physical positions, so repeated ports do not accumulate pixel-rounding drift.
 
 ## Layout format and compatibility
 
-Ordinary single-label `.ptl` files keep their existing format. A [multi-label project](gui.md#templates-and-multiple-labels) or a label with project settings uses a TOML container with `project_version = 1`, shared settings in `[layout]` and one `[[studio.tracks]]` table per label. The saved `studio.active_track` is zero-based. The CLI counts `--track` from 1. Open projects with v0.21.0 or later.
+Ordinary single-label `.ptl` files keep their existing format. A [multi-label project](gui.md#templates-and-multiple-labels) or a label with project settings uses a TOML container with `project_version = 1`, shared settings in `[layout]` and one `[[studio.tracks]]` table per label. The saved `studio.active_track` is zero-based. The CLI counts `--track` from 1. Open projects with v0.21.0 or later. Use v0.22.0 or later to edit and print [joined labels](gui.md#templates-and-multiple-labels).
 
 Layouts use the lowest format version required by their features. The optional
 `[elements.layout]` table, introduced in v7, stores positioning, width sizing and containment.

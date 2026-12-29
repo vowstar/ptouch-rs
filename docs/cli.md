@@ -58,7 +58,7 @@ ptouch list
 ```
 
 For device selection, see [USB diagnostics](troubleshooting.md#usb-diagnostics-and-device-selection).
-For a [multi-label project](gui.md#templates-and-multiple-labels), `--layout` uses the tab selected at the last save. Use `--track N` to choose another label, counting from 1. Printing and image export use one label at a time and honor its length and margins.
+For a [multi-label project](gui.md#templates-and-multiple-labels), `--layout` uses the label active at the last save. Use `--track N` to choose another label, counting from 1. Printing and image export use one label at a time and honor its length and margins. Use the GUI to split a joined design into two strips.
 
 See [Import Brother files](layouts.md#import-brother-files) for sheet selection and conversion limits.
 
