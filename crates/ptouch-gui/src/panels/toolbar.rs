@@ -39,6 +39,9 @@ pub enum ToolbarAction {
     RefreshPrinter,
     TogglePrinterDrawer,
     RestoreLabel,
+    UndoImport,
+    #[cfg(unix)]
+    ToggleMcp,
     OpenPrintPreview,
     #[allow(dead_code)]
     Print,
@@ -81,6 +84,19 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
                     action = Some(command);
                     ui.close();
                 }
+            }
+            #[cfg(unix)]
+            let mut enabled = state.mcp_enabled;
+            #[cfg(unix)]
+            if ui.checkbox(&mut enabled, "Allow local MCP access")
+                .on_hover_text("Let local MCP clients read and update this window until you disconnect or quit. Printing still requires your confirmation.")
+                .changed() {
+                action = Some(ToolbarAction::ToggleMcp);
+                ui.close();
+            }
+            if crate::ipc::can_undo_import(state) && ui.button("Undo MCP import").clicked() {
+                action = Some(ToolbarAction::UndoImport);
+                ui.close();
             }
             if state.removed_track.is_some() && ui.button("Restore removed label").clicked(){action=Some(ToolbarAction::RestoreLabel);ui.close();}
             ui.add_enabled_ui(!state.recent_files.paths().is_empty(), |ui| {
@@ -730,6 +746,9 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
         ToolbarAction::TogglePrinterDrawer => {
             state.connection_drawer_open = !state.connection_drawer_open;
         }
+        #[cfg(unix)]
+        ToolbarAction::ToggleMcp => state.mcp_enabled = !state.mcp_enabled,
+        ToolbarAction::UndoImport => crate::ipc::undo_import(state),
         ToolbarAction::RestoreLabel => state.restore_removed_track(),
         ToolbarAction::OpenPrintPreview => {
             state.print_preview.open_current();

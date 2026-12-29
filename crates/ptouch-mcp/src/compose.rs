@@ -2,7 +2,7 @@
 
 //! High-level declarative multi-label composer and contact-sheet PNG renderer.
 
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
 use image::{ImageBuffer, Rgba, RgbaImage};
@@ -56,7 +56,7 @@ pub struct ComposeRequest {
     pub save_path: Option<String>,
     #[serde(default = "default_true")]
     pub push_to_gui: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub append_to_gui: bool,
     #[serde(default)]
     pub launch_gui_if_closed: bool,
@@ -255,12 +255,21 @@ fn parse_shading(s: Option<&str>) -> BinarizeMode {
     }
 }
 
-pub fn printable_height_mm(tape_width_mm: u8, dpi: u16) -> (u32, f64) {
-    let tape_px = tape::find_tape(tape_width_mm, dpi)
-        .map(|t| u32::from(t.pixels))
-        .unwrap_or(128);
-    let h_mm = f64::from(tape_px) * 25.4 / f64::from(dpi.max(90));
-    (tape_px, h_mm)
+pub fn printable_height(
+    tape_mm: u8,
+    dpi: u16,
+    live: Option<&serde_json::Value>,
+) -> Result<u32, String> {
+    if !matches!(dpi, 180 | 360) {
+        return Err("Choose 180 or 360 DPI".into());
+    }
+    let standard = tape::tape_pixels(tape_mm, dpi)
+        .ok_or_else(|| format!("Unknown {tape_mm} mm tape at {dpi} dpi"))?;
+    Ok(live
+        .filter(|s| s["media_width_mm"] == tape_mm && s["dpi"] == dpi)
+        .and_then(|s| s["tape_width_px"].as_u64())
+        .filter(|px| (1..=1024).contains(px))
+        .map_or(u32::from(standard), |px| px as u32))
 }
 
 fn build_graphic_object(
@@ -529,17 +538,20 @@ fn build_barcode_for_spec(
 }
 
 /// Compose a complete multi-track studio project from a declarative request.
-pub fn compose_batch(req: &ComposeRequest) -> Result<ComposeOutput, String> {
+pub fn compose_batch(
+    req: &ComposeRequest,
+    live: Option<&serde_json::Value>,
+) -> Result<ComposeOutput, String> {
     if req.labels.is_empty() {
         return Err("labels array must contain at least one label".into());
     }
-    let dpi = if matches!(req.dpi, 180 | 360) {
-        req.dpi
-    } else {
-        180
-    };
+    if req.labels.len() > 1000 {
+        return Err("Choose up to 1000 labels per batch.".into());
+    }
+    let dpi = req.dpi;
     let tape_mm = req.tape_width_mm;
-    let (single_px, single_h_mm) = printable_height_mm(tape_mm, dpi);
+    let single_px = printable_height(tape_mm, dpi, live)?;
+    let single_h_mm = f64::from(single_px) * 25.4 / f64::from(dpi);
     let base_doc = LabelDocument {
         version: DOCUMENT_VERSION,
         tape_width_mm: tape_mm,
@@ -836,7 +848,13 @@ pub fn render_project_contact_sheet(
     let base_dpi = project.document.dpi;
     let render_dpi = if high_res_180x360 { 360 } else { base_dpi };
     let mut summaries = Vec::new();
-    let mut bitmaps: Vec<(String, f64, LabelBitmap)> = Vec::new();
+    // Scale each proof before stacking it. A full 1000-label sheet at printer
+    // resolution can otherwise allocate several gigabytes for one RGBA buffer.
+    let mut proofs = Vec::new();
+    let stretch = if high_res_180x360 { 2 } else { 1 };
+    let row_budget = (8192 / project.tracks.len().max(1) as u32).max(1);
+    let scale = (f64::from(row_budget) / f64::from(single_px * stretch + 18)).min(1.0);
+    let gap = (14.0 * scale).round().max(1.0) as u32;
 
     let count = project.tracks.len();
     for (idx, track) in project.tracks.iter().enumerate() {
@@ -886,71 +904,41 @@ pub fn render_project_contact_sheet(
             warnings,
         });
         if build_png {
-            bitmaps.push((track.name.clone(), width_mm, bmp));
+            let width = bmp.width().max(1);
+            let height = bmp.height() * stretch;
+            let size = scale.min(1564.0 / f64::from(width));
+            let image = bmp.to_rgba_image_stretched_y(stretch);
+            let proof = if size < 1.0 {
+                image::imageops::resize(
+                    &image,
+                    (f64::from(width) * size).round().max(1.) as u32,
+                    (f64::from(height) * size).round().max(1.) as u32,
+                    image::imageops::FilterType::Triangle,
+                )
+            } else {
+                image
+            };
+            proofs.push(proof);
         }
     }
-
-    if !build_png || bitmaps.is_empty() {
+    if proofs.is_empty() {
         return Ok((summaries, None));
     }
-
-    let stretch_y: u32 = if high_res_180x360 { 2 } else { 1 };
-    let pad = 16u32;
-    let gap = 14u32;
-    let border = 2u32;
-    let max_label_w = bitmaps
-        .iter()
-        .map(|(_, _, b)| b.width())
-        .max()
-        .unwrap_or(128);
-    let sheet_w = max_label_w + 2 * pad + 2 * border;
-    let total_h: u32 = bitmaps
-        .iter()
-        .map(|(_, _, b)| b.height() * stretch_y + 2 * border + gap)
-        .sum::<u32>()
-        + 2 * pad;
-
-    let mut canvas: RgbaImage =
-        ImageBuffer::from_pixel(sheet_w, total_h.max(64), Rgba([0x1e, 0x22, 0x2a, 0xff]));
-
-    let mut cy = pad;
-    for (_, _, bmp) in &bitmaps {
-        let lw = bmp.width();
-        let lh = bmp.height() * stretch_y;
-        for y in cy..(cy + lh + 2 * border).min(canvas.height()) {
-            for x in pad..(pad + lw + 2 * border).min(canvas.width()) {
-                canvas.put_pixel(x, y, Rgba([0x64, 0x88, 0xc8, 0xff]));
-            }
-        }
-        for y in 0..bmp.height() {
-            for x in 0..lw {
-                let col = if bmp.get_pixel(x, y) {
-                    Rgba([0x10, 0x10, 0x12, 0xff])
-                } else {
-                    Rgba([0xff, 0xff, 0xff, 0xff])
-                };
-                for sy in 0..stretch_y {
-                    let py = cy + border + y * stretch_y + sy;
-                    let px = pad + border + x;
-                    if px < canvas.width() && py < canvas.height() {
-                        canvas.put_pixel(px, py, col);
-                    }
-                }
-            }
-        }
-        cy += lh + 2 * border + gap;
+    let sheet_w = proofs.iter().map(|p| p.width()).max().unwrap_or_default() + 36;
+    let sheet_h = 32 + proofs.iter().map(|p| p.height() + gap + 4).sum::<u32>();
+    let mut final_img: RgbaImage =
+        ImageBuffer::from_pixel(sheet_w, sheet_h, Rgba([0x1e, 0x22, 0x2a, 0xff]));
+    let mut y = 16;
+    for proof in proofs {
+        let frame: RgbaImage = ImageBuffer::from_pixel(
+            proof.width() + 4,
+            proof.height() + 4,
+            Rgba([0x64, 0x88, 0xc8, 0xff]),
+        );
+        image::imageops::replace(&mut final_img, &frame, 16, y);
+        image::imageops::replace(&mut final_img, &proof, 18, y + 2);
+        y += i64::from(proof.height() + gap + 4);
     }
-
-    // Scale down proportionally if very wide so the full label (including
-    // right-aligned icons) is always 100% visible without cropping.
-    let final_img = if canvas.width() > 1600 {
-        let new_w = 1600u32;
-        let new_h = ((u64::from(canvas.height()) * u64::from(new_w)) / u64::from(canvas.width()))
-            .max(1) as u32;
-        image::imageops::resize(&canvas, new_w, new_h, image::imageops::FilterType::Triangle)
-    } else {
-        canvas
-    };
 
     let mut png_bytes = Vec::new();
     image::DynamicImage::ImageRgba8(final_img)
@@ -963,6 +951,7 @@ pub fn render_project_contact_sheet(
 /// Default persistent directory for AI-generated `.ptl` batch files & previews.
 pub fn default_batch_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
@@ -974,29 +963,51 @@ pub fn default_batch_dir() -> PathBuf {
     base.join("io.github.vowstar.ptouch-gui").join("ai_batches")
 }
 
-pub fn save_project_file(path: Option<&str>, toml: &str) -> Result<PathBuf, String> {
-    let target = match path.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let dir = default_batch_dir();
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            dir.join(format!("batch_{ts}.ptl"))
+pub fn save_new(path: Option<&str>, ext: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let explicit = path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut file_path = if let Some(path) = &explicit {
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+        {
+            return Err(format!("Choose a .{ext} output file"));
         }
+        path.clone()
+    } else {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        default_batch_dir().join(format!("batch_{ts}_{}.{ext}", std::process::id()))
     };
-    if let Some(parent) = target.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    if let Some(parent) = file_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
     }
-    std::fs::write(&target, toml)
-        .map_err(|e| format!("Failed to write {}: {e}", target.display()))?;
-    Ok(target)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&file_path).map_err(|e| {
+        format!(
+            "Cannot create {}: {e}. Choose a new path.",
+            file_path.display()
+        )
+    })?;
+    file.write_all(bytes)
+        .map_err(|e| format!("Cannot save {}: {e}", file_path.display()))?;
+    if file_path.is_relative() {
+        file_path = std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(file_path);
+    }
+    Ok(file_path)
 }
 
 pub fn preview_png_path_for(ptl_path: &Path) -> PathBuf {
@@ -1006,6 +1017,26 @@ pub fn preview_png_path_for(ptl_path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn use_actual_head_height_only_for_matching_media() {
+        let status = serde_json::json!({"media_width_mm":12,"dpi":180,"tape_width_px":64});
+        assert_eq!(printable_height(12, 180, Some(&status)).unwrap(), 64);
+        assert_eq!(printable_height(24, 180, Some(&status)).unwrap(), 128);
+        assert!(printable_height(12, 0, None).is_err());
+        assert!(printable_height(255, 180, None).is_err());
+    }
+
+    #[test]
+    fn output_does_not_overwrite_existing_files() {
+        let path = std::env::temp_dir().join(format!("ptouch-mcp-test-{}.ptl", std::process::id()));
+        let name = path.to_str().unwrap();
+        save_new(Some(name), "ptl", b"first").unwrap();
+        assert!(save_new(Some(name), "ptl", b"second").is_err());
+        assert!(save_new(Some(name), "png", b"image").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn compose_toolbox_drawer_batch_with_uniform_widths_and_icons_renders_cleanly() {
@@ -1076,7 +1107,7 @@ mod tests {
             margin: None,
         };
 
-        let out = compose_batch(&req).unwrap();
+        let out = compose_batch(&req, None).unwrap();
         assert_eq!(out.summaries.len(), 2);
         assert_eq!(
             out.summaries[0].manual_width_mm,
@@ -1134,7 +1165,7 @@ mod tests {
             cut_mode: None,
             margin: None,
         };
-        let out = compose_batch(&req).unwrap();
+        let out = compose_batch(&req, None).unwrap();
         assert!(
             out.summaries[0].width_mm <= 92.0,
             "expected label <= 92mm, got {}",

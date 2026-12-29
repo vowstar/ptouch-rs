@@ -11,7 +11,7 @@ mod compose;
 mod ipc_client;
 
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::Path;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -19,14 +19,15 @@ use serde_json::{Value, json};
 use ptouch_render::document::{DOCUMENT_VERSION, LabelDocument};
 use ptouch_render::font::list_fonts;
 use ptouch_render::icons::{SymbolCategory, UNICODE_SYMBOLS, VECTOR_ICONS, search_icons};
+use ptouch_render::studio_ipc::{IpcRequest, PreviewOptions};
 use ptouch_render::studio_project::{parse_studio_project, serialize_studio_project};
-use ptouch_render::templates::{LabelTemplate, generate_template_tracks};
+use ptouch_render::templates::{LabelTemplate, generate_for_height};
 
 use crate::compose::{
-    ComposeRequest, compose_batch, preview_png_path_for, printable_height_mm,
-    render_project_contact_sheet, save_project_file,
+    ComposeRequest, compose_batch, preview_png_path_for, printable_height,
+    render_project_contact_sheet, save_new,
 };
-use crate::ipc_client::{IpcRequest, IpcResponse, launch_gui, send_request};
+use crate::ipc_client::{IpcResponse, launch_gui, send_request};
 
 const SERVER_NAME: &str = "ptouch-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -114,7 +115,7 @@ fn tool_definitions() -> Value {
                     },
                     "labels": {
                         "type": "array",
-                        "minItems": 1,
+                        "minItems": 1, "maxItems": 1000,
                         "description": "Ordered list of labels to stack as tracks in ptouch-gui.",
                         "items": {
                             "type": "object",
@@ -179,7 +180,7 @@ fn tool_definitions() -> Value {
                     },
                     "append_to_gui": {
                         "type": "boolean",
-                        "description": "Append labels below existing tracks in ptouch-gui instead of replacing them (default false)."
+                        "description": "Append to existing labels (default true). Set false to replace a saved project."
                     },
                     "launch_gui_if_closed": {
                         "type": "boolean",
@@ -216,13 +217,21 @@ fn tool_definitions() -> Value {
                     "template": {
                         "type": "string",
                         "enum": ["wifi_qr", "asset_tag", "cable_flag", "cable_wrap", "port_strip", "safety_tag", "component_bin", "serialized_batch"],
-                        "description": "Industry template type to generate."
+                        "description": "Required fields by template: wifi_qr uses ssid, asset_tag uses asset_id, cable_flag uses left_text, cable_wrap uses text, port_strip has defaults, safety_tag uses signal_word and message, component_bin uses value, serialized_batch uses prefix."
                     },
+                    "ssid": {"type":"string"}, "password": {"type":"string"},
+                    "show_password": {"type":"boolean","default":false},
+                    "asset_id": {"type":"string"}, "left_text": {"type":"string"}, "right_text": {"type":"string"},
+                    "text": {"type":"string"}, "signal_word": {"type":"string"}, "message": {"type":"string"},
+                    "value": {"type":"string"}, "prefix": {"type":"string"}, "suffix": {"type":"string"},
+                    "count": {"type":"integer","minimum":1,"maximum":1000},
+                    "start": {"type":"integer","minimum":0}, "pad_digits": {"type":"integer","minimum":0,"maximum":128},
+                    "pitch_mm": {"type":"number"}, "font_name": {"type":"string"},
                     "tape_width_mm": { "type": "integer", "description": "Tape width in mm (defaults to live GUI tape width or 24)." },
                     "dpi": { "type": "integer", "description": "Printhead DPI (180 or 360)." },
                     "high_res_180x360": { "type": "boolean" },
                     "push_to_gui": { "type": "boolean", "description": "Push live into running ptouch-gui (default true)." },
-                    "append_to_gui": { "type": "boolean", "description": "Append below existing tracks (default false)." },
+                    "append_to_gui": { "type": "boolean", "description": "Append below existing labels (default true)." },
                     "launch_gui_if_closed": { "type": "boolean" },
                     "open_print_preview": { "type": "boolean" },
                     "save_path": { "type": "string" }
@@ -258,7 +267,7 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Path to a .ptl project file."
                     },
-                    "append": { "type": "boolean" },
+                    "append": { "type": "boolean", "default": true },
                     "open_print_preview": { "type": "boolean" },
                     "cut_mode": { "type": "string", "enum": ["half_cut_strip", "half_cut_coil", "full_cut_each", "continuous_strip", "no_cut"] },
                     "margin": { "type": "string", "enum": ["tight", "standard", "wide"] },
@@ -272,11 +281,56 @@ fn tool_definitions() -> Value {
 
 fn live_gui_status() -> Option<Value> {
     match send_request(&IpcRequest::GetStatus) {
-        Ok(IpcResponse::Ok {
+        Ok(Some(IpcResponse::Ok {
             data: Some(val), ..
-        }) => Some(val),
+        })) => Some(val),
         _ => None,
     }
+}
+
+/// Send a single editor update, so a rejected import cannot change the print settings.
+fn open_editor(
+    path: Option<&Path>,
+    toml: Option<String>,
+    append: bool,
+    options: PreviewOptions,
+    launch: bool,
+) -> Result<(bool, String), String> {
+    if let Some(text) = toml.as_deref() {
+        parse_studio_project(text)?;
+    }
+    match send_request(&IpcRequest::Update{toml,append,options:options.clone()})? {
+        Some(IpcResponse::Ok{message,..})=>Ok((true,message)),
+        Some(IpcResponse::Error{error})=>Err(error),
+        None if launch=> {
+            let binary=launch_gui(path,&options)?;
+            Ok((false,format!("Launched {}",binary.display())))
+        }
+        None => Err("Saved to disk. On Linux or macOS, choose File > Allow local MCP access, or use launch_gui_if_closed.".into())
+    }
+}
+
+fn push_saved(
+    path: &Path,
+    toml: String,
+    append: bool,
+    options: PreviewOptions,
+    launch: bool,
+) -> (bool, bool, Option<String>) {
+    match open_editor(Some(path), Some(toml), append, options, launch) {
+        Ok((connected, message)) => (connected, !connected, Some(message)),
+        Err(error) => (false, false, Some(error)),
+    }
+}
+
+fn save_proof(path: &Path, png: Option<&[u8]>) -> Result<Option<String>, String> {
+    let output = preview_png_path_for(path);
+    png.map(|data| {
+        save_new(output.to_str(), "png", data)
+            .map(|p| p.display().to_string())
+            .map_err(|e| format!("Project saved at {}. {e}", path.display()))
+    })
+    .transpose()
 }
 
 fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
@@ -292,22 +346,18 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
                         obj.insert("builtin_icon_count".into(), json!(VECTOR_ICONS.len()));
                         obj.insert("builtin_unicode_count".into(), json!(UNICODE_SYMBOLS.len()));
                         obj.insert("installed_font_count".into(), json!(fonts.len()));
-                        obj.insert(
-                            "ipc_socket".into(),
-                            json!(ipc_client::socket_path().display().to_string()),
-                        );
                     }
                     snap
                 }
                 None => json!({
                     "gui_running": false,
-                    "note": "ptouch-gui is not currently running (or IPC socket unavailable). You can still compose .ptl projects, render PNG previews, and pass launch_gui_if_closed=true to open them in ptouch-gui.",
+                    "note": "No connected editor. On Linux or macOS, choose File > Allow local MCP access. You can still compose .ptl projects, render PNG previews, and pass launch_gui_if_closed=true to open them in ptouch-gui.",
                     "default_tape_width_mm": 24,
                     "default_dpi": 180,
                     "builtin_icon_count": VECTOR_ICONS.len(),
                     "builtin_unicode_count": UNICODE_SYMBOLS.len(),
                     "installed_font_count": fonts.len(),
-                    "ipc_socket": ipc_client::socket_path().display().to_string(),
+
                 }),
             };
             Ok(json!({
@@ -413,7 +463,8 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
         "ptouch_compose_labels" => {
             // Inherit live printer tape width / DPI / High-Res / font when omitted by caller.
             let mut merged = args;
-            if let Some(live) = live_gui_status()
+            let live = live_gui_status();
+            if let Some(live) = live.as_ref()
                 && let Some(obj) = merged.as_object_mut()
             {
                 if !obj.contains_key("tape_width_mm")
@@ -438,68 +489,29 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
                 }
             }
 
-            let req: ComposeRequest = serde_json::from_value(merged)
+            let mut req: ComposeRequest = serde_json::from_value(merged)
                 .map_err(|e| format!("Invalid ptouch_compose_labels arguments: {e}"))?;
-            let out = compose_batch(&req)?;
-            let saved_ptl = save_project_file(req.save_path.as_deref(), &out.toml)?;
-
-            let mut preview_png_path: Option<String> = None;
-            if let Some(png) = &out.contact_sheet_png {
-                let p = preview_png_path_for(&saved_ptl);
-                if std::fs::write(&p, png).is_ok() {
-                    preview_png_path = Some(p.display().to_string());
-                }
-            }
-
-            let mut gui_synced = false;
-            let mut gui_launched = false;
-            let mut gui_note: Option<String> = None;
-
-            if req.push_to_gui {
-                if req.cut_mode.is_some() || req.margin.is_some() || req.high_res_180x360 {
-                    let _ = send_request(&IpcRequest::SetPrintSettings {
-                        cut_mode: req.cut_mode.clone(),
-                        margin: req.margin.clone(),
-                        copies: None,
+            req.high_res_180x360 &= req.dpi == 180;
+            let out = compose_batch(&req, live.as_ref())?;
+            let saved_ptl = save_new(req.save_path.as_deref(), "ptl", out.toml.as_bytes())?;
+            let preview_png_path = save_proof(&saved_ptl, out.contact_sheet_png.as_deref())?;
+            let (gui_synced, gui_launched, gui_note) = if req.push_to_gui {
+                push_saved(
+                    &saved_ptl,
+                    out.toml,
+                    req.append_to_gui,
+                    PreviewOptions {
+                        cut_mode: req.cut_mode,
+                        margin: req.margin,
+                        open_print_preview: req.open_print_preview,
                         high_res_180x360: Some(req.high_res_180x360),
-                    });
-                }
-                match send_request(&IpcRequest::LoadProject {
-                    toml: out.toml.clone(),
-                    append: req.append_to_gui,
-                    open_print_preview: req.open_print_preview,
-                }) {
-                    Ok(IpcResponse::Ok { message, .. }) => {
-                        gui_synced = true;
-                        gui_note = Some(message);
-                    }
-                    Ok(IpcResponse::Error { error }) => {
-                        gui_note = Some(format!("GUI rejected load: {error}"));
-                    }
-                    Err(err) => {
-                        if req.launch_gui_if_closed {
-                            match launch_gui(Some(&saved_ptl), req.high_res_180x360) {
-                                Ok(bin) => {
-                                    gui_launched = true;
-                                    gui_note = Some(format!(
-                                        "Launched {} with {}",
-                                        bin.display(),
-                                        saved_ptl.display()
-                                    ));
-                                }
-                                Err(launch_err) => {
-                                    gui_note = Some(format!("{err}; launch failed: {launch_err}"));
-                                }
-                            }
-                        } else {
-                            gui_note = Some(format!(
-                                "Saved .ptl file, but live GUI not running ({err}). Open {} in ptouch-gui or re-call with launch_gui_if_closed=true.",
-                                saved_ptl.display()
-                            ));
-                        }
-                    }
-                }
-            }
+                        ..Default::default()
+                    },
+                    req.launch_gui_if_closed,
+                )
+            } else {
+                Default::default()
+            };
 
             let summary = json!({
                 "project_path": saved_ptl.display().to_string(),
@@ -530,26 +542,33 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
 
         "ptouch_generate_template" => {
             let live = live_gui_status();
+            let mut args = args;
+            if let Some(obj) = args.as_object_mut() {
+                obj.entry("show_password").or_insert(json!(false));
+                if let Some(font) = live.as_ref().and_then(|s| s.get("font_name")) {
+                    obj.entry("font_name").or_insert_with(|| font.clone());
+                }
+            }
             let tape_width_mm = args
                 .get("tape_width_mm")
                 .and_then(Value::as_u64)
-                .map(|v| v as u8)
+                .map(|v| u8::try_from(v).unwrap_or_default())
                 .or_else(|| {
                     live.as_ref()
                         .and_then(|l| l.get("media_width_mm"))
                         .and_then(Value::as_u64)
-                        .map(|v| v as u8)
+                        .map(|v| u8::try_from(v).unwrap_or_default())
                 })
                 .unwrap_or(24);
             let dpi = args
                 .get("dpi")
                 .and_then(Value::as_u64)
-                .map(|v| v as u16)
+                .map(|v| u16::try_from(v).unwrap_or_default())
                 .or_else(|| {
                     live.as_ref()
                         .and_then(|l| l.get("dpi"))
                         .and_then(Value::as_u64)
-                        .map(|v| v as u16)
+                        .map(|v| u16::try_from(v).unwrap_or_default())
                 })
                 .unwrap_or(180);
             let high_res_180x360 = args
@@ -560,7 +579,8 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
                         .and_then(|l| l.get("high_res_180x360"))
                         .and_then(Value::as_bool)
                 })
-                .unwrap_or(dpi == 180);
+                .unwrap_or(false)
+                && dpi == 180;
             let push_to_gui = args
                 .get("push_to_gui")
                 .and_then(Value::as_bool)
@@ -568,7 +588,7 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
             let append_to_gui = args
                 .get("append_to_gui")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .unwrap_or(true);
             let launch_if_closed = args
                 .get("launch_gui_if_closed")
                 .and_then(Value::as_bool)
@@ -581,7 +601,8 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
 
             let tpl: LabelTemplate = serde_json::from_value(args.clone())
                 .map_err(|e| format!("Invalid ptouch_generate_template arguments: {e}"))?;
-            let tracks = generate_template_tracks(&tpl, tape_width_mm, dpi)?;
+            let single_px = printable_height(tape_width_mm, dpi, live.as_ref())?;
+            let tracks = generate_for_height(&tpl, tape_width_mm, dpi, single_px)?;
             let font_name = args
                 .get("font_name")
                 .and_then(Value::as_str)
@@ -603,9 +624,7 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
                 elements: Vec::new(),
             };
             let toml = serialize_studio_project(&base_doc, &tracks, 0)?;
-            let saved_ptl = save_project_file(save_path, &toml)?;
             let project = parse_studio_project(&toml)?;
-            let (single_px, _) = printable_height_mm(tape_width_mm, dpi);
             let (summaries, png) = render_project_contact_sheet(
                 &project,
                 single_px,
@@ -613,61 +632,23 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
                 true,
             )?;
 
-            let mut preview_png_path: Option<String> = None;
-            if let Some(bytes) = &png {
-                let p = preview_png_path_for(&saved_ptl);
-                if std::fs::write(&p, bytes).is_ok() {
-                    preview_png_path = Some(p.display().to_string());
-                }
-            }
-
-            let mut gui_synced = false;
-            let mut gui_launched = false;
-            let mut gui_note: Option<String> = None;
-            if push_to_gui {
-                if high_res_180x360 {
-                    let _ = send_request(&IpcRequest::SetPrintSettings {
-                        cut_mode: None,
-                        margin: None,
-                        copies: None,
-                        high_res_180x360: Some(true),
-                    });
-                }
-                match send_request(&IpcRequest::LoadProject {
-                    toml: toml.clone(),
-                    append: append_to_gui,
-                    open_print_preview: open_preview,
-                }) {
-                    Ok(IpcResponse::Ok { message, .. }) => {
-                        gui_synced = true;
-                        gui_note = Some(message);
-                    }
-                    Ok(IpcResponse::Error { error }) => {
-                        gui_note = Some(format!("GUI rejected load: {error}"));
-                    }
-                    Err(err) => {
-                        if launch_if_closed {
-                            match launch_gui(Some(&saved_ptl), high_res_180x360) {
-                                Ok(bin) => {
-                                    gui_launched = true;
-                                    gui_note = Some(format!(
-                                        "Launched {} with {}",
-                                        bin.display(),
-                                        saved_ptl.display()
-                                    ));
-                                }
-                                Err(e) => {
-                                    gui_note = Some(format!("{err}; launch failed: {e}"));
-                                }
-                            }
-                        } else {
-                            gui_note = Some(format!(
-                                "Saved .ptl file, but live GUI not running ({err})."
-                            ));
-                        }
-                    }
-                }
-            }
+            let saved_ptl = save_new(save_path, "ptl", toml.as_bytes())?;
+            let preview_png_path = save_proof(&saved_ptl, png.as_deref())?;
+            let (gui_synced, gui_launched, gui_note) = if push_to_gui {
+                push_saved(
+                    &saved_ptl,
+                    toml,
+                    append_to_gui,
+                    PreviewOptions {
+                        open_print_preview: open_preview,
+                        high_res_180x360: Some(high_res_180x360),
+                        ..Default::default()
+                    },
+                    launch_if_closed,
+                )
+            } else {
+                Default::default()
+            };
 
             let summary = json!({
                 "project_path": saved_ptl.display().to_string(),
@@ -695,12 +676,12 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
         }
 
         "ptouch_render_project" => {
-            let (toml, high_res) = if let Some(path_str) =
+            let (toml, high_res, live) = if let Some(path_str) =
                 args.get("project_path").and_then(Value::as_str)
             {
                 let text = std::fs::read_to_string(path_str)
                     .map_err(|e| format!("Failed to read '{path_str}': {e}"))?;
-                (text, false)
+                (text, false, None)
             } else {
                 let live = live_gui_status().ok_or_else(|| {
                     "No project_path provided and ptouch-gui is not currently running".to_string()
@@ -714,33 +695,22 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
                     .get("high_res_180x360")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                (toml, hr)
+                (toml, hr, Some(live))
             };
 
             let project = parse_studio_project(&toml)?;
-            let (single_px, _) =
-                printable_height_mm(project.document.tape_width_mm, project.document.dpi);
+            let single_px = printable_height(
+                project.document.tape_width_mm,
+                project.document.dpi,
+                live.as_ref(),
+            )?;
             let (summaries, png_opt) =
                 render_project_contact_sheet(&project, single_px, high_res, true)?;
 
             let mut saved_png: Option<String> = None;
             if let Some(png) = &png_opt {
-                let out_path = args
-                    .get("output_png")
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| {
-                        let dir = compose::default_batch_dir();
-                        let _ = std::fs::create_dir_all(&dir);
-                        dir.join("live_preview.png")
-                    });
-                if let Some(parent) = out_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                std::fs::write(&out_path, png)
-                    .map_err(|e| format!("Failed to write {}: {e}", out_path.display()))?;
+                let out_path =
+                    save_new(args.get("output_png").and_then(Value::as_str), "png", png)?;
                 saved_png = Some(out_path.display().to_string());
             }
 
@@ -774,62 +744,28 @@ fn handle_tool_call(name: &str, args: Value) -> Result<Value, String> {
                 .get("copies")
                 .and_then(Value::as_u64)
                 .map(|c| c.clamp(1, 100) as u16);
-            let append = args.get("append").and_then(Value::as_bool).unwrap_or(false);
-            let open_preview = args
-                .get("open_print_preview")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let path_opt = args
+            let append = args.get("append").and_then(Value::as_bool).unwrap_or(true);
+            let options = PreviewOptions {
+                cut_mode,
+                margin,
+                copies,
+                open_print_preview: args
+                    .get("open_print_preview")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                ..Default::default()
+            };
+            let path = args
                 .get("project_path")
                 .and_then(Value::as_str)
-                .map(PathBuf::from);
-
-            if cut_mode.is_some() || margin.is_some() || copies.is_some() {
-                let _ = send_request(&IpcRequest::SetPrintSettings {
-                    cut_mode,
-                    margin,
-                    copies,
-                    high_res_180x360: None,
-                });
-            }
-
-            let message = if let Some(path) = &path_opt {
-                let toml = std::fs::read_to_string(path)
-                    .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-                match send_request(&IpcRequest::LoadProject {
-                    toml,
-                    append,
-                    open_print_preview: open_preview,
-                }) {
-                    Ok(IpcResponse::Ok { message, .. }) => message,
-                    Ok(IpcResponse::Error { error }) => return Err(error),
-                    Err(_) => {
-                        let bin = launch_gui(Some(path), false)?;
-                        format!("Launched {} with {}", bin.display(), path.display())
-                    }
-                }
-            } else if open_preview {
-                // Re-load current workspace just to open Print Preview if GUI is running.
-                if let Some(live) = live_gui_status()
-                    && let Some(toml) = live.get("project_toml").and_then(Value::as_str)
-                {
-                    match send_request(&IpcRequest::LoadProject {
-                        toml: toml.to_string(),
-                        append: false,
-                        open_print_preview: true,
-                    }) {
-                        Ok(IpcResponse::Ok { message, .. }) => message,
-                        Ok(IpcResponse::Error { error }) => return Err(error),
-                        Err(e) => return Err(e),
-                    }
-                } else {
-                    let bin = launch_gui(None, false)?;
-                    format!("Launched {}", bin.display())
-                }
-            } else {
-                let bin = launch_gui(None, false)?;
-                format!("Launched {}", bin.display())
-            };
+                .map(Path::new);
+            let toml = path
+                .map(|p| {
+                    std::fs::read_to_string(p)
+                        .map_err(|e| format!("Failed to read {}: {e}", p.display()))
+                })
+                .transpose()?;
+            let (_, message) = open_editor(path, toml, append, options, true)?;
 
             Ok(json!({
                 "content": [{
@@ -858,7 +794,13 @@ fn handle_jsonrpc(req: Value) -> Option<Value> {
             let client_ver = params
                 .get("protocolVersion")
                 .and_then(Value::as_str)
-                .unwrap_or("2024-11-05");
+                .filter(|v| {
+                    matches!(
+                        *v,
+                        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+                    )
+                })
+                .unwrap_or("2025-11-25");
             Ok(json!({
                 "protocolVersion": client_ver,
                 "capabilities": {
@@ -905,6 +847,23 @@ fn handle_jsonrpc(req: Value) -> Option<Value> {
 }
 
 fn main() {
+    match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(|arg| arg.to_str())
+    {
+        Some("--version" | "-V") => {
+            println!("{SERVER_NAME} {SERVER_VERSION}");
+            return;
+        }
+        Some("--help" | "-h") => {
+            println!(
+                "Usage: ptouch-mcp\nStarts the local MCP server on standard input and output."
+            );
+            return;
+        }
+        _ => {}
+    }
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -935,6 +894,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negotiate_protocol_without_echoing_unknown_versions() {
+        let init = handle_jsonrpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"unknown"}})).unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
+        assert!(
+            handle_jsonrpc(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none()
+        );
+    }
 
     #[test]
     fn mcp_handshake_lists_all_tools_and_searches_toolbox_icons() {

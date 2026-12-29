@@ -55,6 +55,21 @@ pub struct LabelTrack {
 }
 
 impl LabelTrack {
+    pub fn from_loaded(id: u64, lt: LoadedTrack) -> Self {
+        let mut t = Self::new(id, lt.name);
+        t.elements = lt.elements;
+        t.manual_width_mm = lt.manual_width_mm;
+        t.custom_margins = lt.custom_margins;
+        t.equal_margins = lt.equal_margins;
+        t.margin_left_mm = lt.margin_left_mm;
+        t.margin_right_mm = lt.margin_right_mm;
+        t.joined_with_next = lt.joined_with_next;
+        t.flip_h = lt.flip_h;
+        t.flip_v = lt.flip_v;
+        t.needs_rerender = true;
+        t
+    }
+
     pub fn new(id: u64, name: impl Into<String>) -> Self {
         Self {
             id,

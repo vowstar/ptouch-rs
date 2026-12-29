@@ -71,6 +71,11 @@ struct LaunchArgs {
     #[arg(long)]
     smoke_test: bool,
 
+    /// Allow local MCP clients to read and update this editor session
+    #[cfg(unix)]
+    #[arg(long, conflicts_with = "smoke_test")]
+    mcp: bool,
+
     /// Open a layout (.ptl or .lbx) file on startup
     #[arg(long, value_name = "FILE")]
     open: Option<std::path::PathBuf>,
@@ -265,7 +270,11 @@ fn run_gui(
         network,
         smoke_test,
         open,
+        #[cfg(unix)]
+        mcp,
     } = args;
+    #[cfg(not(unix))]
+    let mcp = false;
 
     // `with_app_id` sets the Wayland app_id / X11 WM_CLASS so the desktop entry
     // (StartupWMClass) associates its icon with the window.
@@ -297,7 +306,7 @@ fn run_gui(
                 ));
             }
             report.record("Initializing editor");
-            let app = app::PtouchApp::new(cc, smoke_test, offline, network, open);
+            let app = app::PtouchApp::new(cc, smoke_test, offline, network, open, mcp);
             report.editor_ready();
             #[cfg(windows)]
             {
