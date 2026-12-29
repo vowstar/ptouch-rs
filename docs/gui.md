@@ -9,10 +9,10 @@ Offline previews use the saved design DPI.
 ## Design a label
 
 1. Select the tape width. With a connected printer, select **Refresh** to read the cassette.
-2. Select **Add Text** and enter your text. Use **Insert Symbol** to add a symbol.
+2. Select **Add Text** and enter your text. Use **Font Manager…** to preview typefaces, filter by style and pin favorites.
 3. Drag the text into place. Select **Add Image** to include a logo.
 4. Use **File > Save** to save a `.ptl` layout with the images embedded.
-5. Select **File > Export Image** to save a preview, or **Print** to send the label.
+5. Select **File > Export Image** to save a preview, or **Print…** to check the output before sending it.
 
 To open a Brother P-touch Editor design, see [Import Brother files](layouts.md#import-brother-files).
 To use a paired printer, see [Bluetooth printing](bluetooth.md).
@@ -21,11 +21,14 @@ To use a paired printer, see [Bluetooth printing](bluetooth.md).
 
 Select the tape width first. Open **Templates** and choose a panel strip, asset tag, serial numbers, cable flag, cable wrap, parts bin, Wi-Fi QR code or warning sign. Change the example values and review the preview. For a panel strip, measure the distance between port centers and set **Pitch**. Long runs split into strips of up to 500 mm with continuous numbering.
 
-**Create** opens editable labels on an empty canvas. **Add** keeps your existing work and appends the new labels. For a project without a template, use **File > Add blank label** or **File > Duplicate label**. Select a tab to edit that label. **Edit label** changes its name, length and margins, or restores the most recently removed label. If a new object extends past a fixed length, increase the length or choose **Use automatic length**.
+Choose **Generate Label(s)** to edit the result. Leave **Append below existing labels** checked to keep your existing work. If you choose **Generate & Print Preview**, the preview selects the newly generated labels. You can switch to **All labels** before printing.
 
-**Icons** searches 77 embedded vector icons and 196 text symbols. Click an icon to add a scalable image. Click a symbol to append it to selected text or start a new text object. Check the preview for characters your font may lack.
+- Select **+ Add Label** to start a blank label or **Duplicate** to copy one. Click a label to edit it. Each label has its own undo history.
+- Right-click a label name to rename it. Drag the right edge to adjust length. Use **File > Restore removed label** to recover the last deletion.
+- Choose **Join 2×** above a second label to design at double height. The GUI prints a top strip and a bottom strip. Trim the inner edges and align the design along the seam. **Split 2×** separates the labels again.
+- Open **Symbols & Icons…** to add a vector icon or insert a character. Check that your font displays the character.
 
-**Save** stores the whole project, including the selected tab. **Print current** and **Export Image** use only that tab. All tabs share a tape width and design DPI. Use **Save As** to keep a copy of an older single-label file. [Project files](layouts.md#layout-format-and-compatibility) require v0.21.0 or later.
+**Save** stores the whole project and the active label. All labels share a tape width and design DPI. **Export Image** uses the active label. Use **Save As** to keep a copy of an older file. See [project compatibility](layouts.md#layout-format-and-compatibility).
 
 A Wi-Fi QR code contains the network password even when the password text is hidden. Share the saved project and printed code only with intended users. Check a sample barcode with your scanner before printing a batch.
 
@@ -37,22 +40,13 @@ first. Use standard TZe tape suitable for automatic cutting.
 1. In **Printer and tape**, open **Connection** and choose **Wi-Fi (PT-P900W)**.
 2. Enter the printer’s IP address or use **Find IP** on [Linux](linux.md). Select **Check printer** to read the model and cassette without printing.
 3. Check the tape width and preview at 360 dpi. Select **Save IP** to remember this address on this computer. **Forget saved IP** removes it from preferences.
-4. Select **Print…** and review the address, tape and quantity. Start with two copies to test **Half cut**. The backing should stay intact between labels.
+4. Select **Print…** and review the address and quantity. Start with two copies. Choose **Half-cut strip** to keep the backing intact between labels.
 5. Leave **Chain printing** off to cut the strip at the end. To continue with another job, turn it on. Press **Feed & Cut** on the printer when you want to release the strip.
-6. Select **Print 2 labels**. The editor checks the cassette again. If you changed the tape, select **Check printer** and review the updated preview.
+6. Select **Confirm & Print**. The editor checks the cassette again. If you changed the tape, select **Check printer** and review the updated preview.
 
-The print dialog starts with one copy and both options off. You can send up to
-100 identical labels. The diagram shows the intended cuts between copies.
+You can send up to 100 identical copies. Choose **Full cut each** for separate labels or **No cuts** to leave the strip attached without cutting between labels.
 
-| Half cut | Chain printing | Expected result |
-| --- | --- | --- |
-| Off | Off | Separate labels, each cut all the way through |
-| On | Off | Labels on one backing, cut free at the end |
-| Off | On | An uncut strip that stays attached |
-| On | On | Labels on one backing that stays attached |
-
-After sending, the editor checks the printer automatically. **Print…** becomes
-available again when the printer reports that it is ready. If a problem persists,
+After sending, the editor checks the printer automatically. **Confirm & Print** becomes available again when the printer reports that it is ready. If a problem persists,
 check the output and select **Check printer**. The editor never resends a job.
 Count the labels before retrying a transfer.
 
@@ -83,6 +77,10 @@ Open **Info** for the version and a short editing guide.
 
 ## Print options
 
+Select **Print…** or press Ctrl+P to preview the current label, even offline. Choose **All labels** for the whole project. Review the quantity and cut mode. **Print 1** immediately sends one copy of that row. **Confirm & Print** sends all preview pages with the chosen copy count.
+
+For a [CSV batch](cli.md#layout-templates-and-batch-printing), select a label containing `{{placeholders}}`, then choose **Load CSV…** in Print Preview. A matching CSV beside the layout is offered as a shortcut. Check the first row before printing the batch.
+
 On supported USB printers, you can feed and cut tape without printing.
 On the USB PT-D600, **Auto cut** also requests a cut before printing.
 For individual cuts between chained labels, see the [CLI examples](cli.md#cutting-chained-labels).
@@ -92,7 +90,7 @@ For fabric iron-on or extra-strength adhesive tapes on the PT-D600, select
 
 Supported USB models offer high resolution (360 × 720 dpi) and draft (360 × 180 dpi).
 
-On Linux, connect a [PT-E560BT over Bluetooth](bluetooth.md#linux) to see **Print quality** below **Refresh**. Choose **Standard** (180 × 180 dpi) or **High** (180 × 360 dpi). High adds detail along the tape without changing label size. If High is unavailable, load laminated tape and click **Refresh**.
+On Linux, connect a [PT-E560BT over Bluetooth](bluetooth.md#linux). Use **Print Options** or **Print Preview** to choose Standard (180 × 180 dpi) or High (180 × 360 dpi). High adds detail along the tape without changing label size. Load laminated or Flexible ID tape and click **Refresh**.
 
 ## Print or export a range
 
@@ -117,9 +115,9 @@ blank space. The editor rejects a correction that clips printed content. Correct
 is rounded to the output DPI and moves all label content together. It cannot
 remove a printer's mechanical feed margin.
 
-To measure the correction, expand **Measure with two strips**. Print the top strip and then the bottom strip. Each button sends one uncorrected label. On the Bluetooth PT-E560BT, select the same quality for both strips and your labels. Rotate the bottom strip 180 degrees and align the left cut edges. Compare matching values only. Enter the signed reading in **Reading** and check the converted offset in millimeters. Test a label before saving.
+Open **Calibration** on the toolbar. Leave **Verify current calibration** off and print the top strip followed by the bottom strip. Use the same quality as your labels. Rotate the bottom strip 180 degrees and align the left cut edges. Enter the signed number where the ticks line up in **Vernier reading**. Check the offset in millimeters. Turn on **Verify current calibration** and print a fresh pair to check that the ticks line up at zero.
 
-Calibration starts disabled and resets when choosing another connection. Save
+The editor remembers settings such as quality, cut mode and calibration for each printer. Check the active profile when changing printers. Save
 named profiles for individual printers and cut modes. **Default** disables the
 correction. **Export profile** writes a TOML file for CLI use, and **Export
 corrected image** previews the applied correction without printing. Layout files

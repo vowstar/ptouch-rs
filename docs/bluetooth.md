@@ -24,7 +24,7 @@ See [CSV batches and copies](cli.md#layout-templates-and-batch-printing).
 
 The **PT-E560BT** also uses the Serial Port Profile on Linux. [A contributor](https://github.com/vowstar/ptouch-rs/pull/96) tested consecutive labels and high resolution on hardware.
 
-For finer detail along the tape, load [laminated tape](https://download.brother.com/welcome/docp100901/cv_pte3e5_eng_raster_100.pdf#page=42) and choose **High (180 × 360 dpi)** under **Connection**. After changing the cassette, click **Refresh**. Standard (180 × 180 dpi) is the default. Both modes use the same label dimensions.
+For finer detail along the tape, load [laminated tape](https://download.brother.com/welcome/docp100901/cv_pte3e5_eng_raster_100.pdf#page=42) or [Flexible ID tape tested on the PT-E560BT](https://github.com/vowstar/ptouch-rs/pull/101). Click **Refresh** after changing the cassette. Select **High** (180 × 360 dpi) in **Print Options** or **Print Preview**. Standard (180 × 180 dpi) and High use the same label dimensions.
 
 In the CLI, add `--quality high` to the print command. For example, `ptouch print --bluetooth AA:BB:CC:DD:EE:FF --quality high "Panel A"` prints a high-resolution label on the PT-E560BT.
 
