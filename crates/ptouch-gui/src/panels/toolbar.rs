@@ -38,6 +38,7 @@ pub enum ToolbarAction {
     ToggleCalibration,
     RefreshPrinter,
     TogglePrinterDrawer,
+    RestoreLabel,
     OpenPrintPreview,
     #[allow(dead_code)]
     Print,
@@ -81,6 +82,7 @@ pub fn show_toolbar(ui: &mut egui::Ui, state: &AppState) -> Option<ToolbarAction
                     ui.close();
                 }
             }
+            if state.removed_track.is_some() && ui.button("Restore removed label").clicked(){action=Some(ToolbarAction::RestoreLabel);ui.close();}
             ui.add_enabled_ui(!state.recent_files.paths().is_empty(), |ui| {
                 ui.menu_button("Open Recent", |ui| {
                     ui.set_max_width(420.0);
@@ -728,6 +730,7 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
         ToolbarAction::TogglePrinterDrawer => {
             state.connection_drawer_open = !state.connection_drawer_open;
         }
+        ToolbarAction::RestoreLabel => state.restore_removed_track(),
         ToolbarAction::OpenPrintPreview => {
             state.print_preview.open = true;
             state.print_preview.needs_refresh = true;

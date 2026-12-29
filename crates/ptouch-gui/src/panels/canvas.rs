@@ -1183,10 +1183,14 @@ pub fn show_canvas(ui: &mut egui::Ui, state: &mut AppState) {
                     } else {
                         egui::RichText::new(&tg.name).color(crate::theme::TEXT_SECONDARY)
                     };
-                    if ui
+                    let name_button=ui
                         .add(egui::Button::new(name_text).frame(false).truncate())
-                        .on_hover_text(format!("{} — click to make this label active for editing", tg.name))
-                        .clicked()
+                        .on_hover_text(format!("{} · click to edit, right-click to rename", tg.name));
+                    name_button.context_menu(|ui|{
+                        ui.label("Label name");
+                        if ui.text_edit_singleline(&mut state.tracks[tg.idx].name).changed(){state.mark_dirty();}
+                    });
+                    if name_button.clicked()
                     {
                         pending_activate = Some(tg.idx);
                     }

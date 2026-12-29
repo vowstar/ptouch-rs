@@ -58,10 +58,7 @@ impl DocumentSession {
     pub fn is_modified(&self, document: &LabelDocument) -> bool {
         let saved = &self.saved_document;
         document.version != saved.version
-            || document.tape_width_mm != saved.tape_width_mm
-            || document.dpi != saved.dpi
-            || document.font_name != saved.font_name
-            || document.font_margin != saved.font_margin
+            || self.header_changed(document)
             || document.flip_h != saved.flip_h
             || document.flip_v != saved.flip_v
             || document.elements.len() != saved.elements.len()
@@ -69,7 +66,15 @@ impl DocumentSession {
                 .elements
                 .iter()
                 .zip(&saved.elements)
-                .any(|(current, saved)| !same_saved_element(current, saved))
+                .any(|(a, b)| !same_saved_element(a, b))
+    }
+
+    pub fn header_changed(&self, document: &LabelDocument) -> bool {
+        let saved = &self.saved_document;
+        document.tape_width_mm != saved.tape_width_mm
+            || document.dpi != saved.dpi
+            || document.font_name != saved.font_name
+            || document.font_margin != saved.font_margin
     }
 
     pub fn needs_save_path(&self, kind: SaveKind) -> bool {
@@ -176,7 +181,11 @@ impl std::error::Error for SaveError {
 
 fn saved_content(document: &LabelDocument) -> LabelDocument {
     let mut saved = document.clone();
-    for element in &mut saved.elements {
+    clear_render_cache(&mut saved.elements);
+    saved
+}
+pub(crate) fn clear_render_cache(elements: &mut [LabelElement]) {
+    for element in elements {
         match element {
             LabelElement::Image { bitmap, .. } => *bitmap = None,
             LabelElement::Object(LabelObject {
@@ -192,10 +201,9 @@ fn saved_content(document: &LabelDocument) -> LabelDocument {
             _ => {}
         }
     }
-    saved
 }
 
-fn same_saved_element(current: &LabelElement, saved: &LabelElement) -> bool {
+pub(crate) fn same_saved_element(current: &LabelElement, saved: &LabelElement) -> bool {
     match (current, saved) {
         (LabelElement::Object(current), LabelElement::Object(saved)) => {
             current.scene == saved.scene

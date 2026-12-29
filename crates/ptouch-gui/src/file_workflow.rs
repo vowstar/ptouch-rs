@@ -72,6 +72,7 @@ pub fn save_to(state: &mut AppState, kind: SaveKind, selected: Option<&Path>) ->
     };
     match result {
         Ok(Some(path)) => {
+            state.save_track_baseline();
             state.recent_files.remember(&path);
             set_file_status(state, "Saved", &path);
             true
@@ -118,6 +119,7 @@ pub fn open_path(state: &mut AppState, path: &Path) -> Result<(), String> {
     state
         .document_session
         .opened(path.to_path_buf(), &state.document());
+    state.save_track_baseline();
     state.file_baseline_pending = true;
     state.history = Default::default();
     state.print_preview.reset();
@@ -167,6 +169,7 @@ pub fn import_lbx_path(state: &mut AppState, path: &Path) -> Result<(), String> 
     crate::panels::toolbar::apply_layout(state, result.document)?;
     state.reset_tracks_from_single_doc();
     state.document_session.reset(&state.document());
+    state.save_track_baseline();
     state.file_baseline_pending = false;
     state.history = Default::default();
     state.print_preview.reset();
@@ -221,6 +224,7 @@ pub fn new_document(state: &mut AppState) {
     crate::output_tools::reset(state);
     state.print_preview.reset();
     state.document_session.reset(&state.document());
+    state.save_track_baseline();
     state.file_baseline_pending = false;
     state.history = Default::default();
     state.status_tooltip = None;
@@ -233,6 +237,7 @@ pub fn finish_open(state: &mut AppState) {
         state.file_baseline_pending = false;
         if let Some(path) = state.document_session.current_path().map(Path::to_path_buf) {
             state.document_session.opened(path, &state.document());
+            state.save_track_baseline();
         }
     }
 }
@@ -389,7 +394,7 @@ fn open_or_report(state: &mut AppState, path: &Path) {
 
 #[cfg(test)]
 pub fn window_title(state: &AppState) -> String {
-    title_with_modified(state, state.document_session.is_modified(&state.document()))
+    title_with_modified(state, state.file_modified())
 }
 
 fn title_with_modified(state: &AppState, is_modified: bool) -> String {
@@ -427,7 +432,7 @@ fn is_modified(ctx: &egui::Context, state: &AppState) -> bool {
     {
         return modified;
     }
-    let modified = state.document_session.is_modified(&state.document());
+    let modified = state.file_modified();
     ctx.data_mut(|data| data.insert_temp(key, (revision.0, revision.1, modified)));
     modified
 }
@@ -449,7 +454,7 @@ mod output_range_tests {
         assert!(state.selected_indices().is_empty());
         assert!(state.elements.is_empty());
         assert!(!state.history.can_undo());
-        assert!(!state.document_session.is_modified(&state.document()));
+        assert!(!state.file_modified());
     }
 
     #[test]

@@ -3,10 +3,7 @@
 
 //! Multi-label track model and backward-compatible `.ptl` project persistence.
 //!
-//! Each project holds one or more stacked [`LabelTrack`] rows (like audio tracks
-//! in Audacity). Single-label projects without manual widths serialize as 100%
-//! standard upstream `.ptl` documents; multi-label projects or labels with a
-//! manual width append an optional `[studio]` section ignored by older readers.
+//! Ordinary labels keep their existing format. Project files use the versioned TOML container.
 
 use ptouch_render::bitmap::LabelBitmap;
 use ptouch_render::document::{ContentGeometry, ElementBounds, LabelDocument, LabelElement};
@@ -21,6 +18,7 @@ pub const EMPTY_LABEL_DISPLAY_MM: f32 = 38.0;
 pub struct LabelTrack {
     /// Stable monotonic identifier for egui IDs and texture keys.
     pub id: u64,
+    pub history: crate::history::DocumentHistory,
     /// User-visible label name (e.g. "Label 1").
     pub name: String,
     /// Elements belonging to this label.
@@ -61,6 +59,7 @@ impl LabelTrack {
         Self {
             id,
             name: name.into(),
+            history: Default::default(),
             elements: Vec::new(),
             manual_width_mm: None,
             custom_margins: false,
@@ -118,7 +117,12 @@ pub fn serialize_project_toml(
     tracks: &[LabelTrack],
     active_track: usize,
 ) -> Result<String, String> {
-    let loaded_tracks: Vec<LoadedTrack> = tracks
+    let loaded_tracks = project_tracks(tracks);
+    ptouch_render::studio_project::serialize_studio_project(base_doc, &loaded_tracks, active_track)
+}
+
+pub fn project_tracks(tracks: &[LabelTrack]) -> Vec<LoadedTrack> {
+    tracks
         .iter()
         .map(|t| LoadedTrack {
             name: t.name.clone(),
@@ -132,8 +136,74 @@ pub fn serialize_project_toml(
             flip_v: t.flip_v,
             elements: t.elements.clone(),
         })
-        .collect();
-    ptouch_render::studio_project::serialize_studio_project(base_doc, &loaded_tracks, active_track)
+        .collect()
+}
+
+impl crate::state::AppState {
+    pub fn save_track_baseline(&mut self) {
+        self.sync_active_track_out();
+        self.saved_tracks = project_tracks(&self.tracks);
+        for t in &mut self.saved_tracks {
+            crate::document_session::clear_render_cache(&mut t.elements);
+        }
+    }
+    pub fn file_modified(&self) -> bool {
+        let doc = self.document();
+        if self.saved_tracks.is_empty() && self.tracks.len() == 1 {
+            return self.document_session.is_modified(&doc)
+                || self.manual_width_mm.is_some()
+                || self.tracks[0].name != "Label 1"
+                || self.custom_margins;
+        }
+        self.document_session.header_changed(&doc)
+            || self.tracks.len() != self.saved_tracks.len()
+            || self
+                .tracks
+                .iter()
+                .zip(&self.saved_tracks)
+                .enumerate()
+                .any(|(i, (t, base))| {
+                    let (elements, h, v, width, custom, equal, left, right) =
+                        if i == self.active_track {
+                            (
+                                &self.elements,
+                                self.overall_flip_h,
+                                self.overall_flip_v,
+                                self.manual_width_mm,
+                                self.custom_margins,
+                                self.equal_margins,
+                                self.margin_left_mm,
+                                self.margin_right_mm,
+                            )
+                        } else {
+                            (
+                                &t.elements,
+                                t.flip_h,
+                                t.flip_v,
+                                t.manual_width_mm,
+                                t.custom_margins,
+                                t.equal_margins,
+                                t.margin_left_mm,
+                                t.margin_right_mm,
+                            )
+                        };
+                    t.name != base.name
+                        || t.joined_with_next != base.joined_with_next
+                        || width != base.manual_width_mm
+                        || custom != base.custom_margins
+                        || (custom
+                            && (equal != base.equal_margins
+                                || left != base.margin_left_mm
+                                || (!equal && right != base.margin_right_mm)))
+                        || h != base.flip_h
+                        || v != base.flip_v
+                        || elements.len() != base.elements.len()
+                        || elements
+                            .iter()
+                            .zip(&base.elements)
+                            .any(|(a, b)| !crate::document_session::same_saved_element(a, b))
+                })
+    }
 }
 
 /// Parse a `.ptl` TOML string into a [`LoadedProject`].
@@ -439,5 +509,50 @@ mod tests {
         assert_eq!(app.state.tracks.len(), 1);
         assert_eq!(app.state.active_track, 0);
         assert_eq!(app.state.elements.len(), 1);
+    }
+
+    #[test]
+    fn track_changes_survive_switch_undo_save_and_restore() {
+        use crate::{document_session::SaveKind, file_workflow, state::AppState};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pair.ptl");
+        let mut s = AppState::default();
+        s.add_text();
+        assert!(file_workflow::save_to(
+            &mut s,
+            SaveKind::SaveAs,
+            Some(&path)
+        ));
+        s.set_track_manual_width(0, Some(80.0));
+        assert!(s.file_modified());
+        s.set_track_manual_width(0, None);
+        assert!(!s.file_modified());
+        s.duplicate_track(0);
+        assert!(s.file_modified());
+        assert!(file_workflow::save_to(&mut s, SaveKind::Save, None));
+        s.activate_track(0);
+        assert!(!s.file_modified());
+        s.history.observe(s.document(), None, false, false, 0.);
+        s.add_symbol("X");
+        s.history.observe(s.document(), None, false, false, 1.);
+        s.activate_track(1);
+        assert!(s.file_modified());
+        s.activate_track(0);
+        assert!(s.history.can_undo());
+        s.history_step(false);
+        assert!(!s.file_modified());
+        s.delete_track(0);
+        assert!(s.file_modified());
+        s.restore_removed_track();
+        assert_eq!(s.tracks.len(), 2);
+        assert!(!s.file_modified());
+        s.tracks[1].name = "Rear".into();
+        s.set_track_manual_width(1, Some(90.));
+        assert!(s.file_modified());
+        assert!(file_workflow::save_to(&mut s, SaveKind::Save, None));
+        file_workflow::open_path(&mut s, &path).unwrap();
+        assert_eq!(s.tracks[1].name, "Rear");
+        assert_eq!(s.tracks[1].manual_width_mm, Some(90.));
+        assert!(!s.file_modified());
     }
 }

@@ -345,6 +345,8 @@ pub struct AppState {
     pub print_preview: crate::print_preview::PrintPreviewState,
     /// Stacked multi-label tracks (Audacity-style vertical label stack).
     pub tracks: Vec<crate::tracks::LabelTrack>,
+    pub saved_tracks: Vec<crate::tracks::LoadedTrack>,
+    pub removed_track: Option<(usize, Vec<crate::tracks::LabelTrack>, Option<u64>)>,
     /// Index of the currently active label track (always `< tracks.len()`).
     pub active_track: usize,
     /// Monotonic counter for assigning stable track IDs.
@@ -485,6 +487,8 @@ impl Default for AppState {
             printer_quality_modes: false,
             print_quality: PrintQuality::Standard,
             print_preview: Default::default(),
+            saved_tracks: vec![],
+            removed_track: None,
             tracks: vec![crate::tracks::LabelTrack::new(1, "Label 1")],
             active_track: 0,
             next_track_id: 2,
@@ -2010,6 +2014,7 @@ impl AppState {
 
     /// Load `self.tracks[self.active_track]` into the active editor fields.
     pub fn sync_active_track_in(&mut self) {
+        self.edit_revision = self.edit_revision.wrapping_add(1);
         self.ensure_tracks_nonempty();
         let t = &self.tracks[self.active_track];
         self.elements = t.elements.clone();
@@ -2356,6 +2361,7 @@ impl AppState {
             return;
         }
         self.sync_active_track_out();
+        self.tracks[self.active_track].history = std::mem::take(&mut self.history);
         self.active_track = target_idx;
         self.sync_active_track_in();
         self.select_canvas_target(None);
@@ -2363,7 +2369,7 @@ impl AppState {
         self.selected_element = None;
         self.editor_generation = self.editor_generation.wrapping_add(1);
         self.selection_revision = self.selection_revision.wrapping_add(1);
-        self.history = Default::default();
+        self.history = std::mem::take(&mut self.tracks[target_idx].history);
         self.output_range = Default::default();
         self.print_preview.needs_refresh = true;
     }
@@ -2404,10 +2410,21 @@ impl AppState {
         copy.flip_h = src.flip_h;
         copy.flip_v = src.flip_v;
         copy.needs_rerender = true;
-        let insert_at = idx + 1;
+        let joined = src.joined_with_next && idx + 1 < self.tracks.len();
+        let insert_at = idx + 1 + usize::from(joined);
+        copy.joined_with_next = joined;
         self.tracks.insert(insert_at, copy);
+        if joined {
+            let mut bottom = crate::tracks::LabelTrack::new(
+                self.next_track_id,
+                format!("{} Copy", self.tracks[idx + 1].name),
+            );
+            self.next_track_id += 1;
+            bottom.manual_width_mm = self.tracks[idx + 1].manual_width_mm;
+            self.tracks.insert(insert_at + 1, bottom);
+        }
         if self.active_track >= insert_at {
-            self.active_track += 1;
+            self.active_track += 1 + usize::from(joined);
         }
         self.activate_track(insert_at);
         self.status_message = format!("Duplicated {}", self.tracks[insert_at].name);
@@ -2419,47 +2436,70 @@ impl AppState {
         if idx >= self.tracks.len() {
             return;
         }
-        if self.tracks.len() <= 1 {
-            let t = &mut self.tracks[0];
-            let name = t.name.clone();
-            t.elements.clear();
-            t.manual_width_mm = None;
-            t.flip_h = false;
-            t.flip_v = false;
-            t.preview_bitmap = None;
-            t.preview_texture = None;
-            t.preview_bounds.clear();
-            t.preview_content_bounds.clear();
-            t.preview_diagnostics.clear();
-            t.needs_rerender = true;
-            self.sync_active_track_in();
-            self.select_canvas_target(None);
-            self.selection.clear();
-            self.selected_element = None;
-            self.editor_generation = self.editor_generation.wrapping_add(1);
-            self.selection_revision = self.selection_revision.wrapping_add(1);
-            self.history = Default::default();
-            self.print_preview.needs_refresh = true;
-            self.status_message = format!("Cleared {name}");
-            return;
-        }
-        let removed_name = self.tracks[idx].name.clone();
-        self.tracks.remove(idx);
-        let new_active = if idx < self.active_track {
-            self.active_track - 1
+        let first = if self.is_track_absorbed_by_prev(idx) {
+            idx - 1
         } else {
-            self.active_track.min(self.tracks.len() - 1)
+            idx
         };
-        self.active_track = new_active;
+        let count = if self.tracks[first].joined_with_next && first + 1 < self.tracks.len() {
+            2
+        } else {
+            1
+        };
+        self.tracks[self.active_track].history = std::mem::take(&mut self.history);
+        let removed: Vec<_> = self.tracks.drain(first..first + count).collect();
+        self.status_message = format!("Removed {}. Restore it from File.", removed[0].name);
+        let placeholder = self.tracks.is_empty().then_some(self.next_track_id);
+        self.removed_track = Some((first, removed, placeholder));
+        let previous = self.active_track;
+        self.ensure_tracks_nonempty();
+        let next = if previous >= first + count {
+            previous - count
+        } else {
+            previous.min(first)
+        };
+        self.select_after_structure_change(next.min(self.tracks.len() - 1));
+    }
+
+    pub fn restore_removed_track(&mut self) {
+        let Some((index, removed, placeholder)) = self.removed_track.take() else {
+            return;
+        };
+        self.sync_active_track_out();
+        self.tracks[self.active_track].history = std::mem::take(&mut self.history);
+        if self.tracks.len() == 1
+            && Some(self.tracks[0].id) == placeholder
+            && self.tracks[0].elements.is_empty()
+            && self.manual_width_mm.is_none()
+            && !self.custom_margins
+            && self.tracks[0].name == "Label 1"
+        {
+            self.tracks.clear();
+        }
+        let mut at = index.min(self.tracks.len());
+        if at > 0 && self.tracks[at - 1].joined_with_next {
+            at += 1;
+        }
+        self.tracks.splice(at..at, removed);
+        self.select_after_structure_change(at);
+        self.status_message = "Label restored".into();
+    }
+
+    pub fn select_after_structure_change(&mut self, index: usize) {
+        self.active_track = if self.is_track_absorbed_by_prev(index) {
+            index - 1
+        } else {
+            index
+        };
         self.sync_active_track_in();
         self.select_canvas_target(None);
         self.selection.clear();
         self.selected_element = None;
         self.editor_generation = self.editor_generation.wrapping_add(1);
         self.selection_revision = self.selection_revision.wrapping_add(1);
-        self.history = Default::default();
+        self.history = std::mem::take(&mut self.tracks[self.active_track].history);
+        self.output_range = Default::default();
         self.print_preview.needs_refresh = true;
-        self.status_message = format!("Deleted {removed_name}");
     }
 
     /// Set or clear manual label width (disabling/enabling auto-width) on track `idx`.
@@ -2474,6 +2514,7 @@ impl AppState {
                 crate::tracks::MAX_MANUAL_WIDTH_MM,
             )
         });
+        self.edit_revision = self.edit_revision.wrapping_add(1);
         self.tracks[idx].manual_width_mm = clamped;
         self.tracks[idx].needs_rerender = true;
         if idx == self.active_track {
@@ -2522,8 +2563,10 @@ impl AppState {
             self.tracks[idx + 1].elements.extend(move_bot);
             self.tracks[idx].needs_rerender = true;
             self.tracks[idx + 1].needs_rerender = true;
-            self.active_track = idx;
-            self.sync_active_track_in();
+            self.tracks[self.active_track].history = std::mem::take(&mut self.history);
+            self.tracks[idx].history = Default::default();
+            self.tracks[idx + 1].history = Default::default();
+            self.select_after_structure_change(idx);
             self.print_preview.needs_refresh = true;
             self.status_message = format!(
                 "Split {} and {} back into two separate labels",
@@ -2547,8 +2590,10 @@ impl AppState {
             self.tracks[idx].joined_with_next = true;
             self.tracks[idx].needs_rerender = true;
             self.tracks[idx + 1].needs_rerender = true;
-            self.active_track = idx;
-            self.sync_active_track_in();
+            self.tracks[self.active_track].history = std::mem::take(&mut self.history);
+            self.tracks[idx].history = Default::default();
+            self.tracks[idx + 1].history = Default::default();
+            self.select_after_structure_change(idx);
             self.select_canvas_target(None);
             self.selection.clear();
             self.selected_element = None;
@@ -2898,6 +2943,7 @@ impl AppState {
         t.flip_v = self.overall_flip_v;
         t.manual_width_mm = None;
         t.needs_rerender = true;
+        self.removed_track = None;
         self.tracks = vec![t];
         self.active_track = 0;
         self.next_track_id = 2;
@@ -2911,6 +2957,7 @@ impl AppState {
 
     /// Populate all tracks from a loaded multi-track project.
     pub fn load_tracks(&mut self, loaded: Vec<crate::tracks::LoadedTrack>, active: usize) {
+        self.removed_track = None;
         self.tracks.clear();
         let mut next_id = 1u64;
         for lt in loaded {
