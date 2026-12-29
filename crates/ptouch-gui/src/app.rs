@@ -531,7 +531,8 @@ impl PtouchApp {
             self.state.cancellation = None;
             self.state.printer_needs_check = false;
         }
-        let initial_blank = self.state.elements.is_empty()
+        let initial_blank = self.state.tracks.len() == 1
+            && self.state.elements.is_empty()
             && self.state.document_session.current_path().is_none()
             && !self
                 .state
@@ -557,6 +558,14 @@ impl PtouchApp {
         self.state.connecting = false;
         self.state.printer_max_px = max_px;
         self.state.printer_dpi = dpi;
+        let quality_modes = quality_modes
+            && !(dpi == 180
+                && self.state.printer_target.is_bluetooth()
+                && self
+                    .state
+                    .preview_status
+                    .as_ref()
+                    .is_some_and(|s| !s.supports_e560bt_high_res()));
         self.state.printer_quality_modes = quality_modes;
         // A stale non-standard quality from a previous printer
         // would make every print fail with the selector hidden.
@@ -996,7 +1005,7 @@ impl PtouchApp {
                 .state
                 .preview_status
                 .as_ref()
-                .is_some_and(|s| s.media_type != 0x01);
+                .is_some_and(|s| !s.supports_e560bt_high_res());
         let quality = if non_lam_hires {
             ptouch_core::protocol::PrintQuality::Standard
         } else {

@@ -94,6 +94,11 @@ pub struct PrinterStatus {
 }
 
 impl PrinterStatus {
+    /// E560BT high resolution is available on laminated and Flexible ID cassettes.
+    pub fn supports_e560bt_high_res(&self) -> bool {
+        matches!(self.media_type, 0x01 | 0x13 | 0x14)
+    }
+
     /// Parse a 32-byte status packet into a PrinterStatus struct.
     ///
     /// Returns `None` if the buffer is too short.
