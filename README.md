@@ -114,7 +114,7 @@ If macOS blocks it, see the [Mac setup guide](docs/macos.md).
 | --- | --- |
 | Set up a printer | [Linux](docs/linux.md) · [Windows](docs/windows.md) · [macOS](docs/macos.md) · [Bluetooth](docs/bluetooth.md) |
 | Design a label | [Editor](docs/gui.md) · [Layout and positioning](docs/layouts.md) · [Import Brother files](docs/layouts.md#import-brother-files) |
-| Automate printing | [Command line](docs/cli.md) · [CSV templates](docs/cli.md#layout-templates-and-batch-printing) |
+| Automate printing | [Command line](docs/cli.md) · [CSV templates](docs/cli.md#layout-templates-and-batch-printing) · [AI / MCP server](docs/mcp.md) |
 | Develop with ptouch-rs | [Build from source](docs/building.md) · [Rust API and protocol](docs/api.md) |
 
 ### Building
@@ -143,6 +143,6 @@ The following table summarizes the source file SPDX headers.
 | `crates/ptouch-core/` except the Linux Bluetooth files below | GPL-3.0-or-later |
 | `crates/ptouch-core/src/bluetooth/linux.rs` and `crates/ptouch-core/src/bluetooth/linux/` | MIT |
 | `crates/ptouch-render/src/raster.rs` | GPL-3.0-or-later |
-| Other `ptouch-render` sources, `ptouch-cli`, `ptouch-gui` and `tests/support/bluez.rs` | MIT |
+| Other `ptouch-render` sources, `ptouch-cli`, `ptouch-gui`, `ptouch-mcp` and `tests/support/bluez.rs` | MIT |
 
 See [LICENSE-MIT](LICENSE-MIT) for the MIT terms and [NOTICE](NOTICE) for credits.

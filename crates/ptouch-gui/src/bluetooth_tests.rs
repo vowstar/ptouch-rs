@@ -57,6 +57,7 @@ fn bluetooth_preview_keeps_the_printers_geometry_through_layout_edits_and_histor
             },
             renderer: TextRenderer::new(),
             resp_rx,
+            ipc_bridge: None,
             smoke_frames: None,
             shot_capture: None,
         };
@@ -159,6 +160,7 @@ fn gui_on_private_bus() {
         },
         renderer: TextRenderer::new(),
         resp_rx,
+        ipc_bridge: None,
         smoke_frames: None,
         shot_capture: None,
     };

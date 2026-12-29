@@ -23,6 +23,7 @@ mod file_workflow;
 mod font_preview;
 mod graphics;
 mod history;
+mod ipc;
 mod output_tools;
 mod panels;
 mod positioning;
@@ -50,7 +51,7 @@ mod tracks;
 mod widgets;
 mod window_state;
 
-#[derive(Clone, Copy, Parser)]
+#[derive(Clone, Parser)]
 #[command(
     name = "ptouch-gui",
     version,
@@ -69,6 +70,10 @@ struct LaunchArgs {
     /// Render three frames and exit without connecting to a printer (requires a display)
     #[arg(long)]
     smoke_test: bool,
+
+    /// Open a layout (.ptl or .lbx) file on startup
+    #[arg(long, value_name = "FILE")]
+    open: Option<std::path::PathBuf>,
 }
 
 /// Decode the embedded application icon for the running window.
@@ -235,7 +240,7 @@ fn run_application(args: LaunchArgs, report: &startup::StartupReport) -> std::pr
     }
     #[cfg(windows)]
     let result = report.run_with_renderer_fallback(
-        |software| run_gui(args, report, software),
+        |software| run_gui(args.clone(), report, software),
         |error| matches!(error, eframe::Error::Wgpu(_)),
     );
     #[cfg(not(windows))]
@@ -259,6 +264,7 @@ fn run_gui(
         offline,
         network,
         smoke_test,
+        open,
     } = args;
 
     // `with_app_id` sets the Wayland app_id / X11 WM_CLASS so the desktop entry
@@ -291,7 +297,7 @@ fn run_gui(
                 ));
             }
             report.record("Initializing editor");
-            let app = app::PtouchApp::new(cc, smoke_test, offline, network);
+            let app = app::PtouchApp::new(cc, smoke_test, offline, network, open);
             report.editor_ready();
             #[cfg(windows)]
             {
