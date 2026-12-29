@@ -10,7 +10,7 @@ case "${RUST_TARGET}:${PACKAGE_ARCH}:${RPM_ARCH}" in
   *) echo "Inconsistent Linux target/package architecture" >&2; exit 1 ;;
 esac
 binary_dir="target/${RUST_TARGET}/${BUILD_PROFILE}"
-python3 scripts/linux-elf.py --target "$RUST_TARGET" "$binary_dir/ptouch" "$binary_dir/ptouch-gui"
+python3 scripts/linux-elf.py --target "$RUST_TARGET" "$binary_dir/ptouch" "$binary_dir/ptouch-gui" "$binary_dir/ptouch-mcp"
 go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.47.0
 nfpm="$(go env GOPATH)/bin/nfpm"
 mkdir -p dist

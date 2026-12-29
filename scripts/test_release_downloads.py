@@ -28,7 +28,9 @@ class ReleaseDownloadsTest(unittest.TestCase):
         notes = load("release_downloads").download_notes(version)
         assets = set(load("release_assets").asset_map(version).values())
         links = re.findall(r"https://github.com/vowstar/ptouch-rs/releases/download/v([^/)]+)/([^\s)]+)", notes)
-        self.assertEqual(len(links), 8)
+        self.assertEqual(len(links), 13)
+        self.assertEqual({f for _, f in links if f.startswith("ptouch-mcp-")},
+                         {f for f in assets if f.startswith("ptouch-mcp-")})
         for tag, filename in links:
             self.assertEqual(tag, version)
             self.assertIn(filename, assets)

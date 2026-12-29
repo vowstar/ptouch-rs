@@ -49,6 +49,11 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
+          name: ptouch-mcp-linux-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/ptouch-mcp
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
           name: ptouch-linux-${{ matrix.arch }}-packages
           path: dist/*
           if-no-files-found: error
