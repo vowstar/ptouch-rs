@@ -29,7 +29,8 @@ def check_elf(path, target):
     )
     if re.findall(r"Requesting program interpreter: ([^\]]+)", report) != [interpreter]:
         raise ValueError(f"{path}: expected interpreter {interpreter}")
-    if "Shared library: [libudev.so.1]" not in report:
+    # Only the CLI and editor communicate with USB printers.
+    if path.name != "ptouch-mcp" and "Shared library: [libudev.so.1]" not in report:
         raise ValueError(f"{path}: missing the libudev USB backend")
     if re.search(r"\((RPATH|RUNPATH|RELR)\)", report):
         raise ValueError(f"{path}: unexpected runtime search path or packed relative relocations")

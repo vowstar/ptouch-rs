@@ -40,6 +40,12 @@ class LinuxElfTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "runtime search path"):
             self.check(dynamic="(RUNPATH) Library runpath: [/tmp/build]")
 
+    def test_mcp_needs_the_same_abi_but_no_usb_backend(self):
+        self.binary = self.binary.rename(self.binary.with_name("ptouch-mcp"))
+        self.check(library="libc.so.6")
+        with self.assertRaisesRegex(ValueError, "above 2.17"):
+            self.check("GLIBC_2.43", library="libc.so.6")
+
     def test_usb_backend_is_required(self):
         with self.assertRaisesRegex(ValueError, "missing the libudev"):
             self.check(library="libc.so.6")
