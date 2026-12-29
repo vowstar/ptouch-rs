@@ -361,6 +361,7 @@ impl SessionPrefs {
             track.margin_right_mm = state.margin_right_mm;
         }
 
+        state.save_track_baseline();
         let mut auto_poll = false;
         if enable_printer {
             let target = if let Some(ip) = cli_network {

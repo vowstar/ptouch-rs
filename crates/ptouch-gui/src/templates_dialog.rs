@@ -1493,7 +1493,7 @@ pub fn show_templates_dialog(ctx: &egui::Context, state: &mut AppState) {
                 state
                     .history
                     .observe(state.document(), state.selected_element, false, false, 0.0);
-                let mut next_id = state.tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                let mut next_id = state.next_track_id;
                 let new_tracks: Vec<LabelTrack> = generated
                     .into_iter()
                     .map(|lt| {
@@ -1528,8 +1528,14 @@ pub fn show_templates_dialog(ctx: &egui::Context, state: &mut AppState) {
                     .document_version
                     .max(ptouch_render::document::DOCUMENT_VERSION);
                 let should_replace = !state.templates_dialog.append_tracks
-                    || (state.tracks.len() == 1 && state.tracks[0].elements.is_empty());
+                    || (state.tracks.len() == 1
+                        && state.tracks[0].elements.is_empty()
+                        && state.document_session.current_path().is_none()
+                        && state.manual_width_mm.is_none());
+                state.next_track_id = next_id;
+                state.tracks[state.active_track].history = std::mem::take(&mut state.history);
                 if should_replace {
+                    state.removed_track = None;
                     state.tracks = new_tracks;
                     state.active_track = 0;
                 } else {
@@ -1537,7 +1543,7 @@ pub fn show_templates_dialog(ctx: &egui::Context, state: &mut AppState) {
                     state.tracks.extend(new_tracks);
                     state.active_track = first;
                 }
-                state.sync_active_track_in();
+                state.select_after_structure_change(state.active_track);
                 state.mark_all_tracks_dirty();
                 state.print_preview.needs_refresh = true;
                 state.zoom_fit = true;
