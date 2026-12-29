@@ -11,7 +11,7 @@ jobs:
     name: Build GNU/Linux package (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
-    strategy:
+    strategy: &platforms
       fail-fast: false
       matrix:
         include:
@@ -54,42 +54,41 @@ jobs:
           if-no-files-found: error
 
   install:
-    name: Install Linux package (${{ matrix.arch }}, ${{ matrix.image }}, ${{ matrix.mode }})
+    name: Install Linux packages (${{ matrix.arch }})
     needs: build
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy: *platforms
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [amd64, arm64]
-        image: [ubuntu:18.04, ubuntu:24.04, ubuntu:26.04, almalinux:8, fedora:44]
-        mode: [x11]
-        include:
-          - arch: amd64
-            image: ubuntu:24.04
-            mode: wayland
-          - arch: arm64
-            image: ubuntu:24.04
-            mode: wayland
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           name: ptouch-linux-${{ matrix.arch }}-packages
           path: packages
-      - name: Install and render from the release package
+      - name: Install and render in fresh containers
         env:
-          IMAGE: ${{ matrix.image }}
           ARCH: ${{ matrix.arch }}
-          MODE: ${{ matrix.mode }}
+          RPM_ARCH: ${{ matrix.rpm-arch }}
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          if [[ "$IMAGE" == ubuntu:* ]]; then
-            package="ptouch_${version}_${ARCH}.deb"
-          else
-            rpm_arch=x86_64
-            if [[ "$ARCH" == arm64 ]]; then rpm_arch=aarch64; fi
-            package="ptouch-${version}.${rpm_arch}.rpm"
-          fi
-          docker run --rm -v "$PWD:/source:ro" -v "$PWD/packages:/packages:ro" "$IMAGE" \
-            sh /source/scripts/test-linux-package.sh "/packages/$package" "$MODE" "$version"
+          deb="ptouch_${version}_${ARCH}.deb"
+          rpm="ptouch-${version}.${RPM_ARCH}.rpm"
+          failed=0
+          check_package() {
+            local image=$1 package=$2 mode=$3
+            echo "::group::$image $mode"
+            if ! docker run --rm -v "$PWD:/source:ro" -v "$PWD/packages:/packages:ro" "$image" \
+                sh /source/scripts/test-linux-package.sh "/packages/$package" "$mode" "$version"; then
+              echo "::error::$ARCH $image $mode failed"
+              failed=1
+            fi
+            echo "::endgroup::"
+          }
+
+          check_package ubuntu:18.04 "$deb" x11
+          check_package ubuntu:24.04 "$deb" x11
+          check_package ubuntu:24.04 "$deb" wayland
+          check_package ubuntu:26.04 "$deb" x11
+          check_package almalinux:8  "$rpm" x11
+          check_package fedora:44    "$rpm" x11
+          exit "$failed"

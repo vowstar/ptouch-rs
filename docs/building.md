@@ -108,11 +108,17 @@ host's GPU driver.
 | Linux ARM64 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | PT-P710BT acceptance pending |
 | Windows x64 | `x86_64-pc-windows-msvc` | `windows-latest` | Separate from CI |
 | Windows ARM64 | `aarch64-pc-windows-msvc` | `windows-11-arm` | PT-P710BT single-label printing confirmed |
-| macOS ARM64 | `aarch64-apple-darwin` | `macos-latest` | PT-P300BT Bluetooth verified. PT-E720BT USB and cutting confirmed |
+| macOS ARM64 | `aarch64-apple-darwin` | `macos-26` | PT-P300BT Bluetooth verified. PT-E720BT USB and cutting confirmed |
 
 CI builds and tests each target natively, validates binary architecture, and
 runs CLI startup and GUI rendering checks. These checks do not exercise a printer.
-The Linux ARM64 packages use Debian `arm64` and RPM `aarch64` metadata.
+CI verifies the macOS app ZIP on the macOS 26 build runner and downloads the
+same ZIP on a fresh macOS 15 runner. Releases use separate installation
+runners for both versions.
+
+Linux installation tests run in a fresh container for each distribution and
+display protocol. Expand the installation log for each architecture to see
+individual results. The Linux ARM64 packages use Debian `arm64` and RPM `aarch64` metadata.
 Nix checks cover both Linux architectures.
 
 ## ARM64 USB hardware acceptance
