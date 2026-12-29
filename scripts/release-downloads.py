@@ -34,6 +34,8 @@ The Windows ZIPs above include the command-line tool. Separate command-line down
 | Linux x64 | [Command-line tool]({base}/ptouch-linux-amd64) |
 | Linux ARM64 | [Command-line tool]({base}/ptouch-linux-arm64) |
 
+[MCP server setup](https://github.com/vowstar/ptouch-rs/blob/v{version}/docs/mcp.md) · [Windows x64]({base}/ptouch-mcp-windows-amd64.exe) · [Windows ARM64]({base}/ptouch-mcp-windows-arm64.exe) · [Mac Apple silicon]({base}/ptouch-mcp-macos-arm64) · [Linux x64]({base}/ptouch-mcp-linux-amd64) · [Linux ARM64]({base}/ptouch-mcp-linux-arm64)
+
 </details>
 """
 

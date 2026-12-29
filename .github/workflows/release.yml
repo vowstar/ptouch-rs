@@ -110,6 +110,13 @@ jobs:
           path: ${{ runner.os == 'macOS' && 'target/macos-package/ptouch-gui' || format('target/{0}/release/{1}', matrix.target, matrix.artifact_gui) }}
           if-no-files-found: error
 
+      - name: Upload MCP server
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ptouch-mcp-${{ matrix.asset_suffix }}
+          path: ${{ runner.os == 'macOS' && 'target/macos-package/ptouch-mcp' || format('target/{0}/release/ptouch-mcp.exe', matrix.target) }}
+          if-no-files-found: error
+
       - name: Upload macOS .app bundle
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

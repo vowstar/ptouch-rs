@@ -86,7 +86,7 @@ def build(target, profile, output):
     app = output / APP_NAME
     (app / "Contents/MacOS").mkdir(parents=True)
     (app / "Contents/Resources").mkdir()
-    for name in ("ptouch", "ptouch-gui"):
+    for name in ("ptouch", "ptouch-gui", "ptouch-mcp"):
         raw = output / name
         shutil.copy2(binaries / name, raw)
         raw.chmod(0o755)

@@ -13,7 +13,7 @@ def asset_map(version):
     assets = {}
     for suffix in ("linux-amd64", "linux-arm64", "windows-amd64", "windows-arm64", "macos-arm64"):
         extension = ".exe" if suffix.startswith("windows-") else ""
-        for binary in ("ptouch", "ptouch-gui"):
+        for binary in ("ptouch", "ptouch-gui", "ptouch-mcp"):
             assets[f"{binary}-{suffix}/{binary}{extension}"] = f"{binary}-{suffix}{extension}"
     assets["ptouch-gui-macos-arm64-app/ptouch-gui-macos-arm64.app.zip"] = "ptouch-gui-macos-arm64.app.zip"
     for arch in ("amd64", "arm64"):
