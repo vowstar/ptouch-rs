@@ -100,6 +100,18 @@ impl PrinterTarget {
     }
 }
 
+/// Copies share the packed preview. Expand one page at a time on the worker.
+#[derive(Clone)]
+pub struct PrintPage {
+    pub bitmap: std::sync::Arc<ptouch_render::bitmap::LabelBitmap>,
+    pub max_px: u16,
+}
+impl PrintPage {
+    pub fn lines(&self) -> Vec<Vec<u8>> {
+        ptouch_render::raster::bitmap_to_raster_lines(&self.bitmap, self.max_px)
+    }
+}
+
 /// Commands sent from the UI thread to the printer worker.
 pub enum PrinterCommand {
     /// Stop background USB polling while the network address is edited.
@@ -123,7 +135,7 @@ pub enum PrinterCommand {
     /// Print multiple labels as one multi-page job over a single connection
     /// (chained according to `options.cut_mode`).
     PrintBatch {
-        raster_rows: Vec<Vec<Vec<u8>>>,
+        raster_rows: Vec<PrintPage>,
         options: ptouch_core::protocol::JobOptions,
         preview_status: Option<ptouch_core::PrinterStatus>,
         target: PrinterTarget,

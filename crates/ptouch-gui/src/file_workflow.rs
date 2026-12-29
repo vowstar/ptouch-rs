@@ -124,27 +124,6 @@ pub fn open_path(state: &mut AppState, path: &Path) -> Result<(), String> {
     state.history = Default::default();
     state.print_preview.reset();
     state.recent_files.remember(path);
-    if let Some(csv_path) = crate::print_preview::adjacent_csv(path) {
-        match crate::print_preview::load_csv_batch(
-            &state.document(),
-            &csv_path,
-            state.tape_width_px,
-            state.target_dpi(),
-        ) {
-            Ok(batch) => {
-                let count = batch.rows.len();
-                state.print_preview.csv_batch = Some(batch);
-                state.print_preview.open = true;
-                state.print_preview.needs_refresh = false;
-                state.status_message = format!("Opened {} ({count} CSV rows)", file_name(path));
-                return Ok(());
-            }
-            Err(err) => {
-                state.status_message = format!("Opened {} (CSV skipped: {err})", file_name(path));
-                return Ok(());
-            }
-        }
-    }
     set_file_status(state, "Opened", path);
     Ok(())
 }

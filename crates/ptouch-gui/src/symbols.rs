@@ -59,12 +59,7 @@ fn get_or_render_icon_thumb(
     }
     *budget -= 1;
 
-    let svg = icon.to_svg();
-    let opts = ptouch_render::image_loader::ImageLoadOptions {
-        target_height: Some(40),
-        ..Default::default()
-    };
-    let handle = match ptouch_render::image_loader::load_image_from_reader(svg.as_bytes(), &opts) {
+    let handle = match ptouch_render::image_loader::icon_thumbnail(icon) {
         Ok(loaded) => {
             let w = loaded.width() as usize;
             let h = loaded.height() as usize;

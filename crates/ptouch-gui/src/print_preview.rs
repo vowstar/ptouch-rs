@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ptouch_core::protocol::CutMode;
-use ptouch_render::document::{self, LabelDocument};
-use ptouch_render::text::TextRenderer;
+use ptouch_render::bitmap::LabelBitmap;
+use ptouch_render::document::LabelDocument;
+use std::sync::Arc;
 
 use crate::state::AppState;
 
@@ -23,15 +24,10 @@ pub struct PreviewJobItem {
     pub index: usize,
     /// Human-readable label title (track name or first CSV column).
     pub summary: String,
-    /// Optional placeholder values (set for CSV rows; empty for editor tracks).
-    pub values: Option<BTreeMap<String, String>>,
-    /// Source track index when built from stacked editor labels.
-    #[allow(dead_code)]
-    pub track_index: Option<usize>,
+    pub bitmap: Arc<LabelBitmap>,
+    pub stretch_y: u32,
     /// Physical length of the rendered label in millimeters.
     pub length_mm: f32,
-    /// Rendered pixels pending texture upload.
-    pub color_image: Option<egui::ColorImage>,
     /// Cached GPU texture for crisp preview display.
     pub texture: Option<egui::TextureHandle>,
 }
@@ -42,7 +38,6 @@ impl std::fmt::Debug for PreviewJobItem {
             .field("index", &self.index)
             .field("summary", &self.summary)
             .field("length_mm", &self.length_mm)
-            .field("has_preview", &self.color_image.is_some())
             .finish()
     }
 }
@@ -51,7 +46,8 @@ impl std::fmt::Debug for PreviewJobItem {
 #[derive(Debug)]
 pub struct CsvBatchData {
     pub csv_path: PathBuf,
-    pub rows: Vec<PreviewJobItem>,
+    pub rows: Vec<(String, BTreeMap<String, String>)>,
+    pub track_id: u64,
 }
 
 /// Trailing margin preset for HOST_CUT_MODE printers (PT-E560BT).
@@ -107,6 +103,13 @@ pub enum PrintPreviewAction {
     ClearCsv,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintScope {
+    Current,
+    All,
+    Generated,
+}
+
 /// Persistent settings for the Print Preview dialog.
 #[derive(Debug)]
 pub struct PrintPreviewState {
@@ -114,12 +117,42 @@ pub struct PrintPreviewState {
     pub copies: u16,
     pub cut_mode: CutMode,
     pub margin: MarginPreset,
-    /// Cached previews built from the editor's label tracks when no CSV is active.
+    /// Packed output pages shared with the printer worker.
     pub editor_items: Vec<PreviewJobItem>,
-    /// Optional CSV batch; when present, overrides `editor_items` in the preview.
+    /// Optional CSV rows for the current label.
     pub csv_batch: Option<CsvBatchData>,
     /// Dirty flag telling `app.rs` to rebuild `editor_items` before displaying.
     pub needs_refresh: bool,
+    pub scope: PrintScope,
+    pub generated: Option<std::ops::Range<u64>>,
+    pub network_chain: bool,
+    pub source: Option<PreviewSource>,
+    pub error: Option<String>,
+    pub page: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct PreviewSource {
+    revision: u64,
+    track: usize,
+    dots: u32,
+    dpi: u16,
+    calibration: Option<f64>,
+    range: crate::output_tools::OutputSelection,
+}
+impl PreviewSource {
+    pub fn from_state(state: &AppState) -> Self {
+        Self {
+            revision: state.edit_revision,
+            track: state.active_track,
+            dots: state.tape_width_px,
+            dpi: state.preview_render_dpi(),
+            calibration: state
+                .calibration_enabled
+                .then_some(state.calibration.offset_mm),
+            range: state.output_range.clone(),
+        }
+    }
 }
 
 impl Default for PrintPreviewState {
@@ -127,36 +160,45 @@ impl Default for PrintPreviewState {
         Self {
             open: false,
             copies: 1,
-            cut_mode: CutMode::HalfCutCoil,
+            cut_mode: CutMode::FullCutEach,
             margin: MarginPreset::Standard,
             editor_items: Vec::new(),
             csv_batch: None,
             needs_refresh: true,
+            scope: PrintScope::All,
+            generated: None,
+            network_chain: false,
+            source: None,
+            error: None,
+            page: 0,
         }
     }
 }
 
 impl PrintPreviewState {
-    /// Active list of items currently shown in Print Preview.
-    pub fn active_items(&self) -> &[PreviewJobItem] {
-        match &self.csv_batch {
-            Some(csv) => &csv.rows,
-            None => &self.editor_items,
-        }
+    pub fn open_current(&mut self) {
+        self.open = true;
+        self.scope = PrintScope::Current;
+        self.generated = None;
+        self.page = 0;
+        self.needs_refresh = true;
     }
 
-    /// Mutable access to the active preview items (for lazy texture uploads).
-    pub fn active_items_mut(&mut self) -> &mut [PreviewJobItem] {
-        match &mut self.csv_batch {
-            Some(csv) => &mut csv.rows,
-            None => &mut self.editor_items,
-        }
+    pub fn active_items(&self) -> &[PreviewJobItem] {
+        &self.editor_items
     }
 
     /// Clear any loaded CSV batch and cached previews (e.g. on New/Open).
     pub fn reset(&mut self) {
         self.open = false;
         self.csv_batch = None;
+        self.source = None;
+        self.error = None;
+        self.page = 0;
+        self.scope = PrintScope::All;
+        self.generated = None;
+        self.network_chain = false;
+        self.copies = 1;
         self.editor_items.clear();
         self.needs_refresh = true;
     }
@@ -169,141 +211,63 @@ pub fn adjacent_csv(layout: &Path) -> Option<PathBuf> {
     csv.is_file().then_some(csv)
 }
 
-/// Render a single `LabelDocument` into a `PreviewJobItem`.
-#[allow(clippy::too_many_arguments)]
-pub fn render_preview_item(
-    index: usize,
-    summary: String,
-    doc: &LabelDocument,
-    width_px: u32,
-    dpi: u16,
-    renderer: &mut TextRenderer,
-    values: Option<BTreeMap<String, String>>,
-    track_index: Option<usize>,
-) -> Result<PreviewJobItem, String> {
-    render_preview_item_with_width(
-        index,
-        summary,
-        doc,
-        width_px,
-        dpi,
-        renderer,
-        values,
-        track_index,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn render_preview_item_with_width(
-    index: usize,
-    summary: String,
-    doc: &LabelDocument,
-    width_px: u32,
-    dpi: u16,
-    renderer: &mut TextRenderer,
-    values: Option<BTreeMap<String, String>>,
-    track_index: Option<usize>,
-    manual_width_mm: Option<f64>,
-) -> Result<PreviewJobItem, String> {
-    render_preview_item_with_margins(
-        index,
-        summary,
-        doc,
-        width_px,
-        dpi,
-        renderer,
-        values,
-        track_index,
-        manual_width_mm,
-        (0.0, 0.0),
-    )
-}
-
-#[allow(dead_code, clippy::too_many_arguments)]
-pub fn render_preview_item_with_margins(
-    index: usize,
-    summary: String,
-    doc: &LabelDocument,
-    width_px: u32,
-    dpi: u16,
-    renderer: &mut TextRenderer,
-    values: Option<BTreeMap<String, String>>,
-    track_index: Option<usize>,
-    manual_width_mm: Option<f64>,
-    margins_mm: (f64, f64),
-) -> Result<PreviewJobItem, String> {
-    let rendered = document::render_document_with_margins(
-        doc,
-        width_px,
-        dpi,
-        renderer,
-        manual_width_mm,
-        margins_mm.0,
-        margins_mm.1,
-    )
-    .map_err(|e| format!("Label {index} failed to render: {e}"))?;
-    let bitmap = rendered
-        .bitmap
-        .ok_or_else(|| format!("Label {index} has no printable content"))?;
-    Ok(preview_item_from_bitmap(
-        index,
-        summary,
-        &bitmap,
-        dpi,
-        values,
-        track_index,
-    ))
-}
-
-#[allow(dead_code)]
-pub fn preview_item_from_bitmap(
-    index: usize,
-    summary: String,
-    bitmap: &ptouch_render::bitmap::LabelBitmap,
-    dpi: u16,
-    values: Option<BTreeMap<String, String>>,
-    track_index: Option<usize>,
-) -> PreviewJobItem {
-    preview_item_from_bitmap_stretched(index, summary, bitmap, dpi, 1, values, track_index)
-}
-
-pub fn preview_item_from_bitmap_stretched(
-    index: usize,
-    summary: String,
-    bitmap: &ptouch_render::bitmap::LabelBitmap,
-    dpi: u16,
-    stretch_y: u32,
-    values: Option<BTreeMap<String, String>>,
-    track_index: Option<usize>,
-) -> PreviewJobItem {
-    let length_mm = bitmap.width() as f32 / dpi as f32 * 25.4;
-    let rgba = bitmap.to_rgba_image_stretched_y(stretch_y);
-    let color_image = egui::ColorImage::from_rgba_unmultiplied(
-        [rgba.width() as usize, rgba.height() as usize],
-        &rgba.into_raw(),
-    );
-    PreviewJobItem {
-        index,
-        summary,
-        values,
-        track_index,
-        length_mm,
-        color_image: Some(color_image),
-        texture: None,
+impl PreviewJobItem {
+    pub fn new(
+        index: usize,
+        summary: String,
+        bitmap: LabelBitmap,
+        dpi: u16,
+        stretch_y: u32,
+    ) -> Self {
+        let length_mm = bitmap.width() as f32 / dpi as f32 * 25.4;
+        Self {
+            index,
+            summary,
+            bitmap: Arc::new(bitmap),
+            stretch_y,
+            length_mm,
+            texture: None,
+        }
+    }
+    fn upload(&mut self, ctx: &egui::Context) {
+        if self.texture.is_some() {
+            return;
+        }
+        let limit = ctx.input(|i| i.max_texture_side).min(1536) as u32;
+        let (w, h) = (self.bitmap.width(), self.bitmap.height() * self.stretch_y);
+        let scale = (limit as f32 / w.max(h) as f32).min(1.);
+        let size = [
+            ((w as f32 * scale) as usize).max(1),
+            ((h as f32 * scale) as usize).max(1),
+        ];
+        let mut image = egui::ColorImage::filled(size, egui::Color32::WHITE);
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                if self.bitmap.get_pixel(
+                    (x * w as usize / size[0]) as u32,
+                    (y * self.bitmap.height() as usize / size[1]) as u32,
+                ) {
+                    image.pixels[y * size[0] + x] = egui::Color32::BLACK;
+                }
+            }
+        }
+        self.texture = Some(ctx.load_texture(
+            format!("label_{}", self.index),
+            image,
+            egui::TextureOptions::NEAREST,
+        ));
     }
 }
 
-/// Read a CSV, validate placeholders against `doc`, and render every row offline.
+/// Read only the row values here. Preview and output share the same rendering pass.
 pub fn load_csv_batch(
     doc: &LabelDocument,
     csv_path: &Path,
-    width_px: u32,
-    dpi: u16,
+    track_id: u64,
 ) -> Result<CsvBatchData, String> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(true)
-        .flexible(true)
+        .flexible(false)
         .from_path(csv_path)
         .map_err(|e| format!("Cannot read {}: {e}", csv_path.display()))?;
     let headers: Vec<String> = reader
@@ -325,7 +289,6 @@ pub fn load_csv_batch(
         ));
     }
 
-    let mut renderer = TextRenderer::new();
     let mut rows = Vec::new();
     for (i, record) in reader.records().enumerate() {
         let record = record.map_err(|e| format!("CSV parse error on row {}: {e}", i + 1))?;
@@ -339,26 +302,14 @@ pub fn load_csv_batch(
             .cloned()
             .unwrap_or_default();
 
-        let mut row_doc = doc.clone();
-        row_doc.apply_values(&values);
-        let item = render_preview_item(
-            i + 1,
-            summary,
-            &row_doc,
-            width_px,
-            dpi,
-            &mut renderer,
-            Some(values),
-            None,
-        )?;
-        rows.push(item);
+        rows.push((summary, values));
     }
-
     if rows.is_empty() {
         return Err("The CSV contains no data rows.".into());
     }
     Ok(CsvBatchData {
         csv_path: csv_path.to_path_buf(),
+        track_id,
         rows,
     })
 }
@@ -394,16 +345,31 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
         return actions;
     }
 
-    // Lazily upload pending preview textures (NEAREST keeps thermal dots crisp).
-    for item in state.print_preview.active_items_mut() {
-        if item.texture.is_none()
-            && let Some(image) = item.color_image.take()
-        {
-            let id = format!("print_preview_tex_{}_{}", item.index, item.summary);
-            item.texture = Some(ctx.load_texture(id, image, egui::TextureOptions::NEAREST));
+    if state.printer_target.is_usb() && !state.auto_cut {
+        state.print_preview.cut_mode = CutMode::NoCut;
+    }
+    if state.printer_target.is_network() && state.print_preview.cut_mode == CutMode::ContinuousStrip
+    {
+        state.print_preview.cut_mode = CutMode::FullCutEach;
+    }
+    // Only this page uses GPU textures. All output stays packed at one bit per dot.
+    const PER_PAGE: usize = 10;
+    let pages = state
+        .print_preview
+        .editor_items
+        .len()
+        .div_ceil(PER_PAGE)
+        .max(1);
+    state.print_preview.page = state.print_preview.page.min(pages - 1);
+    let page = state.print_preview.page;
+    for (i, item) in state.print_preview.editor_items.iter_mut().enumerate() {
+        if i / PER_PAGE == page {
+            item.upload(ctx);
+        } else {
+            item.texture = None;
         }
     }
-
+    let mut adjacent = None;
     let mut open = true;
     let mut close_clicked = false;
     let mut confirm_print = false;
@@ -500,11 +466,10 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                     let (dot_color, printer_text) = if can_print {
                         (
                             crate::theme::SUCCESS,
-                            state
-                                .printer_model
-                                .as_deref()
-                                .unwrap_or("Printer ready")
-                                .to_string(),
+                            match &state.printer_target {
+                                crate::state::PrinterTarget::Network(ip) => format!("Network {ip}"),
+                                _ => state.printer_model.clone().unwrap_or_else(|| "Printer ready".into()),
+                            },
                         )
                     } else if state.connecting || state.operation_in_progress {
                         (
@@ -569,6 +534,32 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                 ui.add_space(4.0);
             }
 
+            if let Some(err) = &state.print_preview.error {
+                ui.colored_label(crate::theme::DANGER, err);
+            }
+            if csv_info.is_none() {
+                ui.horizontal_wrapped(|ui| {
+                    if state.tracks.len() > 1 {
+                        ui.label("Print");
+                        let preview = &mut state.print_preview;
+                        let old = preview.scope;
+                        ui.selectable_value(&mut preview.scope, PrintScope::Current, "Current label");
+                        if preview.generated.is_some() {
+                            ui.selectable_value(&mut preview.scope, PrintScope::Generated, "Generated labels");
+                        }
+                        ui.selectable_value(&mut preview.scope, PrintScope::All, "All labels");
+                        if old != preview.scope {
+                            preview.needs_refresh = true;
+                            preview.page = 0;
+                        }
+                    }
+                    if let Some(path) = state.document_session.current_path().and_then(adjacent_csv)
+                        && ui.button(format!("Use {}", path.file_name().unwrap_or_default().to_string_lossy())).clicked()
+                    {
+                        adjacent = Some(path);
+                    }
+                });
+            }
             if let Some((name, full)) = &csv_info {
                 ui.add(
                     egui::Label::new(
@@ -590,7 +581,7 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                 .corner_radius(egui::CornerRadius::same(6))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         // Copies stepper
                         ui.label(
                             egui::RichText::new("Copies:")
@@ -607,16 +598,16 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                         }
                         ui.add(
                             egui::DragValue::new(&mut state.print_preview.copies)
-                                .range(1..=99)
+                                .range(1..=100)
                                 .speed(0.2),
                         )
                         .on_hover_text("Number of copies of this label set to print");
                         if ui
-                            .add_enabled(state.print_preview.copies < 99, egui::Button::new("+"))
+                            .add_enabled(state.print_preview.copies < 100, egui::Button::new("+"))
                             .on_hover_text("Increase number of copies")
                             .clicked()
                         {
-                            state.print_preview.copies = (state.print_preview.copies + 1).min(99);
+                            state.print_preview.copies = (state.print_preview.copies + 1).min(100);
                         }
 
                         ui.add_space(10.0);
@@ -638,6 +629,9 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                                     CutMode::ContinuousStrip,
                                     CutMode::NoCut,
                                 ] {
+                                    if state.printer_target.is_network() && mode == CutMode::ContinuousStrip {
+                                        continue;
+                                    }
                                     if ui
                                         .selectable_value(
                                             &mut state.print_preview.cut_mode,
@@ -647,6 +641,9 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                                         .on_hover_text(cut_mode_description(mode))
                                         .changed()
                                     {
+                                        if state.printer_target.is_usb() {
+                                            state.auto_cut = mode != CutMode::NoCut;
+                                        }
                                         state.remember_current_printer_profile();
                                     }
                                 }
@@ -656,34 +653,41 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
 
                         ui.add_space(10.0);
 
-                        // Trailing margin preset
-                        ui.label(
-                            egui::RichText::new("Margin:")
-                                .small()
-                                .color(crate::theme::TEXT_SECONDARY),
-                        );
-                        let current_margin = state.print_preview.margin;
-                        egui::ComboBox::from_id_salt("print_preview_margin")
-                            .selected_text(current_margin.label())
-                            .width(126.0)
-                            .show_ui(ui, |ui| {
-                                for preset in MarginPreset::ALL {
-                                    if ui
-                                        .selectable_value(
-                                            &mut state.print_preview.margin,
-                                            preset,
-                                            preset.label(),
-                                        )
-                                        .changed()
-                                    {
-                                        state.remember_current_printer_profile();
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text(
-                                "Trailing blank margin between the end of ink and the cut line.",
+                        if state.printer_target.is_network() {
+                            if state.print_preview.cut_mode == CutMode::HalfCutCoil {
+                                ui.checkbox(&mut state.print_preview.network_chain, "Chain printing")
+                                    .on_hover_text("Keep the backing attached after the last half cut.");
+                            }
+                        } else {
+                            // Trailing margin preset
+                            ui.label(
+                                egui::RichText::new("Margin:")
+                                    .small()
+                                    .color(crate::theme::TEXT_SECONDARY),
                             );
+                            let current_margin = state.print_preview.margin;
+                            egui::ComboBox::from_id_salt("print_preview_margin")
+                                .selected_text(current_margin.label())
+                                .width(126.0)
+                                .show_ui(ui, |ui| {
+                                    for preset in MarginPreset::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut state.print_preview.margin,
+                                                preset,
+                                                preset.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            state.remember_current_printer_profile();
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "Trailing blank margin between the end of ink and the cut line.",
+                                );
+                        }
                     });
                     if state.can_use_quality_modes() {
                         ui.add_space(4.0);
@@ -760,7 +764,14 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                     } else {
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new(cut_mode_description(state.print_preview.cut_mode))
+                            egui::RichText::new(if state.printer_target.is_network()
+                                && state.print_preview.network_chain
+                                && state.print_preview.cut_mode == CutMode::HalfCutCoil
+                            {
+                                "Half-cut between labels and keep the backing attached at the end."
+                            } else {
+                                cut_mode_description(state.print_preview.cut_mode)
+                            })
                                 .small()
                                 .color(crate::theme::TEXT_SECONDARY),
                         );
@@ -796,7 +807,7 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
 
             // --- Primary action bar ---
             ui.horizontal(|ui| {
-                let can_submit = can_print && total_labels > 0;
+                let can_submit = can_print && total_labels > 0 && !state.print_preview.needs_refresh;
                 let primary_label = if total_labels == 1 {
                     "Confirm & Print (1 label)".to_string()
                 } else {
@@ -837,6 +848,11 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                 }
 
                 ui.add_space(8.0);
+                let status = if !can_print && state.status_message == "Ready" {
+                    disabled_reason
+                } else {
+                    state.status_message.as_str()
+                };
                 let status_color = if state.status_message.starts_with("Render error:")
                     || state.status_message.contains("failed")
                     || state.status_message.contains("error")
@@ -848,13 +864,13 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                 };
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(&state.status_message)
+                        egui::RichText::new(status)
                             .small()
                             .color(status_color),
                     )
                     .truncate(),
                 )
-                .on_hover_text(&state.status_message);
+                .on_hover_text(status);
             });
 
             ui.add_space(6.0);
@@ -875,10 +891,24 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                     );
                 });
             } else {
+                if pages > 1 {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(page > 0, egui::Button::new("Previous")).clicked() {
+                            state.print_preview.page -= 1;
+                        }
+                        ui.label(format!("Preview page {} of {pages}", page + 1));
+                        if ui.add_enabled(page + 1 < pages, egui::Button::new("Next")).clicked() {
+                            state.print_preview.page += 1;
+                        }
+                        ui.small("Confirm prints all pages.");
+                    });
+                }
                 egui::ScrollArea::vertical()
+                    .id_salt(("print_rows", page))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        for (idx, item) in state.print_preview.active_items().iter().enumerate() {
+                        let items = state.print_preview.active_items();
+                        for (idx, item) in items.iter().enumerate().skip(page * PER_PAGE).take(PER_PAGE) {
                             egui::Frame::NONE
                                 .fill(crate::theme::CARD_BG)
                                 .stroke(egui::Stroke::new(1.0, crate::theme::BORDER))
@@ -886,8 +916,9 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                                 .inner_margin(egui::Margin::same(10))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.strong(format!("Label {}", item.index));
-                                        if !item.summary.is_empty() {
+                                        let label = format!("Label {}", item.index);
+                                        ui.strong(&label);
+                                        if !item.summary.is_empty() && item.summary != label {
                                             ui.label(
                                                 egui::RichText::new(&item.summary)
                                                     .color(crate::theme::TEXT_SECONDARY),
@@ -931,7 +962,7 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
                                             let max_h = 128.0_f32;
                                             let scale = (max_w / w as f32)
                                                 .min(max_h / h as f32)
-                                                .clamp(0.25, 1.5);
+                                                .min(1.5);
                                             egui::Frame::NONE
                                                 .fill(egui::Color32::WHITE)
                                                 .stroke(egui::Stroke::new(
@@ -963,6 +994,9 @@ pub fn show_print_preview(ctx: &egui::Context, state: &mut AppState) -> Vec<Prin
 
     state.print_preview.open = open && !close_clicked;
 
+    if let Some(path) = adjacent {
+        actions.push(PrintPreviewAction::LoadCsv(path));
+    }
     if clear_csv {
         actions.push(PrintPreviewAction::ClearCsv);
     }
@@ -1102,5 +1136,126 @@ mod tests {
         assert_eq!(options.quality, ptouch_core::PrintQuality::HighRes);
         assert_eq!(raster_lines.len(), 1134);
         assert!(raster_lines.iter().all(|line| line.len() == 16));
+    }
+    #[test]
+    fn preview_honors_usb_no_cut() {
+        let (mut app, rx) = test_app_with_printer();
+        app.state.printer_target = PrinterTarget::Usb;
+        app.state.auto_cut = false;
+        execute_action(&mut app.state, ToolbarAction::OpenPrintPreview);
+        app.refresh_print_preview_items();
+        app.submit_print_preview_job(None);
+        let PrinterCommand::Print { options, .. } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(!options.precut && options.chain_print && !options.half_cut);
+    }
+
+    #[test]
+    fn csv_preview_width_matches_printed_page() {
+        let (mut app, rx) = test_app_with_printer();
+        app.state.set_track_manual_width(0, Some(180.0));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("name.csv");
+        std::fs::write(&file, "name\nMike\n").unwrap();
+        if let ptouch_render::document::LabelElement::Object(o) = &mut app.state.elements[0] {
+            let ptouch_render::document::ObjectContent::Text { content, .. } = &mut o.content
+            else {
+                panic!()
+            };
+            *content = "{{name}}".into();
+        }
+        assert!(!app.state.document().placeholders().is_empty());
+        let csv = load_csv_batch(
+            &app.state.document(),
+            &file,
+            app.state.tracks[app.state.active_track].id,
+        )
+        .unwrap();
+
+        app.state.print_preview.csv_batch = Some(csv);
+        app.refresh_print_preview_items();
+        let preview_mm = app.state.print_preview.active_items()[0].length_mm;
+        assert!((preview_mm - 180.).abs() < 0.15);
+        app.submit_print_preview_job(None);
+        let PrinterCommand::Print { raster_lines, .. } = rx.try_recv().unwrap_or_else(|e| {
+            panic!(
+                "preview={preview_mm} error={e} {}",
+                app.state.status_message
+            )
+        }) else {
+            panic!()
+        };
+        let print_mm = raster_lines.len() as f32 * 25.4 / 180.;
+        assert!((preview_mm - print_mm).abs() < 0.15);
+    }
+
+    #[test]
+    fn adjacent_csv_requires_an_explicit_choice() {
+        let (mut app, _) = test_app_with_printer();
+        let s = &mut app.state;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.ptl");
+        assert!(crate::file_workflow::save_to(
+            s,
+            crate::document_session::SaveKind::SaveAs,
+            Some(&path)
+        ));
+        assert!(s.document().placeholders().is_empty());
+        std::fs::write(path.with_extension("csv"), "name\nMike\nMary\n").unwrap();
+        crate::file_workflow::open_path(s, &path).unwrap();
+        assert!(!s.print_preview.open && s.print_preview.csv_batch.is_none());
+    }
+    #[test]
+    fn network_copies_stay_in_one_job_with_half_cut_and_chain() {
+        let (mut app, rx) = test_app_with_printer();
+        app.state.printer_target = PrinterTarget::Network("192.0.2.5".into());
+        app.state.print_preview.copies = 100;
+        app.state.print_preview.cut_mode = CutMode::HalfCutCoil;
+        app.state.print_preview.network_chain = true;
+        app.refresh_print_preview_items();
+        app.submit_print_preview_job(None);
+        let PrinterCommand::Print { network_job, .. } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(network_job.chain && network_job.half_cut);
+        assert_eq!(network_job.copies, 100);
+    }
+
+    #[test]
+    fn appended_templates_preview_only_the_new_labels_by_default() {
+        let (mut app, _) = test_app_with_printer();
+        let first = app.state.next_track_id;
+        app.state.duplicate_track(0);
+        app.state.duplicate_track(1);
+        app.state.print_preview.generated = Some(first..app.state.next_track_id);
+        app.state.print_preview.scope = PrintScope::Generated;
+        app.refresh_print_preview_items();
+        assert_eq!(app.state.print_preview.active_items().len(), 2);
+        app.state.print_preview.scope = PrintScope::All;
+        app.refresh_print_preview_items();
+        assert_eq!(app.state.print_preview.active_items().len(), 3);
+    }
+
+    #[test]
+    fn current_only_uses_active_pixels_and_batch_copies_share_storage() {
+        let (mut app, rx) = test_app_with_printer();
+        app.state.duplicate_track(0);
+        app.state.set_track_manual_width(1, Some(80.));
+        execute_action(&mut app.state, ToolbarAction::OpenPrintPreview);
+        app.refresh_print_preview_items();
+        assert_eq!(app.state.print_preview.active_items().len(), 1);
+        app.state.set_track_manual_width(1, Some(90.));
+        app.submit_print_preview_job(None);
+        assert!(rx.try_recv().is_err());
+        app.refresh_print_preview_items();
+        app.state.print_preview.copies = 3;
+        app.submit_print_preview_job(None);
+        let PrinterCommand::PrintBatch { raster_rows, .. } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(raster_rows.len(), 3);
+        assert!(Arc::ptr_eq(&raster_rows[0].bitmap, &raster_rows[2].bitmap));
+        assert_eq!(raster_rows[0].lines().len(), 638);
     }
 }

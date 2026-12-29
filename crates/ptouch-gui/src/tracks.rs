@@ -331,17 +331,11 @@ mod tests {
                 .summary
                 .contains("Bottom Half")
         );
-        let top_img = app.state.print_preview.editor_items[0]
-            .color_image
-            .as_ref()
-            .unwrap();
-        let bot_img = app.state.print_preview.editor_items[1]
-            .color_image
-            .as_ref()
-            .unwrap();
-        assert_eq!(top_img.size[1], 128);
-        assert_eq!(bot_img.size[1], 128);
-        assert_eq!(top_img.size[0], bot_img.size[0]);
+        let top = &app.state.print_preview.editor_items[0].bitmap;
+        let bottom = &app.state.print_preview.editor_items[1].bitmap;
+        assert_eq!(top.height(), 128);
+        assert_eq!(bottom.height(), 128);
+        assert_eq!(top.width(), bottom.width());
 
         // Round-trip through .ptl TOML preserves custom margins + joined flag.
         app.state.sync_active_track_out();
