@@ -157,7 +157,7 @@ pub(super) fn print(
 /// user-chosen `CutMode` and `trailing_margin_dots` per Brother E560BT §6.4.
 pub(super) fn print_batch(
     address: &str,
-    rows: &[Vec<Vec<u8>>],
+    rows: &[crate::state::PrintPage],
     expected: Option<&PrinterStatus>,
     opts: JobOptions,
     cancellation: &CancellationToken,
@@ -180,7 +180,8 @@ pub(super) fn print_batch(
     printer.init().map_err(PrintFailure::before_print)?;
     let last = rows.len() - 1;
     let mut result: Result<(), PtouchError> = Ok(());
-    for (idx, lines) in rows.iter().enumerate() {
+    for (idx, page) in rows.iter().enumerate() {
+        let lines = page.lines();
         let row_opts = JobOptions {
             chain_print: idx < last,
             ..opts
@@ -192,7 +193,7 @@ pub(super) fn print_batch(
             lines.len(),
             row_opts.chain_print
         );
-        result = printer.print_raster_job(lines, (idx == 0).then_some(expected), row_opts);
+        result = printer.print_raster_job(&lines, (idx == 0).then_some(expected), row_opts);
         if result.is_err() {
             break;
         }

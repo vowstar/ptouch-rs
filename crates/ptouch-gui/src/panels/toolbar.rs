@@ -732,8 +732,7 @@ pub fn execute_action(state: &mut AppState, action: ToolbarAction) {
         }
         ToolbarAction::RestoreLabel => state.restore_removed_track(),
         ToolbarAction::OpenPrintPreview => {
-            state.print_preview.open = true;
-            state.print_preview.needs_refresh = true;
+            state.print_preview.open_current();
         }
         ToolbarAction::Print => {
             if state.printer_target.is_network() {

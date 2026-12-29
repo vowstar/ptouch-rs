@@ -441,13 +441,11 @@ fn do_print(
 fn do_print_batch(
     target: &PrinterTarget,
     response: (&mpsc::Sender<PrinterEvent>, &egui::Context),
-    raster_rows: &[Vec<Vec<u8>>],
+    raster_rows: &[crate::state::PrintPage],
     opts: JobOptions,
     preview_status: Option<&ptouch_core::PrinterStatus>,
     cancellation: &ptouch_core::CancellationToken,
 ) -> (bool, bool) {
-    #[cfg(not(target_os = "linux"))]
-    let _ = (preview_status, cancellation);
     let (tx, ctx) = response;
     let result = match target {
         #[cfg(target_os = "linux")]
@@ -457,15 +455,37 @@ fn do_print_batch(
         PrinterTarget::Network(address) => {
             let mut last = Ok(PrintOutcome::Completed);
             let total = raster_rows.len();
-            for (idx, lines) in raster_rows.iter().enumerate() {
+            for (idx, page) in raster_rows.iter().enumerate() {
+                if cancellation.is_cancelled() {
+                    last = Err(PrintFailure::before_print(format!(
+                        "Stopped after {idx} submissions. Check the output."
+                    )));
+                    break;
+                }
+                let lines = page.lines();
                 let is_last = idx + 1 == total;
                 let net_job = ptouch_core::network::NetworkJob {
                     copies: 1,
                     half_cut: opts.cut_mode == ptouch_core::protocol::CutMode::HalfCutCoil,
-                    chain: !is_last && opts.cut_mode != ptouch_core::protocol::CutMode::FullCutEach,
+                    chain: opts.chain_print
+                        || (!is_last
+                            && opts.cut_mode != ptouch_core::protocol::CutMode::FullCutEach),
                 };
-                match network::print(address, lines, preview_status, net_job) {
-                    Ok(out) => last = Ok(out),
+                match network::print(address, &lines, preview_status, net_job) {
+                    Ok(out) => {
+                        last = Ok(out);
+                        if !is_last && let Err(e) = network::after_send(address) {
+                            last = Err(PrintFailure {
+                                message: format!(
+                                    "Submitted {} of {total}. Check output before retrying. {e}",
+                                    idx + 1
+                                ),
+                                needs_check: true,
+                                tape_changed: None,
+                            });
+                            break;
+                        }
+                    }
                     Err(e) => {
                         last = Err(e);
                         break;
@@ -479,13 +499,18 @@ fn do_print_batch(
                 let total = raster_rows.len();
                 let mut last_outcome = PrintOutcome::Completed;
                 for (idx, lines) in raster_rows.iter().enumerate() {
+                    let lines = lines.lines();
                     let is_last = idx + 1 == total;
                     let page_opts = JobOptions {
-                        chain_print: !is_last
-                            && opts.cut_mode != ptouch_core::protocol::CutMode::FullCutEach,
+                        chain_print: opts.chain_print
+                            || (!is_last
+                                && opts.cut_mode != ptouch_core::protocol::CutMode::FullCutEach),
                         ..opts
                     };
-                    last_outcome = dev.print_raster_job_outcome(lines, page_opts)?;
+                    last_outcome = dev.print_raster_job_outcome(&lines, page_opts)?;
+                    if matches!(last_outcome, PrintOutcome::SubmittedUnconfirmed) {
+                        break;
+                    }
                 }
                 Ok(last_outcome)
             })
@@ -495,11 +520,24 @@ fn do_print_batch(
         )),
     };
     let (response, poll, check) = job_response(result, false);
+    let network_sent = matches!(response, PrinterResponse::SubmissionUnconfirmed);
     let _ = tx.send(PrinterEvent {
         target: Some(target.clone()),
         response,
     });
     ctx.request_repaint();
+    if network_sent && let PrinterTarget::Network(address) = target {
+        // Never enter this path on an interrupted transfer. Only the
+        // successful TCP write gets an automatic status refresh.
+        let response =
+            network::after_send(address).unwrap_or_else(PrinterResponse::ConnectionError);
+        let _ = tx.send(PrinterEvent {
+            target: Some(target.clone()),
+            response,
+        });
+        ctx.request_repaint();
+        return (false, false);
+    }
     (poll, check)
 }
 

@@ -170,6 +170,8 @@ fn show_printer_section(ui: &mut egui::Ui, state: &mut AppState) {
         #[cfg(target_os = "linux")]
         state.network_choices.clear();
         state.auto_cut = !state.printer_target.is_bluetooth();
+        state.print_preview.cut_mode = ptouch_core::protocol::CutMode::FullCutEach;
+        state.print_preview.network_chain = false;
         if state.printer_target.is_network() {
             state.printer_status = None;
             if let Some(tx) = &state.printer_cmd_tx {
@@ -456,8 +458,7 @@ fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
                 .on_hover_text("Open Print Preview to choose copies, cut mode (full cut, half-cut, or not cut at all), and feed margins")
                 .clicked()
             {
-                state.print_preview.open = true;
-                state.print_preview.needs_refresh = true;
+                state.print_preview.open_current();
             }
         });
     } else {
@@ -471,7 +472,11 @@ fn show_print_options(ui: &mut egui::Ui, state: &mut AppState) {
                 )
                 .changed()
             {
-                state.calibration_enabled = false;
+                state.print_preview.cut_mode = if state.auto_cut {
+                    ptouch_core::protocol::CutMode::FullCutEach
+                } else {
+                    ptouch_core::protocol::CutMode::NoCut
+                };
                 state.remember_current_printer_profile();
             }
         });

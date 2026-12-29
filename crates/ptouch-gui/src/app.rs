@@ -635,113 +635,117 @@ impl PtouchApp {
         }
     }
 
-    /// Rebuild `editor_items` in Print Preview from all non-empty editor tracks.
-    /// Joined double-height tracks automatically split into Top Half and Bottom Half strips.
+    /// Keep the preview and worker on exactly the same packed pixels.
     pub(crate) fn refresh_print_preview_items(&mut self) {
         self.state.sync_active_track_out();
-        self.state.print_preview.needs_refresh = false;
+        let source = crate::print_preview::PreviewSource::from_state(&self.state);
         self.state.print_preview.editor_items.clear();
-
-        let count = self.state.tracks.len();
-        let high_res = self.state.is_high_res_180x360();
-        let dpi = if high_res {
-            360u16
-        } else {
-            self.state.target_dpi()
-        };
-        let stretch_y = if high_res { 2 } else { 1 };
-        let single_px = self.state.tape_width_px;
-        let mut display_idx = 0usize;
-        for idx in 0..count {
-            if self.state.is_track_absorbed_by_prev(idx) {
-                continue;
-            }
-            let doc = self.state.track_document(idx);
-            let manual_w = self.state.tracks[idx].manual_width_mm;
-            let margins = self.state.tracks[idx].effective_margins_mm();
-            let joined = self.state.tracks[idx].joined_with_next && idx + 1 < count;
-            if doc.elements.is_empty() && manual_w.is_none() {
-                continue;
-            }
-            let base_name = self.state.tracks[idx].name.clone();
-            let target_h = if joined {
-                single_px.saturating_mul(2)
-            } else {
-                single_px
-            };
-            let render_h = target_h.saturating_mul(stretch_y);
-            match ptouch_render::document::render_document_with_margins(
-                &doc,
-                render_h,
-                dpi,
-                &mut self.renderer,
-                manual_w,
-                margins.0,
-                margins.1,
-            ) {
-                Ok(rendered) => {
-                    if let Some(raw_bm) = rendered.bitmap {
-                        let full = if high_res {
-                            raw_bm.downsample_vertical_2x(target_h)
-                        } else {
-                            raw_bm
-                        };
-                        if joined {
-                            let (top_bm, bot_bm) = split_double_height_bitmap(&full, single_px);
-                            display_idx += 1;
-                            self.state.print_preview.editor_items.push(
-                                crate::print_preview::preview_item_from_bitmap_stretched(
-                                    display_idx,
-                                    format!("{base_name} (Top Half — trim bottom edge)"),
-                                    &top_bm,
-                                    dpi,
-                                    stretch_y,
-                                    None,
-                                    Some(idx),
-                                ),
-                            );
-                            display_idx += 1;
-                            self.state.print_preview.editor_items.push(
-                                crate::print_preview::preview_item_from_bitmap_stretched(
-                                    display_idx,
-                                    format!("{base_name} (Bottom Half — trim top edge)"),
-                                    &bot_bm,
-                                    dpi,
-                                    stretch_y,
-                                    None,
-                                    Some(idx),
-                                ),
-                            );
-                        } else {
-                            display_idx += 1;
-                            self.state.print_preview.editor_items.push(
-                                crate::print_preview::preview_item_from_bitmap_stretched(
-                                    display_idx,
-                                    base_name,
-                                    &full,
-                                    dpi,
-                                    stretch_y,
-                                    None,
-                                    Some(idx),
-                                ),
-                            );
-                        }
-                    }
-                }
-                Err(err) => {
-                    self.state.status_message = err.to_string();
-                }
-            }
+        let result = self.build_print_preview();
+        let preview = &mut self.state.print_preview;
+        preview.needs_refresh = false;
+        preview.source = Some(source);
+        preview.error = result.err();
+        if preview.error.is_some() {
+            preview.editor_items.clear();
         }
     }
 
-    /// Render a `LabelDocument` (returning 1 strip, or 2 strips when `joined`
-    /// is true) with calibration into printer raster lines.
-    ///
-    /// When `PrintQuality::HighRes` is active on a 180-DPI head printer
-    /// (e.g. PT-E560BT in 180×360 DPI mode), renders at 360 DPI and downsamples
-    /// ONLY the vertical axis 2:1 to preserve genuine 360-DPI horizontal detail
-    /// along the tape feed direction.
+    fn build_print_preview(&mut self) -> Result<(), String> {
+        let active = self.state.active_track;
+        if self
+            .state
+            .print_preview
+            .csv_batch
+            .as_ref()
+            .is_some_and(|csv| csv.track_id != self.state.tracks[active].id)
+        {
+            self.state.print_preview.csv_batch = None;
+            self.state.status_message =
+                "Switched labels. Load CSV to use it with this label.".into();
+        }
+        let csv_rows = self
+            .state
+            .print_preview
+            .csv_batch
+            .as_ref()
+            .map(|csv| csv.rows.len());
+        let indices = (0..self.state.tracks.len())
+            .filter(|&i| {
+                let t = &self.state.tracks[i];
+                use crate::print_preview::PrintScope;
+                let preview = &self.state.print_preview;
+                let included = match preview.scope {
+                    _ if csv_rows.is_some() => i == active,
+                    PrintScope::Current => i == active,
+                    PrintScope::All => true,
+                    PrintScope::Generated => preview
+                        .generated
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&t.id)),
+                };
+                included
+                    && !self.state.is_track_absorbed_by_prev(i)
+                    && (!t.elements.is_empty() || t.manual_width_mm.is_some())
+            })
+            .collect::<Vec<_>>();
+        let dpi = self.state.preview_render_dpi();
+        let stretch = if self.state.is_high_res_180x360() {
+            2
+        } else {
+            1
+        };
+        for &i in &indices {
+            let t = &self.state.tracks[i];
+            let joined = t.joined_with_next && i + 1 < self.state.tracks.len();
+            let margins = t.effective_margins_mm();
+            let width = t.manual_width_mm;
+            let name = t.name.clone();
+            let base = self.state.track_document(i);
+            for row in 0..csv_rows.unwrap_or(1) {
+                let mut doc = base.clone();
+                let title = if let Some(csv) = &self.state.print_preview.csv_batch {
+                    let (summary, values) = &csv.rows[row];
+                    if let Some(missing) = doc
+                        .placeholders()
+                        .into_iter()
+                        .find(|p| !values.contains_key(p))
+                    {
+                        return Err(format!("CSV is missing column {missing}"));
+                    }
+                    doc.apply_values(values);
+                    format!("Row {} · {summary}", row + 1)
+                } else {
+                    name.clone()
+                };
+                let strips = self
+                    .render_doc_strips_for_print(
+                        &doc,
+                        indices.len() == 1 && i == active,
+                        width,
+                        margins,
+                        joined,
+                    )
+                    .map_err(|e| format!("{title}: {e}"))?;
+                for (part, bitmap) in strips.into_iter().enumerate() {
+                    let label = match (joined, part) {
+                        (true, 0) => format!("{title} (Top Half — trim bottom edge)"),
+                        (true, _) => format!("{title} (Bottom Half — trim top edge)"),
+                        _ => title.clone(),
+                    };
+                    let items = &mut self.state.print_preview.editor_items;
+                    items.push(crate::print_preview::PreviewJobItem::new(
+                        items.len() + 1,
+                        label,
+                        bitmap,
+                        dpi,
+                        stretch,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn render_doc_strips_for_print(
         &mut self,
         doc: &ptouch_render::document::LabelDocument,
@@ -749,7 +753,7 @@ impl PtouchApp {
         manual_width_mm: Option<f64>,
         margins_mm: (f64, f64),
         joined: bool,
-    ) -> Result<Vec<Vec<Vec<u8>>>, String> {
+    ) -> Result<Vec<ptouch_render::bitmap::LabelBitmap>, String> {
         let base_dpi = self.state.target_dpi();
         let single_px = self.state.tape_width_px;
         let render_px = if joined {
@@ -757,9 +761,7 @@ impl PtouchApp {
         } else {
             single_px
         };
-        let high_res_180x360 = self.state.printer_quality_modes
-            && base_dpi == 180
-            && self.state.print_quality == ptouch_core::protocol::PrintQuality::HighRes;
+        let high_res_180x360 = self.state.is_high_res_180x360();
         let (render_dpi, render_h_px) = if high_res_180x360 {
             (360u16, render_px.saturating_mul(2))
         } else {
@@ -809,10 +811,7 @@ impl PtouchApp {
             } else {
                 cropped.into_owned()
             };
-            out.push(ptouch_render::raster::bitmap_to_raster_lines(
-                &calibrated,
-                self.state.printer_max_px,
-            ));
+            out.push(calibrated);
         }
         Ok(out)
     }
@@ -832,103 +831,51 @@ impl PtouchApp {
         } else {
             usize::from(self.state.print_preview.copies.max(1))
         };
-        let cut_mode = self.state.print_preview.cut_mode;
-        let margin_dots = self.state.print_preview.margin.dots();
-        let base_doc = self.state.document();
-        let is_csv = self.state.print_preview.csv_batch.is_some();
-
-        self.state.sync_active_track_out();
-        let mut raster_rows: Vec<Vec<Vec<u8>>> = Vec::new();
-        if let Some(csv) = &self.state.print_preview.csv_batch {
-            let indices: Vec<usize> = match single_index {
-                Some(idx) => vec![idx],
-                None => (0..csv.rows.len()).collect(),
-            };
-            let margins = self.state.effective_margins_mm();
-            let manual_w = self.state.manual_width_mm;
-            let mut row_docs = Vec::new();
-            for idx in indices {
-                let Some(row) = csv.rows.get(idx) else {
-                    continue;
-                };
-                let mut row_doc = base_doc.clone();
-                if let Some(values) = &row.values {
-                    row_doc.apply_values(values);
-                }
-                row_docs.push(row_doc);
-            }
-            for row_doc in row_docs {
-                match self.render_doc_strips_for_print(&row_doc, false, manual_w, margins, false) {
-                    Ok(strips) => {
-                        for _ in 0..copies {
-                            raster_rows.extend(strips.iter().cloned());
-                        }
-                    }
-                    Err(err) => {
-                        self.state.status_message = err;
-                        return;
-                    }
-                }
-            }
-        } else {
-            let count = self.state.tracks.len();
-            let mut all_strips: Vec<Vec<Vec<u8>>> = Vec::new();
-            let mut printable_tracks = Vec::new();
-            for idx in 0..count {
-                if self.state.is_track_absorbed_by_prev(idx) {
-                    continue;
-                }
-                let doc = self.state.track_document(idx);
-                let manual_w = self.state.tracks[idx].manual_width_mm;
-                let margins = self.state.tracks[idx].effective_margins_mm();
-                let joined = self.state.tracks[idx].joined_with_next && idx + 1 < count;
-                if !doc.elements.is_empty() || manual_w.is_some() {
-                    printable_tracks.push((idx, doc, manual_w, margins, joined));
-                }
-            }
-            let single_only = printable_tracks.len() == 1;
-            for (t_idx, doc, manual_w, margins, joined) in printable_tracks {
-                let apply_range = single_only && t_idx == self.state.active_track;
-                match self.render_doc_strips_for_print(&doc, apply_range, manual_w, margins, joined)
-                {
-                    Ok(strips) => all_strips.extend(strips),
-                    Err(err) => {
-                        self.state.status_message = err;
-                        return;
-                    }
-                }
-            }
-            match single_index {
-                Some(item_idx) => {
-                    if let Some(strip) = all_strips.into_iter().nth(item_idx) {
-                        raster_rows.push(strip);
-                    }
-                }
-                None => {
-                    for strip in all_strips {
-                        for _ in 0..copies {
-                            raster_rows.push(strip.clone());
-                        }
-                    }
-                }
-            }
+        use ptouch_core::protocol::CutMode;
+        let preview = &self.state.print_preview;
+        if preview.needs_refresh
+            || preview.source.as_ref()
+                != Some(&crate::print_preview::PreviewSource::from_state(
+                    &self.state,
+                ))
+        {
+            self.state.status_message =
+                "Preview changed. Review the labels before printing.".into();
+            self.state.print_preview.needs_refresh = true;
+            return;
         }
-
-        if raster_rows.is_empty() {
+        let cut_mode = if self.state.printer_target.is_usb() && !self.state.auto_cut {
+            CutMode::NoCut
+        } else {
+            preview.cut_mode
+        };
+        let margin_dots = preview.margin.dots();
+        let is_csv = preview.csv_batch.is_some();
+        let mut pages = Vec::new();
+        for (idx, item) in preview.active_items().iter().enumerate() {
+            if single_index.is_some_and(|index| index != idx) {
+                continue;
+            }
+            let page = crate::state::PrintPage {
+                bitmap: item.bitmap.clone(),
+                max_px: self.state.printer_max_px,
+            };
+            pages.extend(std::iter::repeat_n(page, copies));
+        }
+        if pages.is_empty() {
             self.state.status_message = "No printable labels selected.".into();
             return;
         }
-
-        let pages = raster_rows;
-
         let total = pages.len();
+        let network = self.state.printer_target.is_network();
+        let keep_backing = network && cut_mode == CutMode::HalfCutCoil && preview.network_chain;
         self.state.tape_change_notice = None;
         let cancellation = ptouch_core::CancellationToken::default();
         self.state.cancellation = Some(cancellation.clone());
         let bluetooth = self.state.printer_target.is_bluetooth();
         let options = ptouch_core::protocol::JobOptions {
             media_width: self.state.tape_width_mm,
-            chain_print: !bluetooth && cut_mode == ptouch_core::protocol::CutMode::NoCut,
+            chain_print: keep_backing || (!bluetooth && cut_mode == CutMode::NoCut),
             precut: !bluetooth
                 && matches!(
                     cut_mode,
@@ -945,15 +892,14 @@ impl PtouchApp {
         let network_job = ptouch_core::network::NetworkJob {
             copies: (copies as u32).clamp(1, 100),
             half_cut: cut_mode == ptouch_core::protocol::CutMode::HalfCutCoil,
-            chain: matches!(
-                cut_mode,
-                ptouch_core::protocol::CutMode::ContinuousStrip
-                    | ptouch_core::protocol::CutMode::NoCut
-            ),
+            chain: keep_backing || cut_mode == CutMode::NoCut,
         };
-        let send_result = if total == 1 {
+        if network {
+            self.state.last_network_job = network_job;
+        }
+        let send_result = if total == 1 || (network && total == copies) {
             tx.send(PrinterCommand::Print {
-                raster_lines: pages.into_iter().next().unwrap(),
+                raster_lines: pages[0].lines(),
                 options,
                 network_job,
                 preview_status: self.state.preview_status.clone(),
@@ -1083,7 +1029,12 @@ impl PtouchApp {
         if !self.state.print_preview.open {
             return;
         }
-        if self.state.print_preview.needs_refresh && self.state.print_preview.csv_batch.is_none() {
+        if self.state.print_preview.needs_refresh
+            || self.state.print_preview.source.as_ref()
+                != Some(&crate::print_preview::PreviewSource::from_state(
+                    &self.state,
+                ))
+        {
             self.refresh_print_preview_items();
         }
         let actions = crate::print_preview::show_print_preview(ctx, &mut self.state);
@@ -1099,13 +1050,13 @@ impl PtouchApp {
                     match crate::print_preview::load_csv_batch(
                         &self.state.document(),
                         &path,
-                        self.state.tape_width_px,
-                        self.state.target_dpi(),
+                        self.state.tracks[self.state.active_track].id,
                     ) {
                         Ok(batch) => {
                             let count = batch.rows.len();
                             self.state.print_preview.csv_batch = Some(batch);
-                            self.state.print_preview.needs_refresh = false;
+                            self.state.print_preview.needs_refresh = true;
+                            self.state.print_preview.page = 0;
                             self.state.status_message = format!(
                                 "Loaded {} ({count} rows)",
                                 path.file_name()
@@ -1124,6 +1075,12 @@ impl PtouchApp {
                     self.state.status_message = "Cleared CSV batch".into();
                 }
             }
+        }
+        if !self.state.print_preview.open {
+            let preview = &mut self.state.print_preview;
+            preview.editor_items.clear();
+            preview.csv_batch = None;
+            preview.needs_refresh = true;
         }
     }
 

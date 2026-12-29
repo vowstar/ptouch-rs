@@ -741,7 +741,7 @@ pub fn show_templates_dialog(ctx: &egui::Context, state: &mut AppState) {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.checkbox(&mut dlg.append_tracks, "Append below existing labels")
-                        .on_hover_text("Checked: adds new label track(s) below your current stack. Unchecked: replaces current tracks (Ctrl+Z to undo).");
+                        .on_hover_text("Checked: adds new label track(s) below your current stack. Unchecked: replaces all labels. Save first to keep a copy.");
                 });
             });
             ui.separator();
@@ -1493,7 +1493,8 @@ pub fn show_templates_dialog(ctx: &egui::Context, state: &mut AppState) {
                 state
                     .history
                     .observe(state.document(), state.selected_element, false, false, 0.0);
-                let mut next_id = state.next_track_id;
+                let first_id = state.next_track_id;
+                let mut next_id = first_id;
                 let new_tracks: Vec<LabelTrack> = generated
                     .into_iter()
                     .map(|lt| {
@@ -1551,7 +1552,12 @@ pub fn show_templates_dialog(ctx: &egui::Context, state: &mut AppState) {
                 state.templates_dialog.error = None;
                 state.templates_dialog.open = false;
                 if generate_and_print_clicked {
+                    state.print_preview.reset();
                     state.print_preview.open = true;
+                    if !should_replace {
+                        state.print_preview.generated = Some(first_id..next_id);
+                        state.print_preview.scope = crate::print_preview::PrintScope::Generated;
+                    }
                 }
                 state.status_message = format!("Generated {count} template label(s)");
             }
