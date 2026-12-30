@@ -78,6 +78,8 @@ pub(crate) struct PrinterSession<T: Transport> {
     initialized: bool,
     prepared_width_mm: Option<u8>,
     next_page: bool,
+    /// A page was printed since the last initialization.
+    page_printed: bool,
     pub(crate) cancellation: CancellationToken,
     pub(crate) job_timeout: Duration,
 }
@@ -93,6 +95,7 @@ impl<T: Transport> PrinterSession<T> {
             initialized: false,
             prepared_width_mm: None,
             next_page: false,
+            page_printed: false,
             cancellation: CancellationToken::default(),
             job_timeout: Duration::from_secs(600),
         }
@@ -179,6 +182,7 @@ impl<T: Transport> PrinterSession<T> {
         self.initialized = false;
         self.prepared_width_mm = None;
         self.next_page = false;
+        self.page_printed = false;
         // Flush any stale data from previous sessions
         self.flush_input()?;
 
@@ -601,6 +605,18 @@ impl<T: Transport> PrinterSession<T> {
         )
     }
 
+    fn reset_between_pages(&mut self) -> Result<()> {
+        if self.page_printed
+            && self
+                .profile
+                .flags
+                .contains(DeviceFlags::RESET_BETWEEN_PAGES)
+        {
+            self.init()?;
+        }
+        Ok(())
+    }
+
     fn print_raster_job(
         &mut self,
         lines: &[Vec<u8>],
@@ -706,6 +722,7 @@ impl<T: Transport> PrinterSession<T> {
             return result;
         }
 
+        self.reset_between_pages()?;
         let effective_opts = protocol::JobOptions {
             media_width: self
                 .prepared_width_mm
@@ -778,6 +795,7 @@ impl<T: Transport> PrinterSession<T> {
             self.initialized = false;
         } else {
             self.next_page = chained;
+            self.page_printed = true;
             // Per Brother PT-E560BT Raster Reference §2.2.3 (item 17) & §5,
             // reset the dynamic command mode back to default (`ESC i a FF`)
             // after the final page finishes so subsequent connections start
@@ -810,6 +828,7 @@ impl<T: Transport> PrinterSession<T> {
             print_status_is_ready(status)?;
         }
 
+        self.reset_between_pages()?;
         // One blank line makes the printer engage the feed mechanism.
         let lines = vec![protocol::rasterline_blank(self.profile.raster_width_px)];
         let opts = protocol::JobOptions {
@@ -1537,6 +1556,7 @@ mod tests {
         status_reply: std::cell::Cell<Option<[u8; STATUS_PACKET_SIZE]>>,
         suppress_status: std::cell::Cell<bool>,
         status_chunks: std::cell::RefCell<Option<Vec<Vec<u8>>>>,
+        replies_after_page: std::cell::RefCell<Vec<Vec<u8>>>,
         // Prove the session works with a transport that cannot cross threads.
         _owner: std::rc::Rc<()>,
     }
@@ -1551,6 +1571,7 @@ mod tests {
                 status_reply: Default::default(),
                 suppress_status: Default::default(),
                 status_chunks: Default::default(),
+                replies_after_page: Default::default(),
                 _owner: std::rc::Rc::new(()),
             }
         }
@@ -1561,6 +1582,10 @@ mod tests {
             self.write_timeouts.borrow_mut().push(timeout);
             if self.fail_on_write.get() == Some(self.writes.borrow().len()) {
                 return Err(PtouchError::SendFailed("Injected transfer failure".into()));
+            }
+            if data == [0x1a] {
+                let replies = self.replies_after_page.borrow().clone();
+                self.reads.borrow_mut().extend(replies);
             }
             if data == [0x1b, 0x69, 0x53] {
                 if self.suppress_status.get() {
@@ -1672,6 +1697,11 @@ mod tests {
                     [protocol::cmd_status_request()]
                 );
                 expected.flags |= extra_flags;
+                if device.pid == crate::device::PT_D610BT.pid {
+                    expected.flags.remove(
+                        DeviceFlags::WAIT_FOR_RECEIVE_READY | DeviceFlags::RESET_BETWEEN_PAGES,
+                    );
+                }
 
                 let mut wrong = reply;
                 wrong[4] ^= 1;
@@ -2189,7 +2219,8 @@ mod tests {
         let usb = ModelProfile::from(&crate::device::PT_D610BT);
         assert_eq!(
             profile.flags,
-            usb.flags | DeviceFlags::AUTO_STATUS_NOTIFICATION
+            usb.flags
+                .difference(DeviceFlags::WAIT_FOR_RECEIVE_READY | DeviceFlags::RESET_BETWEEN_PAGES)
         );
         assert_eq!(profile.raster_width_px, usb.raster_width_px);
         for (width, pixels) in [(9, 52), (12, 76), (18, 120), (24, 128)] {
@@ -2484,6 +2515,48 @@ mod tests {
         );
         assert_eq!(session.tape_width_px(), Some(76));
         assert!(session.is_initialized());
+    }
+
+    #[test]
+    fn d610bt_usb_batch_sends_each_page_like_a_separate_command() {
+        let run = |separate: bool| {
+            let device = crate::device::PT_D610BT;
+            let mut session = PrinterSession::new(ScriptedTransport::new(), (&device).into());
+            let reply = |kind, phase| {
+                let mut packet = status_packet(kind, phase);
+                packet[2..5].copy_from_slice(&[0x42, 0x30, 0x7c]);
+                packet[10] = 12;
+                packet
+            };
+            *session.transport.replies_after_page.borrow_mut() = [(6, 1), (1, 1), (6, 0)]
+                .map(|(k, p)| reply(k, p).to_vec())
+                .to_vec();
+            session.transport.status_reply.set(Some(reply(0, 0)));
+            session.init().unwrap();
+            for (page, chain) in [true, true, false].into_iter().enumerate() {
+                session.transport.status_reply.set(Some(reply(0, 0)));
+                if separate && page > 0 {
+                    session.init().unwrap();
+                }
+                session
+                    .print_raster(
+                        &[vec![0x80; 16]],
+                        chain,
+                        false,
+                        false,
+                        false,
+                        protocol::PrintQuality::Standard,
+                    )
+                    .unwrap();
+            }
+            session.transport.writes.take()
+        };
+        let batch = run(false);
+        assert_eq!(
+            batch.iter().filter(|c| c.ends_with(&[0x1b, 0x40])).count(),
+            3
+        );
+        assert_eq!(batch, run(true));
     }
 
     #[test]
