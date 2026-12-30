@@ -56,6 +56,9 @@ bitflags! {
         const HOST_CUT_MODE = 1 << 13;
         /// Job-only framing for finite PT-E310BT batches with manual cuts.
         const E310BT_MULTIPAGE = 1 << 14;
+        /// Reset the printer before each further page of the same session.
+        /// Without it, the PT-D610BT reports the page as printed and drops it.
+        const RESET_BETWEEN_PAGES = 1 << 15;
     }
 }
 
@@ -119,7 +122,10 @@ pub(crate) const PT_D610BT: DeviceInfo = DeviceInfo {
     flags: DeviceFlags::P700_INIT
         .union(DeviceFlags::USE_INFO_CMD)
         .union(DeviceFlags::HAS_PRECUT)
-        .union(DeviceFlags::D460BT_MAGIC),
+        .union(DeviceFlags::D460BT_MAGIC)
+        .union(DeviceFlags::WAIT_FOR_RECEIVE_READY)
+        .union(DeviceFlags::AUTO_STATUS_NOTIFICATION)
+        .union(DeviceFlags::RESET_BETWEEN_PAGES),
 };
 
 pub(crate) const PT_P710BT: DeviceInfo = DeviceInfo {
@@ -520,7 +526,9 @@ mod tests {
         // on hardware; the PT-E510 shares the reference, untested.
         // 0x2203 (PT-E560BT): documented in the same raster reference and
         // verified on hardware.
-        let opted_in_pids = [0x202c, 0x205e, 0x205f, 0x2061, 0x20af, 0x2201, 0x2203];
+        let opted_in_pids = [
+            0x202c, 0x205e, 0x205f, 0x2061, 0x20af, 0x20e1, 0x2201, 0x2203,
+        ];
 
         for dev in supported_devices() {
             assert_eq!(
@@ -534,7 +542,7 @@ mod tests {
 
     #[test]
     fn automatic_status_command_is_limited_to_documented_models() {
-        let opted_in_pids = [0x20af, 0x2201, 0x2203];
+        let opted_in_pids = [0x20af, 0x20e1, 0x2201, 0x2203];
 
         for dev in supported_devices() {
             assert_eq!(

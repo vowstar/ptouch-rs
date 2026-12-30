@@ -112,7 +112,10 @@ impl ModelProfile {
         let profile = Self::from(&PT_D610BT);
         Self {
             bluetooth: true,
-            flags: profile.flags | DeviceFlags::AUTO_STATUS_NOTIFICATION,
+            // Tested over USB only: Bluetooth keeps its existing behavior.
+            flags: profile
+                .flags
+                .difference(DeviceFlags::WAIT_FOR_RECEIVE_READY | DeviceFlags::RESET_BETWEEN_PAGES),
             ..profile
         }
     }
