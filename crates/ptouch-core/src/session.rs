@@ -862,6 +862,8 @@ impl<T: Transport> PrinterSession<T> {
         }
         info!("Feed and cut");
         self.next_page = false;
+        // The blank strip also ends a page on the PT-D610BT.
+        self.page_printed = true;
         Ok(())
     }
 
@@ -2517,46 +2519,73 @@ mod tests {
         assert!(session.is_initialized());
     }
 
+    fn d610bt_reply(kind: u8, phase: u8) -> [u8; STATUS_PACKET_SIZE] {
+        let mut packet = status_packet(kind, phase);
+        packet[2..5].copy_from_slice(&[0x42, 0x30, 0x7c]);
+        packet[10..12].copy_from_slice(&[12, 1]);
+        packet
+    }
+
+    fn d610bt_usb_session() -> PrinterSession<ScriptedTransport> {
+        let device = crate::device::PT_D610BT;
+        let mut session = PrinterSession::new(ScriptedTransport::new(), (&device).into());
+        session.job_timeout = Duration::from_secs(1);
+        *session.transport.replies_after_page.borrow_mut() = [(6, 1), (1, 1), (6, 0)]
+            .map(|(k, p)| d610bt_reply(k, p).to_vec())
+            .to_vec();
+        session.transport.status_reply.set(Some(d610bt_reply(0, 0)));
+        session.init().unwrap();
+        session
+    }
+
     #[test]
     fn d610bt_usb_batch_sends_each_page_like_a_separate_command() {
-        let run = |separate: bool| {
-            let device = crate::device::PT_D610BT;
-            let mut session = PrinterSession::new(ScriptedTransport::new(), (&device).into());
-            let reply = |kind, phase| {
-                let mut packet = status_packet(kind, phase);
-                packet[2..5].copy_from_slice(&[0x42, 0x30, 0x7c]);
-                packet[10] = 12;
-                packet
-            };
-            *session.transport.replies_after_page.borrow_mut() = [(6, 1), (1, 1), (6, 0)]
-                .map(|(k, p)| reply(k, p).to_vec())
-                .to_vec();
-            session.transport.status_reply.set(Some(reply(0, 0)));
-            session.init().unwrap();
+        let run = |separate: bool, precut: bool| {
+            let mut session = d610bt_usb_session();
             for (page, chain) in [true, true, false].into_iter().enumerate() {
-                session.transport.status_reply.set(Some(reply(0, 0)));
+                session.transport.status_reply.set(Some(d610bt_reply(0, 0)));
                 if separate && page > 0 {
                     session.init().unwrap();
                 }
                 session
                     .print_raster(
-                        &[vec![0x80; 16]],
+                        &[vec![0x80 >> page; 16]],
                         chain,
-                        false,
+                        precut,
                         false,
                         false,
                         protocol::PrintQuality::Standard,
                     )
                     .unwrap();
+                assert!(session.status().unwrap().is_waiting_to_receive());
             }
             session.transport.writes.take()
         };
-        let batch = run(false);
+        for precut in [false, true] {
+            let batch = run(false, precut);
+            let init = [
+                protocol::cmd_init(),
+                protocol::cmd_status_request(),
+                protocol::cmd_auto_status_notification(true),
+            ];
+            assert_eq!(batch.windows(init.len()).filter(|w| *w == init).count(), 3);
+            assert_eq!(batch, run(true, precut));
+        }
+    }
+
+    #[test]
+    fn d610bt_usb_failed_reset_after_feed_stops_before_sending_raster() {
+        let mut session = d610bt_usb_session();
+        session.feed_and_cut().unwrap();
+        let writes = session.transport.writes.borrow().len();
+        session.transport.fail_on_write.set(Some(writes + 1));
+        let result = session.print_raster_with_job_options(&[vec![0x80; 16]], Default::default());
+        assert!(matches!(result, Err(PtouchError::SendFailed(_))));
+        assert!(!session.is_initialized());
         assert_eq!(
-            batch.iter().filter(|c| c.ends_with(&[0x1b, 0x40])).count(),
-            3
+            &session.transport.writes.borrow()[writes..],
+            &[protocol::cmd_init()]
         );
-        assert_eq!(batch, run(true));
     }
 
     #[test]
